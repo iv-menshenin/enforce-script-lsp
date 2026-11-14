@@ -970,6 +970,14 @@ fn visit_decl_member<'a>(
 ) {
     match decl {
         Declaration::Class(class) => {
+            // Field initializers too (`Type m_X = obj.Member`), not just method
+            // bodies — otherwise member access inside a field initializer is
+            // invisible to go-to-definition/hover.
+            for field in &class.fields {
+                if let Some(init) = &field.initializer {
+                    visit_expr_member(init, line, column, found);
+                }
+            }
             for method in &class.methods {
                 if let Some(body) = &method.body {
                     visit_stmt_member(body, line, column, found);
