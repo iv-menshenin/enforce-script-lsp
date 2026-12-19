@@ -4,6 +4,7 @@ mod layout;
 mod lint;
 mod lsp;
 mod parser;
+mod perf_log;
 mod semantic;
 mod utils;
 mod workspace;

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use crate::perf_log::{event, ms};
 use crate::lexer::Lexer;
 use crate::parser::{
     format_parameters, literal_value, type_ref_base_name, Declaration, Expression, Parser,
@@ -114,43 +116,188 @@ impl SymbolIndex {
     /// each source file is parsed once per distinct active-defines set, so
     /// symbols from both server and client `#ifdef` branches are present while
     /// each individual parse remains syntactically valid.
+    ///
+    /// Performance notes:
+    /// - files without any preprocessor directive are parsed once (defines do
+    ///   not affect their token stream), not once per profile;
+    /// - files are read/parsed/collected in parallel (scoped threads), then
+    ///   merged sequentially in deterministic path order.
     pub fn build_lenient(workspaces: &[Workspace]) -> SymbolIndex {
+        let total_start = Instant::now();
         let mut index = SymbolIndex::default();
         let Some(first) = workspaces.first() else {
             return index;
         };
+
         // Sort roots/dirs so indexing (and therefore duplicate-name precedence)
         // is deterministic across runs and processes.
+        let walk_start = Instant::now();
         let mut compiled_dirs: Vec<&PathBuf> = first.compiled_dirs.iter().collect();
         compiled_dirs.sort();
+        let mut files: Vec<PathBuf> = Vec::new();
         for dir in compiled_dirs {
-            index_dir_lenient(dir, workspaces, &mut index);
+            collect_c_files(dir, &mut files);
         }
+        let compiled_files = files.len();
         let mut dependency_roots: Vec<&PathBuf> = first.dependency_roots.iter().collect();
         dependency_roots.sort();
         for root in dependency_roots {
-            index_dir_lenient(root, workspaces, &mut index);
+            collect_c_files(root, &mut files);
         }
+        // Deduplicate overlapping roots while preserving first-seen order.
+        let mut seen = HashSet::new();
+        files.retain(|path| seen.insert(path.clone()));
+        let total_files = files.len();
+        let dep_files = total_files.saturating_sub(compiled_files);
+        let walk_ms = ms(walk_start);
+
+        let parallel_start = Instant::now();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16)
+            .min(total_files.max(1));
+        let chunk_size = total_files.div_ceil(threads).max(1);
+        let results: Vec<ParsedFile> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in files.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| index_file_lenient(path, workspaces))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(total_files);
+            for handle in handles {
+                match handle.join() {
+                    Ok(mut part) => all.append(&mut part),
+                    Err(_) => {}
+                }
+            }
+            all
+        });
+        let parse_wall_ms = ms(parallel_start);
+
+        let merge_start = Instant::now();
+        let mut parse_attempts = 0usize;
+        let mut parse_ok = 0usize;
+        let mut parse_fail = 0usize;
+        let mut lex_ms_sum = 0.0f64;
+        let mut parse_ms_sum = 0.0f64;
+        let mut collect_ms_sum = 0.0f64;
+        let mut no_directive_files = 0usize;
+        let mut skipped_profile_parses = 0usize;
+        let mut read_errors = 0usize;
+        let mut stats_for_log: Vec<FileStat> = Vec::with_capacity(results.len());
+        for parsed in results {
+            let stat = parsed.stat;
+            parse_attempts += stat.parse_attempts;
+            parse_ok += stat.parse_ok;
+            parse_fail += stat.parse_fail;
+            lex_ms_sum += stat.lex_ms;
+            parse_ms_sum += stat.parse_ms;
+            collect_ms_sum += stat.collect_ms;
+            if stat.no_directives {
+                no_directive_files += 1;
+            }
+            skipped_profile_parses += stat.skipped_parses;
+            if stat.read_error {
+                read_errors += 1;
+            }
+            if let Some(data) = parsed.data {
+                index.apply_file_data(data);
+            }
+            stats_for_log.push(stat);
+        }
+        let merge_ms = ms(merge_start);
+
+        let identities_start = Instant::now();
         index.resolve_identities();
+        let identities_ms = ms(identities_start);
+
+        let by_name_symbols: usize = index.by_name.values().map(Vec::len).sum();
+        let usage_count: usize = index.by_usage.values().map(Vec::len).sum();
+        stats_for_log.sort_by(|a, b| {
+            let a_total = a.lex_ms + a.parse_ms + a.collect_ms;
+            let b_total = b.lex_ms + b.parse_ms + b.collect_ms;
+            b_total
+                .partial_cmp(&a_total)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let slowest: Vec<serde_json::Value> = stats_for_log
+            .iter()
+            .filter(|s| !s.read_error)
+            .take(5)
+            .map(|s| {
+                serde_json::json!({
+                    "path": s.path,
+                    "bytes": s.bytes,
+                    "lines": s.lines,
+                    "attempts": s.parse_attempts,
+                    "lex_ms": s.lex_ms,
+                    "parse_ms": s.parse_ms,
+                    "collect_ms": s.collect_ms,
+                    "total_ms": s.lex_ms + s.parse_ms + s.collect_ms,
+                })
+            })
+            .collect();
+
+        event(
+            "idx.parse",
+            serde_json::json!({
+                "walk_ms": walk_ms,
+                "total_files": total_files,
+                "compiled_files": compiled_files,
+                "dep_files": dep_files,
+                "threads": threads,
+                "parse_attempts": parse_attempts,
+                "parse_ok": parse_ok,
+                "parse_fail": parse_fail,
+                "duplicate_parses": parse_attempts.saturating_sub(total_files),
+                "no_directive_files": no_directive_files,
+                "skipped_profile_parses": skipped_profile_parses,
+                "read_errors": read_errors,
+                "lex_ms_sum": lex_ms_sum,
+                "parse_ms_sum": parse_ms_sum,
+                "collect_ms_sum": collect_ms_sum,
+                "parse_wall_ms": parse_wall_ms,
+                "merge_ms": merge_ms,
+                "slowest": slowest,
+            }),
+        );
+        event(
+            "idx.identities",
+            serde_json::json!({
+                "ms": identities_ms,
+                "by_name_keys": index.by_name.len(),
+                "by_name_symbols": by_name_symbols,
+                "usage_count": usage_count,
+                "by_identity_keys": index.by_identity.len(),
+            }),
+        );
+        event(
+            "idx.total",
+            serde_json::json!({
+                "ms": ms(total_start),
+                "indexed_symbols": index.by_name.len(),
+            }),
+        );
         index
     }
 
     fn insert(&mut self, uri: &str, symbol: Symbol) {
-        let entries = self.by_name.entry(symbol.name.clone()).or_default();
-        // The same file may be parsed once per define profile (client+server).
-        // Skip duplicate definitions that came from identical source spans.
-        if entries.iter().any(|occ| {
-            occ.uri == uri
-                && occ.symbol.span == symbol.span
-                && occ.symbol.kind == symbol.kind
-                && occ.symbol.parent == symbol.parent
-        }) {
-            return;
-        }
-        entries.push(IndexedSymbol {
-            uri: uri.to_string(),
-            symbol,
-        });
+        // Per-file data is deduplicated in `FileIndexData::dedup()` before
+        // merging (the same file may be parsed once per define profile), so
+        // this is a plain push: scanning the whole name list here made merge
+        // O(n^2) on common member names (10+ seconds on the vanilla index).
+        self.by_name
+            .entry(symbol.name.clone())
+            .or_default()
+            .push(IndexedSymbol {
+                uri: uri.to_string(),
+                symbol,
+            });
     }
 
     pub fn lookup(&self, name: &str) -> &[IndexedSymbol] {
@@ -521,7 +668,106 @@ impl SymbolIndex {
     }
 }
 
-fn index_dir_lenient(dir: &Path, workspaces: &[Workspace], index: &mut SymbolIndex) {
+/// Per-file parsed/indexed data, collected in a worker thread and merged into
+/// the final `SymbolIndex` in deterministic path order.
+#[derive(Default)]
+struct FileIndexData {
+    uri: String,
+    module: Option<String>,
+    symbols: Vec<Symbol>,
+    class_parent_ops: Vec<ClassParentOp>,
+    /// `(class name, extends)` declarations in source order.
+    class_decl_parents: Vec<(String, Option<String>)>,
+    usages: Vec<IndexedUsage>,
+    local_types: HashMap<String, String>,
+}
+
+enum ClassParentOp {
+    /// `class X : Parent` / `modded class X ...`.
+    Class {
+        name: String,
+        extends: Option<String>,
+        is_modded: bool,
+    },
+    /// `typedef Target Alias`.
+    Alias { name: String, target: String },
+}
+
+#[derive(Default)]
+struct FileStat {
+    path: String,
+    bytes: usize,
+    lines: usize,
+    parse_attempts: usize,
+    parse_ok: usize,
+    parse_fail: usize,
+    lex_ms: f64,
+    parse_ms: f64,
+    collect_ms: f64,
+    no_directives: bool,
+    skipped_parses: usize,
+    read_error: bool,
+}
+
+struct ParsedFile {
+    data: Option<FileIndexData>,
+    stat: FileStat,
+}
+
+impl FileIndexData {
+    /// Remove duplicates produced by parsing the same file under several
+    /// define profiles (client/server): symbols are deduped by
+    /// `(name, span, kind, parent)`, usages by `(name, span, role)`.
+    fn dedup(&mut self) {
+        let mut seen_symbols: HashSet<(String, usize, usize, u8, Option<String>)> =
+            HashSet::with_capacity(self.symbols.len());
+        self.symbols.retain(|s| {
+            seen_symbols.insert((
+                s.name.clone(),
+                s.span.start.offset,
+                s.span.end.offset,
+                symbol_kind_rank(&s.kind),
+                s.parent.clone(),
+            ))
+        });
+        let mut seen_usages: HashSet<(String, usize, usize, u8)> =
+            HashSet::with_capacity(self.usages.len());
+        self.usages.retain(|u| {
+            seen_usages.insert((
+                u.name.clone(),
+                u.span.start.offset,
+                u.span.end.offset,
+                usage_role_rank(u.role),
+            ))
+        });
+    }
+}
+
+fn symbol_kind_rank(kind: &SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Class => 0,
+        SymbolKind::Enum => 1,
+        SymbolKind::Function => 2,
+        SymbolKind::Method => 3,
+        SymbolKind::Field => 4,
+        SymbolKind::Variable => 5,
+        SymbolKind::Parameter => 6,
+        SymbolKind::EnumVariant => 7,
+    }
+}
+
+fn usage_role_rank(role: UsageRole) -> u8 {
+    match role {
+        UsageRole::Bare => 0,
+        UsageRole::MemberObject => 1,
+        UsageRole::MemberMember => 2,
+        UsageRole::Type => 3,
+    }
+}
+
+/// Recursively collect `.c` files in the same deterministic order as the old
+/// single-threaded walker (sorted entries, depth-first).
+fn collect_c_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -529,80 +775,134 @@ fn index_dir_lenient(dir: &Path, workspaces: &[Workspace], index: &mut SymbolInd
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            index_dir_lenient(&path, workspaces, index);
+            collect_c_files(&path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("c") {
-            index_file_lenient(&path, workspaces, index);
+            out.push(path);
         }
     }
 }
 
-fn index_file_lenient(path: &Path, workspaces: &[Workspace], index: &mut SymbolIndex) {
+/// Cheap check for any preprocessor directive. If there is none, the token
+/// stream does not depend on active defines and the file only has to be parsed
+/// once even when multiple define profiles are indexed.
+fn has_preprocessor_directives(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim_start_matches('\u{feff}').trim_start().starts_with('#'))
+}
+
+/// Read, parse (for each distinct active-defines set) and collect index data
+/// for one file. Runs inside a worker thread of `SymbolIndex::build_lenient`.
+fn index_file_lenient(path: &Path, workspaces: &[Workspace]) -> ParsedFile {
+    let path_str = path.display().to_string();
     let Ok(bytes) = std::fs::read(path) else {
-        return;
+        return ParsedFile {
+            data: None,
+            stat: FileStat {
+                path: path_str,
+                read_error: true,
+                ..Default::default()
+            },
+        };
     };
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let uri = url::Url::from_file_path(path)
         .map(|u| u.to_string())
         .unwrap_or_else(|_| format!("file://{}", path.display()));
 
-    if let Some(ws) = workspaces.first()
-        && let Some(module) = ws.module_key_for(path)
-    {
-        index.module_by_uri.insert(uri.clone(), module);
-    }
+    let no_directives = !has_preprocessor_directives(&text);
+    let mut stat = FileStat {
+        path: path_str,
+        bytes: bytes.len(),
+        lines: text.lines().count(),
+        no_directives,
+        ..Default::default()
+    };
 
-    let mut parsed_sets: Vec<HashSet<String>> = Vec::new();
+    let module = workspaces.first().and_then(|ws| ws.module_key_for(path));
+
+    let mut defines_sets: Vec<HashSet<String>> = Vec::new();
     for workspace in workspaces {
         let defines = workspace.defines_for(path);
-        if parsed_sets.iter().any(|s| s == &defines) {
-            continue;
-        }
-        parsed_sets.push(defines.clone());
-        if let Some(program) = parse_program(&text, &defines) {
-            index_program(&program, &uri, index);
+        if !defines_sets.iter().any(|s| s == &defines) {
+            defines_sets.push(defines);
         }
     }
+    if no_directives {
+        stat.skipped_parses = defines_sets.len().saturating_sub(1);
+        defines_sets.truncate(1);
+    }
+
+    let mut data = FileIndexData {
+        uri: uri.clone(),
+        module,
+        ..Default::default()
+    };
+    for defines in defines_sets {
+        stat.parse_attempts += 1;
+        let (program, lex_ms, parse_ms) = parse_program_timed(&text, &defines);
+        stat.lex_ms += lex_ms;
+        stat.parse_ms += parse_ms;
+        if let Some(program) = program {
+            stat.parse_ok += 1;
+            let t = Instant::now();
+            index_program_into(&program, &mut data);
+            stat.collect_ms += ms(t);
+        } else {
+            stat.parse_fail += 1;
+        }
+    }
+    data.dedup();
+    ParsedFile {
+        data: Some(data),
+        stat,
+    }
+}
+
+/// Lex + parse a file's text into a Program (None on a parse error), with
+/// lex/parse phase timings in milliseconds.
+fn parse_program_timed(
+    text: &str,
+    defines: &HashSet<String>,
+) -> (Option<Program>, f64, f64) {
+    let t = Instant::now();
+    let mut lexer = Lexer::new(text);
+    lexer.set_active_defines(defines);
+    let tokens = lexer.tokenize();
+    let lex_ms = ms(t);
+    let t = Instant::now();
+    let mut parser = Parser::new(tokens);
+    let program = parser.parse().ok();
+    let parse_ms = ms(t);
+    (program, lex_ms, parse_ms)
 }
 
 /// Lex + parse a file's text into a Program (None on a parse error).
 fn parse_program(text: &str, defines: &HashSet<String>) -> Option<Program> {
-    let mut lexer = Lexer::new(text);
-    lexer.set_active_defines(defines);
-    let tokens = lexer.tokenize();
-    let mut parser = Parser::new(tokens);
-    parser.parse().ok()
+    parse_program_timed(text, defines).0
 }
 
 /// Index one parsed file: register definitions (`by_name`, `class_parents`),
 /// collect identifier usages (`by_usage`), and resolve each usage's canonical
 /// scope-aware identity (`by_identity`).
-fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
+fn index_program_into(program: &Program, out: &mut FileIndexData) {
     for decl in &program.declarations {
         match decl {
             Declaration::Class(class) => {
                 // Remember extends per declaring file so duplicate class names
                 // across modules can resolve their parents per module.
-                let parent_entries = index
-                    .class_decl_parents
-                    .entry(class.name.clone())
-                    .or_default();
-                let parent_entry = (uri.to_string(), class.extends.clone());
-                if !parent_entries.contains(&parent_entry) {
-                    parent_entries.push(parent_entry);
+                let parent_entry = (class.name.clone(), class.extends.clone());
+                if !out.class_decl_parents.contains(&parent_entry) {
+                    out.class_decl_parents.push(parent_entry);
                 }
                 // A `modded class X` without `extends` must not overwrite the base
                 // `class X : Parent`'s parent (the modded class just adds members).
                 let is_modded = class.modifiers.iter().any(|m| m == "modded");
-                if is_modded && class.extends.is_none() {
-                    index.class_parents.entry(class.name.clone()).or_insert(None);
-                } else {
-                    index
-                        .class_parents
-                        .insert(class.name.clone(), class.extends.clone());
-                }
-                index.insert(
-                    uri,
-                    Symbol {
+                out.class_parent_ops.push(ClassParentOp::Class {
+                    name: class.name.clone(),
+                    extends: class.extends.clone(),
+                    is_modded,
+                });
+                out.symbols.push(Symbol {
                         name: class.name.clone(),
                         kind: SymbolKind::Class,
                         type_ref: Some(TypeRef::Class(class.name.clone())),
@@ -616,9 +916,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                     },
                 );
                 for field in &class.fields {
-                    index.insert(
-                        uri,
-                        Symbol {
+                    out.symbols.push(Symbol {
                             name: field.name.clone(),
                             kind: SymbolKind::Field,
                             type_ref: Some(field.type_ref.clone()),
@@ -633,9 +931,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                     );
                 }
                 for method in &class.methods {
-                    index.insert(
-                        uri,
-                        Symbol {
+                    out.symbols.push(Symbol {
                             name: method.name.clone(),
                             kind: SymbolKind::Method,
                             type_ref: Some(method.return_type.clone()),
@@ -651,9 +947,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                 }
             }
             Declaration::Enum(enum_decl) => {
-                index.insert(
-                    uri,
-                    Symbol {
+                out.symbols.push(Symbol {
                         name: enum_decl.name.clone(),
                         kind: SymbolKind::Enum,
                         type_ref: Some(TypeRef::Primitive("int".to_string())),
@@ -667,9 +961,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                     },
                 );
                 for variant in &enum_decl.variants {
-                    index.insert(
-                        uri,
-                        Symbol {
+                    out.symbols.push(Symbol {
                             name: format!("{}.{}", enum_decl.name, variant.name),
                             kind: SymbolKind::EnumVariant,
                             type_ref: Some(TypeRef::Primitive("int".to_string())),
@@ -684,9 +976,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                     );
                     // DayZ also exposes each variant as a C++-style global
                     // `EnumNameVariantName` (e.g. ObjIntersectView = ObjIntersect.View).
-                    index.insert(
-                        uri,
-                        Symbol {
+                    out.symbols.push(Symbol {
                             name: format!("{}{}", enum_decl.name, variant.name),
                             kind: SymbolKind::EnumVariant,
                             type_ref: Some(TypeRef::Primitive("int".to_string())),
@@ -711,14 +1001,12 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                 // (members live on `Param4`, so alias → base template class).
                 let target = type_ref_base_name(&typedef.type_ref);
                 if !is_primitive_type(&target) {
-                    index
-                        .class_parents
-                        .entry(typedef.name.clone())
-                        .or_insert(Some(target));
+                    out.class_parent_ops.push(ClassParentOp::Alias {
+                        name: typedef.name.clone(),
+                        target,
+                    });
                 }
-                index.insert(
-                    uri,
-                    Symbol {
+                out.symbols.push(Symbol {
                         name: typedef.name.clone(),
                         kind: SymbolKind::Class, // typedef acts as an alias
                         type_ref: Some(typedef.type_ref.clone()),
@@ -733,9 +1021,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                 );
             }
             Declaration::Function(method) => {
-                index.insert(
-                    uri,
-                    Symbol {
+                out.symbols.push(Symbol {
                         name: method.name.clone(),
                         kind: SymbolKind::Function,
                         type_ref: Some(method.return_type.clone()),
@@ -750,9 +1036,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                 );
             }
             Declaration::Variable(field) => {
-                index.insert(
-                    uri,
-                    Symbol {
+                out.symbols.push(Symbol {
                         name: field.name.clone(),
                         kind: SymbolKind::Variable,
                         type_ref: Some(field.type_ref.clone()),
@@ -773,25 +1057,18 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
     // alongside the definitions above. Identity resolution is deferred to a
     // second pass (after the whole project is indexed), so cross-file member
     // references resolve regardless of index order.
-    let mut usages = Vec::new();
-    let mut local_types = HashMap::new();
-    collect_usages(program, None, None, &mut local_types, &mut usages);
+    collect_usages(program, None, None, &mut out.local_types, &mut out.usages);
+}
 
-    index
-        .by_local_types
-        .entry(uri.to_string())
-        .or_default()
-        .extend(local_types);
-    for usage in usages {
-        let mut u = usage;
-        u.uri = uri.to_string();
-        let list = index.by_usage.entry(u.name.clone()).or_default();
-        if !list.iter().any(|existing| {
-            existing.uri == u.uri && existing.span == u.span && existing.role == u.role
-        }) {
-            list.push(u);
-        }
-    }
+#[cfg(test)]
+fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
+    let mut data = FileIndexData {
+        uri: uri.to_string(),
+        ..Default::default()
+    };
+    index_program_into(program, &mut data);
+    data.dedup();
+    index.apply_file_data(data);
 }
 
 impl SymbolIndex {
@@ -861,12 +1138,67 @@ impl SymbolIndex {
         self.by_identity_stale = true;
     }
 
+    /// Merge per-file data into the final index (deterministic file order).
+    fn apply_file_data(&mut self, data: FileIndexData) {
+        let uri = data.uri;
+        if let Some(module) = data.module {
+            self.module_by_uri.insert(uri.clone(), module);
+        }
+        for op in data.class_parent_ops {
+            match op {
+                ClassParentOp::Class {
+                    name,
+                    extends,
+                    is_modded,
+                } => {
+                    if is_modded && extends.is_none() {
+                        self.class_parents.entry(name).or_insert(None);
+                    } else {
+                        self.class_parents.insert(name, extends);
+                    }
+                }
+                ClassParentOp::Alias { name, target } => {
+                    self.class_parents.entry(name).or_insert(Some(target));
+                }
+            }
+        }
+        for (name, extends) in data.class_decl_parents {
+            let entries = self.class_decl_parents.entry(name).or_default();
+            let entry = (uri.clone(), extends);
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        for symbol in data.symbols {
+            self.insert(&uri, symbol);
+        }
+        if !data.local_types.is_empty() {
+            self.by_local_types
+                .entry(uri.clone())
+                .or_default()
+                .extend(data.local_types);
+        }
+        for mut usage in data.usages {
+            usage.uri = uri.clone();
+            self.by_usage
+                .entry(usage.name.clone())
+                .or_default()
+                .push(usage);
+        }
+    }
+
     /// Parse and index a single file's text (for `didOpen`/`didChange`).
     pub fn index_text(&mut self, uri: &str, text: &str, defines: &HashSet<String>) {
         let Some(program) = parse_program(text, defines) else {
             return;
         };
-        index_program(&program, uri, self);
+        let mut data = FileIndexData {
+            uri: uri.to_string(),
+            ..Default::default()
+        };
+        index_program_into(&program, &mut data);
+        data.dedup();
+        self.apply_file_data(data);
     }
 }
 
@@ -1243,6 +1575,19 @@ fn collect_expr_usages(
         | Expression::VectorLiteral(..)
         | Expression::This(..)
         | Expression::Super(..) => {}
+    }
+}
+
+#[cfg(test)]
+mod lenient_scan_tests {
+    use super::has_preprocessor_directives;
+
+    #[test]
+    fn detects_preprocessor_directives() {
+        assert!(!has_preprocessor_directives("class X {}\n// #ifdef in comment\n"));
+        assert!(has_preprocessor_directives("#ifdef SERVER\nclass X {}\n#endif\n"));
+        assert!(has_preprocessor_directives("  #define FOO 1\n"));
+        assert!(has_preprocessor_directives("\u{feff}#ifndef SERVER\n"));
     }
 }
 

@@ -22,6 +22,7 @@ enforce-script-lsp/
     ├── index.rs           # cross-file SymbolIndex + class hierarchy
     ├── lint.rs            # Enforce-specific lint checks
     ├── layout.rs          # DayZ .layout GUI parser + validator
+    ├── perf_log.rs        # JSONL performance logger (/var/logs/enforce-script-lsp)
     ├── lsp.rs             # LSP server implementation (tower-lsp)
     └── utils/             # Utility modules
         ├── mod.rs         # Module declarations with doc comments
@@ -112,7 +113,17 @@ each usage to a scope-aware identity (`g:`/`m:`/`l:`) into `by_identity` (powers
 member/return types and parameter lists for type checking). `build_lenient(&[Workspace])`
 builds an index union over the client and server define profiles: each file is parsed once per
 distinct defines set, so navigation sees symbols from both `#ifdef SERVER` branches while every
-parse remains syntactically valid.
+parse remains syntactically valid. Files without preprocessor directives are parsed only once;
+per-file parse/collect runs in parallel (scoped threads) and is deduplicated before a
+deterministic sorted merge. `Workspace::derive_with_default_defines` reuses the discovered
+configs/styles for the second profile (only preload defines are re-collected).
+
+**Performance logging** (`src/perf_log.rs`): enabled from `lsp::start_server()` only. Writes
+JSONL per run to `/var/logs/enforce-script-lsp/` (env `ENFORCE_LSP_LOG_DIR` overrides; fallback
+`/tmp/enforce-script-lsp/logs/`): workspace build/derive, index parse stats (files, attempts,
+duplicate/skipped parses, wall/sum ms, slowest 5 files), identity resolution, per-document
+analysis (`env_ms`/`semantic_ms`/`lint_ms`/…), debounced re-index, profile switch and
+`config.cpp` rebuild. Unit tests do not initialize the logger, so they write nothing.
 
 ### 6. Lint (`src/lint.rs`)
 Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine limits): long

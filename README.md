@@ -275,10 +275,24 @@ ls -li /proc/$(pgrep -f 'enforce-script-lsp --stdio')/exe   # "(deleted)" = stal
 - **`workspace.rs`** - `config.cpp` discovery, prefix map, compiled directories, `defines_for`,
   module keys and `.styles` style names
 - **`layout.rs`** - `.layout` GUI parser/validator (diagnostics for brace/attribute/style/widget errors)
-- **`index.rs`** - cross-file `SymbolIndex` (name → occurrences) + class hierarchy
+- **`index.rs`** - cross-file `SymbolIndex` (name → occurrences) + class hierarchy; builds
+  leniently across client/server profiles with parallel parsing (files without preprocessor
+  directives are parsed once)
 - **`lint.rs`** - Enforce-specific lint checks
+- **`perf_log.rs`** - JSONL performance logger (startup/request phases; enabled by the LSP
+  entry point only, so tests do not write logs)
 - **`lsp.rs`** - LSP server implementation using tower-lsp
 - **`main.rs`** - Entry point that starts the LSP server
+
+### Performance logging
+
+The LSP writes one JSONL log per server run to `/var/logs/enforce-script-lsp/`
+(override with `ENFORCE_LSP_LOG_DIR`; falls back to `/tmp/enforce-script-lsp/logs/`
+when the directory is not writable). Events cover workspace build/derivation,
+parallel index parse (file/attempt counts, slowest files), identity resolution,
+per-document analysis (`env_ms`, `semantic_ms`, `lint_ms`), debounced re-index,
+profile switch and `config.cpp` rebuilds. Each line carries `ts_ms`, `uptime_ms`,
+`pid`, `event`.
 
 ### Key Data Structures
 

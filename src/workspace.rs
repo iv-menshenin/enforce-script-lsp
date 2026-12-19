@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use regex::Regex;
+
+use crate::perf_log::{event, ms};
 
 /// One module's `config.cpp` (a `CfgMods` entry).
 #[derive(Debug, Clone)]
@@ -121,8 +124,14 @@ impl Workspace {
         default_defines: Vec<String>,
         overrides: &HashMap<PathBuf, String>,
     ) -> Workspace {
+        let total_start = Instant::now();
         let default_defines: HashSet<String> = default_defines.into_iter().collect();
+
+        let t = Instant::now();
         let root_configs = discover_config_files(root);
+        let discover_root_ms = ms(t);
+
+        let t = Instant::now();
         let mut configs = Vec::new();
         for path in &root_configs {
             let text = overrides
@@ -133,10 +142,14 @@ impl Workspace {
                 configs.push(parse_config(path, &text));
             }
         }
+        let load_root_configs_ms = ms(t);
+        let root_configs_count = root_configs.len();
+
         // Dependency roots also have config.cpp files (Expansion / COT /
         // frameworks): collect their `defines[]` for `defines_for`, but do not
         // add their `files[]` to `compiled_dirs` (dependency roots are indexed
         // separately and would otherwise be indexed twice).
+        let t = Instant::now();
         for dep in &dependency_roots {
             for path in discover_config_files(dep) {
                 let text = overrides
@@ -148,8 +161,11 @@ impl Workspace {
                 }
             }
         }
+        let load_dep_configs_ms = ms(t);
+        let dep_configs_count = configs.len().saturating_sub(root_configs_count);
 
         // prefix → directory: learn from every root config.cpp that declares it.
+        let t = Instant::now();
         let mut prefix_map: HashMap<String, PathBuf> = HashMap::new();
         for cfg in &configs {
             if !cfg.path.starts_with(root) {
@@ -187,12 +203,18 @@ impl Workspace {
                 }
             }
         }
+        let map_dirs_ms = ms(t);
 
+        let t = Instant::now();
         let preload_defines =
             collect_preload_defines(root, &dependency_roots, &default_defines);
-        let style_names = collect_style_names(root, &dependency_roots);
+        let preload_ms = ms(t);
 
-        Workspace {
+        let t = Instant::now();
+        let style_names = collect_style_names(root, &dependency_roots);
+        let styles_ms = ms(t);
+
+        let workspace = Workspace {
             root: root.to_path_buf(),
             dependency_roots,
             configs,
@@ -201,7 +223,65 @@ impl Workspace {
             default_defines,
             preload_defines,
             style_names,
-        }
+        };
+        event(
+            "ws.build",
+            serde_json::json!({
+                "root": root.display().to_string(),
+                "configs": workspace.configs.len(),
+                "root_configs": root_configs_count,
+                "dep_configs": dep_configs_count,
+                "compiled_dirs": workspace.compiled_dirs.len(),
+                "default_defines": workspace.default_defines.len(),
+                "preload_defines": workspace.preload_defines.len(),
+                "styles": workspace.style_names.len(),
+                "discover_root_ms": discover_root_ms,
+                "load_root_configs_ms": load_root_configs_ms,
+                "load_dep_configs_ms": load_dep_configs_ms,
+                "map_dirs_ms": map_dirs_ms,
+                "preload_ms": preload_ms,
+                "styles_ms": styles_ms,
+                "total_ms": ms(total_start),
+            }),
+        );
+        workspace
+    }
+
+    /// Derive a variant of this workspace with a different set of default
+    /// defines (e.g. the other client/server profile), reusing the already
+    /// discovered configs, compiled dirs and style names. Only the preload
+    /// defines have to be re-collected because their `#ifdef`s depend on the
+    /// active defines.
+    pub fn derive_with_default_defines(&self, default_defines: Vec<String>) -> Workspace {
+        let total_start = Instant::now();
+        let default_defines: HashSet<String> = default_defines.into_iter().collect();
+        let t = Instant::now();
+        let preload_defines =
+            collect_preload_defines(&self.root, &self.dependency_roots, &default_defines);
+        let preload_ms = ms(t);
+        let workspace = Workspace {
+            root: self.root.clone(),
+            dependency_roots: self.dependency_roots.clone(),
+            configs: self.configs.clone(),
+            prefix_map: self.prefix_map.clone(),
+            compiled_dirs: self.compiled_dirs.clone(),
+            default_defines,
+            preload_defines,
+            style_names: self.style_names.clone(),
+        };
+        event(
+            "ws.derive",
+            serde_json::json!({
+                "root": workspace.root.display().to_string(),
+                "configs": workspace.configs.len(),
+                "compiled_dirs": workspace.compiled_dirs.len(),
+                "default_defines": workspace.default_defines.len(),
+                "preload_defines": workspace.preload_defines.len(),
+                "preload_ms": preload_ms,
+                "total_ms": ms(total_start),
+            }),
+        );
+        workspace
     }
 
     /// Whether a script file lives under a compiled directory.

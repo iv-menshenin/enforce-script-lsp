@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 /// LSP Server implementation for Enforce Script
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -13,6 +13,7 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 use crate::lexer::Lexer;
 use crate::index::{IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole};
 use crate::lint::{lint, LintConfig, LintIssue};
+use crate::perf_log::{event, ms};
 use crate::parser::{
     type_ref_base_name, Class, Declaration, Expression, Parser, Program, Span, Statement,
 };
@@ -67,29 +68,66 @@ impl LaunchConfig {
 fn build_workspace_and_index(
     launch: &LaunchConfig,
     overrides: &HashMap<PathBuf, String>,
+    seed: Option<Workspace>,
 ) -> (Workspace, SymbolIndex) {
+    let total_start = Instant::now();
     let client_defaults = launch.effective_defaults_for("client");
     let server_defaults = launch.effective_defaults_for("server");
-    let mut workspaces = vec![Workspace::build_with_overrides(
-        &launch.root,
-        launch.dependency_roots.clone(),
-        client_defaults.clone(),
-        overrides,
-    )];
-    if server_defaults != client_defaults {
-        workspaces.push(Workspace::build_with_overrides(
+    let client_set: HashSet<String> = client_defaults.iter().cloned().collect();
+    let server_set: HashSet<String> = server_defaults.iter().cloned().collect();
+    let seed = if overrides.is_empty() { seed } else { None };
+
+    let reused_client = seed
+        .as_ref()
+        .is_some_and(|ws| ws.default_defines == client_set);
+    let mut derived_client = false;
+    let mut full_workspace_builds = 0usize;
+    let t = Instant::now();
+    let client_ws = if reused_client {
+        seed.clone().expect("checked above")
+    } else if let Some(seed) = seed.as_ref() {
+        // Seed is the active server-profile workspace; reuse its scanned
+        // configs/styles and only recompute preload defines for the client set.
+        derived_client = true;
+        seed.derive_with_default_defines(client_defaults.clone())
+    } else {
+        full_workspace_builds += 1;
+        Workspace::build_with_overrides(
             &launch.root,
             launch.dependency_roots.clone(),
-            server_defaults.clone(),
+            client_defaults.clone(),
             overrides,
-        ));
-    }
-    let active_defaults = if launch.active_profile == "server" {
-        server_defaults
-    } else {
-        client_defaults
+        )
     };
-    let active_set: HashSet<String> = active_defaults.into_iter().collect();
+    let client_ws_ms = ms(t);
+    let mut workspaces = vec![client_ws];
+
+    let mut reused_server = false;
+    let mut derived_server = false;
+    let mut server_ws_ms = 0.0;
+    if server_set != client_set {
+        reused_server = seed
+            .as_ref()
+            .is_some_and(|ws| ws.default_defines == server_set);
+        let t = Instant::now();
+        if reused_server {
+            workspaces.push(seed.clone().expect("checked above"));
+        } else {
+            // Derive from the client workspace instead of re-discovering all
+            // config.cpp files/preloads/styles from disk.
+            derived_server = true;
+            let client_ws = &workspaces[0];
+            let server_ws = client_ws.derive_with_default_defines(server_defaults.clone());
+            workspaces.push(server_ws);
+        }
+        server_ws_ms = ms(t);
+    }
+
+    let active_set: HashSet<String> = if launch.active_profile == "server" {
+        server_set
+    } else {
+        client_set
+    };
     let active_workspace = workspaces
         .iter()
         .find(|ws| ws.default_defines == active_set)
@@ -102,6 +140,21 @@ fn build_workspace_and_index(
                 overrides,
             )
         });
+    event(
+        "idx.workspaces",
+        serde_json::json!({
+            "client_ws_ms": client_ws_ms,
+            "server_ws_ms": server_ws_ms,
+            "reused_client": reused_client,
+            "reused_server": reused_server,
+            "derived_client": derived_client,
+            "derived_server": derived_server,
+            "full_workspace_builds": full_workspace_builds,
+            "workspace_count": workspaces.len(),
+            "profiles_differ": server_defaults != client_defaults,
+            "total_ms": ms(total_start),
+        }),
+    );
     let index = SymbolIndex::build_lenient(&workspaces);
     (active_workspace, index)
 }
@@ -151,14 +204,23 @@ impl Backend {
     }
 
     async fn reanalyze_open_documents(&self) {
+        let start = Instant::now();
         let docs: Vec<(String, String)> = self
             .documents
             .iter()
             .map(|d| (d.key().clone(), d.value().text.clone()))
             .collect();
+        let count = docs.len();
         for (uri, text) in docs {
             self.analyze_document(&uri, &text).await;
         }
+        event(
+            "reanalyze_open",
+            serde_json::json!({
+                "docs": count,
+                "ms": ms(start),
+            }),
+        );
     }
 
     /// Switch the active defines profile (`client` or `server`) and rebuild the
@@ -175,11 +237,22 @@ impl Backend {
         if launch.active_profile == profile {
             return true;
         }
+        let start = Instant::now();
+        let old_profile = launch.active_profile.clone();
         launch.active_profile = profile.to_string();
         let build_launch = launch.clone();
         let overrides = collect_config_overrides(&self.documents);
+        let current_workspace = self.workspace.read().unwrap().clone();
+        let t = Instant::now();
         let Ok(workspace) = tokio::task::spawn_blocking(move || {
             let defaults = build_launch.effective_defaults();
+            let defaults_set: HashSet<String> = defaults.iter().cloned().collect();
+            if overrides.is_empty()
+                && let Some(ws) = current_workspace
+                && ws.default_defines != defaults_set
+            {
+                return ws.derive_with_default_defines(defaults);
+            }
             Workspace::build_with_overrides(
                 &build_launch.root,
                 build_launch.dependency_roots.clone(),
@@ -191,9 +264,21 @@ impl Backend {
         else {
             return false;
         };
+        let ws_build_ms = ms(t);
         *self.workspace.write().unwrap() = Some(workspace);
         *self.launch.write().unwrap() = Some(launch);
+        let t = Instant::now();
         self.reanalyze_open_documents().await;
+        event(
+            "profile.switch",
+            serde_json::json!({
+                "from": old_profile,
+                "to": profile,
+                "ws_build_ms": ws_build_ms,
+                "reanalyze_ms": ms(t),
+                "total_ms": ms(start),
+            }),
+        );
         true
     }
 
@@ -214,16 +299,19 @@ impl Backend {
             if generation != gen_counter.load(Ordering::SeqCst) {
                 return;
             }
+            let total_start = Instant::now();
             let launch_cfg = launch.read().unwrap().clone();
             let Some(launch_cfg) = launch_cfg else {
                 return;
             };
             let overrides = collect_config_overrides(&documents);
+            let t = Instant::now();
             let built = tokio::task::spawn_blocking(move || {
-                build_workspace_and_index(&launch_cfg, &overrides)
+                build_workspace_and_index(&launch_cfg, &overrides, None)
             })
             .await
             .ok();
+            let build_ms = ms(t);
             let Some((new_ws, new_index)) = built else {
                 return;
             };
@@ -233,6 +321,8 @@ impl Backend {
                 .iter()
                 .map(|d| (d.key().clone(), d.value().text.clone()))
                 .collect();
+            let docs_count = open.len();
+            let t = Instant::now();
             for (uri, text) in open {
                 Backend::analyze_document_impl(
                     &uri,
@@ -246,6 +336,15 @@ impl Backend {
                 )
                 .await;
             }
+            event(
+                "ws.rebuild",
+                serde_json::json!({
+                    "ws_index_ms": build_ms,
+                    "reanalyze_ms": ms(t),
+                    "docs": docs_count,
+                    "total_ms": ms(total_start),
+                }),
+            );
         });
     }
 
@@ -295,26 +394,35 @@ impl Backend {
             if generation != gen_counter.load(Ordering::SeqCst) {
                 return; // a newer change superseded this one
             }
+            let total_start = Instant::now();
             let changed: Vec<(String, String)> = dirty
                 .iter()
                 .map(|d| (d.key().clone(), d.value().clone()))
                 .collect();
             dirty.clear();
+            let changed_count = changed.len();
+            let t = Instant::now();
+            let mut defines_ms = 0.0f64;
             {
                 let mut guard = symbol_index.write().unwrap();
                 if let Some(index) = guard.as_mut() {
                     for (uri, text) in &changed {
+                        let td = Instant::now();
                         let defines = Backend::defines_for_uri(uri, &workspace);
+                        defines_ms += ms(td);
                         index.remove_file(uri);
                         index.index_text(uri, text, &defines);
                     }
                 }
             }
+            let index_ms = ms(t);
             // Re-analyze open documents so their diagnostics reflect the new index.
             let open: Vec<(String, String)> = documents
                 .iter()
                 .map(|d| (d.key().clone(), d.value().text.clone()))
                 .collect();
+            let docs_count = open.len();
+            let t = Instant::now();
             for (uri, text) in open {
                 Backend::analyze_document_impl(
                     &uri,
@@ -328,6 +436,17 @@ impl Backend {
                 )
                 .await;
             }
+            event(
+                "reindex",
+                serde_json::json!({
+                    "changed_files": changed_count,
+                    "defines_ms": defines_ms,
+                    "index_ms": index_ms,
+                    "reanalyze_docs": docs_count,
+                    "reanalyze_ms": ms(t),
+                    "total_ms": ms(total_start),
+                }),
+            );
         });
     }
 
@@ -341,11 +460,13 @@ impl Backend {
     documents: &Arc<DashMap<String, DocumentData>>,
     client: &Client,
 ) {
+    let analyze_start = Instant::now();
     if is_layout_uri(uri) {
         let style_names = {
             let guard = workspace.read().unwrap();
             guard.as_ref().map(|ws| ws.style_names.clone())
         };
+        let t = Instant::now();
         let ctx = crate::layout::LayoutContext {
             style_names: style_names.as_ref(),
         };
@@ -353,6 +474,15 @@ impl Backend {
             .into_iter()
             .map(layout_diagnostic_to_lsp)
             .collect();
+        let layout_ms = ms(t);
+        let errors = diagnostics
+            .iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::WARNING))
+            .count();
         documents.insert(
             uri.to_string(),
             DocumentData {
@@ -363,133 +493,189 @@ impl Backend {
             },
         );
         let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
+        let t = Instant::now();
         client
             .publish_diagnostics(uri_parsed, diagnostics, None)
             .await;
+        let publish_ms = ms(t);
+        event(
+            "doc.analyze",
+            serde_json::json!({
+                "uri": uri,
+                "layout": true,
+                "layout_ms": layout_ms,
+                "publish_ms": publish_ms,
+                "total_ms": ms(analyze_start),
+                "errors": errors,
+                "warnings": warnings,
+            }),
+        );
         return;
     }
 
+    let t = Instant::now();
     let defines = Self::defines_for_uri(uri, workspace);
+    let defines_ms = ms(t);
 
-        let mut lexer = Lexer::new(text);
-        lexer.set_active_defines(&defines);
-        let tokens = lexer.tokenize();
-        let tokens_for_lint = tokens.clone();
+    let t = Instant::now();
+    let mut lexer = Lexer::new(text);
+    lexer.set_active_defines(&defines);
+    let tokens = lexer.tokenize();
+    let tokens_for_lint = tokens.clone();
+    let lex_ms = ms(t);
 
-        let mut diagnostics = Vec::new();
-
-        let mut parser = Parser::new(tokens);
-        let program = match parser.parse() {
-            Ok(prog) => {
-                // Collect parser errors even when parse succeeds (due to error recovery)
-                for error in parser.get_errors() {
-                    diagnostics.push(create_diagnostic(error.clone(), DiagnosticSeverity::ERROR));
-                }
-                // Missing-`;` automatic-semicolon-insertion warnings.
-                for warning in parser.get_warnings() {
-                    diagnostics.push(create_diagnostic(warning.clone(), DiagnosticSeverity::WARNING));
-                }
-                Some(prog)
+    let mut diagnostics = Vec::new();
+    let t = Instant::now();
+    let mut parser = Parser::new(tokens);
+    let program = match parser.parse() {
+        Ok(prog) => {
+            // Collect parser errors even when parse succeeds (due to error recovery)
+            for error in parser.get_errors() {
+                diagnostics.push(create_diagnostic(error.clone(), DiagnosticSeverity::ERROR));
             }
-            Err(e) => {
-                let message = format!("Parse error: {}", e);
-                diagnostics.push(create_diagnostic(message, DiagnosticSeverity::ERROR));
-                // Also collect any accumulated errors
-                for error in parser.get_errors() {
-                    diagnostics.push(create_diagnostic(error.clone(), DiagnosticSeverity::ERROR));
-                }
-                for warning in parser.get_warnings() {
-                    diagnostics.push(create_diagnostic(warning.clone(), DiagnosticSeverity::WARNING));
-                }
-                None
+            // Missing-`;` automatic-semicolon-insertion warnings.
+            for warning in parser.get_warnings() {
+                diagnostics.push(create_diagnostic(warning.clone(), DiagnosticSeverity::WARNING));
             }
-        };
-
-        let symbol_table = if let Some(ref prog) = program {
-            let mut analyzer = SemanticAnalyzer::new();
-            // Resolve cross-file identifiers (globals, inherited members). While
-            // the index is still building, suppress "undefined identifier"
-            // warnings — cross-file symbols would otherwise read as undefined.
-            let index_ready = {
-                let index = symbol_index.read().unwrap();
-                if let Some(index) = index.as_ref() {
-                    analyzer.set_global_environment(index.environment_for_uri(uri));
-                }
-                index.is_some()
-            };
-            analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
-            analyzer.set_suppress_undefined(!index_ready);
-            match analyzer.analyze(prog) {
-                Ok(_) => {
-                    // Add warnings as diagnostics
-                    for warning in analyzer.get_warnings() {
-                        diagnostics.push(create_diagnostic(
-                            warning.clone(),
-                            DiagnosticSeverity::WARNING,
-                        ));
-                    }
-                    Some(analyzer.get_symbol_table().clone())
-                }
-                Err(errors) => {
-                    for error in errors {
-                        diagnostics.push(create_diagnostic(error, DiagnosticSeverity::ERROR));
-                    }
-                    Some(analyzer.get_symbol_table().clone())
-                }
+            Some(prog)
+        }
+        Err(e) => {
+            let message = format!("Parse error: {}", e);
+            diagnostics.push(create_diagnostic(message, DiagnosticSeverity::ERROR));
+            // Also collect any accumulated errors
+            for error in parser.get_errors() {
+                diagnostics.push(create_diagnostic(error.clone(), DiagnosticSeverity::ERROR));
             }
-        } else {
+            for warning in parser.get_warnings() {
+                diagnostics.push(create_diagnostic(warning.clone(), DiagnosticSeverity::WARNING));
+            }
             None
-        };
-
-        // Enforce-specific lint checks (chained operators, line break after '.', ...).
-        if let Some(ref prog) = program {
-            let lint_cfg = lint_config.read().unwrap();
-            for issue in lint(prog, &tokens_for_lint, &lint_cfg) {
-                diagnostics.push(lint_issue_to_diagnostic(issue));
-            }
         }
+    };
+    let parse_ms = ms(t);
 
-        documents.insert(
-            uri.to_string(),
-            DocumentData {
-                text: text.to_string(),
-                program,
-                symbol_table,
-                diagnostics: diagnostics.clone(),
-            },
-        );
+    let mut env_ms = 0.0f64;
+    let mut semantic_ms = 0.0f64;
+    let symbol_table = if let Some(ref prog) = program {
+        let mut analyzer = SemanticAnalyzer::new();
+        // Resolve cross-file identifiers (globals, inherited members). While
+        // the index is still building, suppress "undefined identifier"
+        // warnings — cross-file symbols would otherwise read as undefined.
+        let t = Instant::now();
+        let index_ready = {
+            let index = symbol_index.read().unwrap();
+            if let Some(index) = index.as_ref() {
+                analyzer.set_global_environment(index.environment_for_uri(uri));
+            }
+            index.is_some()
+        };
+        env_ms = ms(t);
+        analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
+        analyzer.set_suppress_undefined(!index_ready);
+        let t = Instant::now();
+        let result = match analyzer.analyze(prog) {
+            Ok(_) => {
+                // Add warnings as diagnostics
+                for warning in analyzer.get_warnings() {
+                    diagnostics.push(create_diagnostic(
+                        warning.clone(),
+                        DiagnosticSeverity::WARNING,
+                    ));
+                }
+                Some(analyzer.get_symbol_table().clone())
+            }
+            Err(errors) => {
+                for error in errors {
+                    diagnostics.push(create_diagnostic(error, DiagnosticSeverity::ERROR));
+                }
+                Some(analyzer.get_symbol_table().clone())
+            }
+        };
+        semantic_ms = ms(t);
+        result
+    } else {
+        None
+    };
 
-        // Warn when a script file is not under any compiled directory (config.cpp files[]).
-        if let Some(ws) = workspace.read().unwrap().as_ref() {
-            if let Ok(url) = Url::parse(uri) {
-                if let Ok(path) = url.to_file_path() {
-                    let is_config =
-                        path.file_name().and_then(|n| n.to_str()) == Some("config.cpp");
-                    let is_script = path.extension().and_then(|e| e.to_str()) == Some("c");
-                    // Only flag the project's own files: dependency roots
-                    // (vanilla/Expansion) have no config.cpp in our workspace, so
-                    // every one of their files would otherwise be flagged.
-                    let in_dependency = ws
-                        .dependency_roots
-                        .iter()
-                        .any(|d| path.starts_with(d));
-                    if is_script && !is_config && !ws.is_compiled(&path) && !in_dependency {
-                        diagnostics.push(create_diagnostic(
-                            "File is not included in any module's files[] — excluded from compilation"
-                                .to_string(),
-                            DiagnosticSeverity::WARNING,
-                        ));
-                    }
+    // Enforce-specific lint checks (chained operators, line break after '.', ...).
+    let t = Instant::now();
+    if let Some(ref prog) = program {
+        let lint_cfg = lint_config.read().unwrap();
+        for issue in lint(prog, &tokens_for_lint, &lint_cfg) {
+            diagnostics.push(lint_issue_to_diagnostic(issue));
+        }
+    }
+    let lint_ms = ms(t);
+
+    documents.insert(
+        uri.to_string(),
+        DocumentData {
+            text: text.to_string(),
+            program,
+            symbol_table,
+            diagnostics: diagnostics.clone(),
+        },
+    );
+
+    // Warn when a script file is not under any compiled directory (config.cpp files[]).
+    if let Some(ws) = workspace.read().unwrap().as_ref() {
+        if let Ok(url) = Url::parse(uri) {
+            if let Ok(path) = url.to_file_path() {
+                let is_config =
+                    path.file_name().and_then(|n| n.to_str()) == Some("config.cpp");
+                let is_script = path.extension().and_then(|e| e.to_str()) == Some("c");
+                // Only flag the project's own files: dependency roots
+                // (vanilla/Expansion) have no config.cpp in our workspace, so
+                // every one of their files would otherwise be flagged.
+                let in_dependency = ws
+                    .dependency_roots
+                    .iter()
+                    .any(|d| path.starts_with(d));
+                if is_script && !is_config && !ws.is_compiled(&path) && !in_dependency {
+                    diagnostics.push(create_diagnostic(
+                        "File is not included in any module's files[] — excluded from compilation"
+                            .to_string(),
+                        DiagnosticSeverity::WARNING,
+                    ));
                 }
             }
         }
-
-        // Publish diagnostics
-        let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
-        client
-            .publish_diagnostics(uri_parsed, diagnostics, None)
-            .await;
     }
+
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .count();
+    let warnings = diagnostics
+        .iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::WARNING))
+        .count();
+    // Publish diagnostics
+    let t = Instant::now();
+    let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
+    client
+        .publish_diagnostics(uri_parsed, diagnostics, None)
+        .await;
+    let publish_ms = ms(t);
+    event(
+        "doc.analyze",
+        serde_json::json!({
+            "uri": uri,
+            "layout": false,
+            "bytes": text.len(),
+            "defines_ms": defines_ms,
+            "lex_ms": lex_ms,
+            "parse_ms": parse_ms,
+            "env_ms": env_ms,
+            "semantic_ms": semantic_ms,
+            "lint_ms": lint_ms,
+            "publish_ms": publish_ms,
+            "total_ms": ms(analyze_start),
+            "errors": errors,
+            "warnings": warnings,
+        }),
+    );
+}
 
     fn get_completions(&self, uri: &str, position: Position) -> Vec<CompletionItem> {
         // Member access: `obj.` → offer the members of `obj`'s type (not everything).
@@ -1862,6 +2048,7 @@ fn find_member_in_hierarchy_skip_uri<'a>(
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let init_start = Instant::now();
         // Discover config.cpp files and build the workspace model from rootUri,
         // falling back to workspaceFolders (clients that omit deprecated rootUri).
         if let Some(uri) = root_uri_from_params(&params) {
@@ -1890,6 +2077,20 @@ impl LanguageServer for Backend {
                     &root,
                     launch.dependency_roots.clone(),
                     effective,
+                );
+                event(
+                    "init.total",
+                    serde_json::json!({
+                        "ms": ms(init_start),
+                        "root": root.display().to_string(),
+                        "dependency_roots": launch.dependency_roots.len(),
+                        "default_defines": launch.default_defines.len(),
+                        "server_defines": launch.server_defines.len(),
+                        "client_defines": launch.client_defines.len(),
+                        "active_profile": launch.active_profile,
+                        "configs": workspace.configs.len(),
+                        "compiled_dirs": workspace.compiled_dirs.len(),
+                    }),
                 );
                 *self.workspace.write().unwrap() = Some(workspace);
                 *self.launch.write().unwrap() = Some(launch);
@@ -1965,30 +2166,53 @@ impl LanguageServer for Backend {
 
     async fn initialized(&self, _: InitializedParams) {
         // Build the cross-file symbol index on a blocking thread so the server
-        // stays responsive during the (cold) ~40s vanilla-pack build.
+        // stays responsive during the (cold) vanilla-pack build.
+        let start = Instant::now();
         let launch = self.launch.read().unwrap().clone();
         let overrides = collect_config_overrides(&self.documents);
+        // Reuse the workspace already built in `initialize()` (same root,
+        // dependency roots, defaults and no unsaved config overrides) for one of
+        // the profiles instead of scanning configs/preloads/styles again.
+        let seed = if overrides.is_empty() {
+            self.workspace.read().unwrap().clone()
+        } else {
+            None
+        };
         let ws = self.workspace.clone();
-        let index = tokio::task::spawn_blocking(move || {
+        let built = tokio::task::spawn_blocking(move || {
             if let Some(launch) = launch {
-                return Some(build_workspace_and_index(&launch, &overrides).1);
+                return Some(build_workspace_and_index(&launch, &overrides, seed));
             }
             let ws = ws.read().unwrap();
-            ws.as_ref().map(SymbolIndex::build)
+            ws.as_ref().map(|workspace| (workspace.clone(), SymbolIndex::build(workspace)))
         })
         .await
         .ok()
         .flatten();
 
-        let Some(index) = index else {
+        let Some((active_workspace, index)) = built else {
             return;
         };
+        let build_ms = ms(start);
         let n = index.by_name.len();
+        *self.workspace.write().unwrap() = Some(active_workspace);
         *self.symbol_index.write().unwrap() = Some(index);
 
         // Re-analyze documents opened while the index was building, so their
         // diagnostics get cross-file resolution (they were analyzed without it).
+        let t = Instant::now();
         self.reanalyze_open_documents().await;
+        let reanalyze_ms = ms(t);
+        event(
+            "startup.ready",
+            serde_json::json!({
+                "indexed_symbols": n,
+                "build_ms": build_ms,
+                "reanalyze_ms": reanalyze_ms,
+                "open_docs": self.documents.len(),
+                "total_ms": crate::perf_log::uptime_ms(),
+            }),
+        );
 
         self.client
             .log_message(
@@ -2494,6 +2718,13 @@ impl LanguageServer for Backend {
 }
 
 pub async fn start_server() {
+    crate::perf_log::init();
+    event(
+        "process.start",
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    );
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
