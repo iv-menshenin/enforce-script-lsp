@@ -49,4 +49,4 @@ classKey.ToLower();
 
 ## Статус после ответа LSP-разработчика (index.md)
 - **Исправлено (основное):** `string.ToLower()` резолвится из `1_core/proto/enstring.c` как `proto int ToLower()`. Hover показывает `ToLower(): int`; `string x = s.ToLower()` даёт `Incompatible type`, передача `s.ToLower()` в `string`-параметр — `Incompatible parameter`. Root-проблема тоже закрыта (автоопределение root + настройки `dayz-devaliada`).
-- **Остаётся:** предупреждение при использовании `ToLower()`/`ToUpper()` внутри строковой конкатенации (`"c:" + objType.ToLower()`) — компилируется молча, но даёт неверный ключ и мутирует строку. Это линтер-правило (обсуждается отдельно); отдельной подсказки «мутирует строку, возвращает int» пока нет.
+- **Исправлено (линтер):** `ToLower()`/`ToUpper()` в строковой конкатенации (`"c:" + objType.ToLower()`) теперь дают WARNING линтера: «mutates the string in place and returns int; do not use it in a string '+' concatenation». Отдельной подсказки «мутирует строку, возвращает int» в hover нет — тип (`int`) и сообщение линтера достаточны.

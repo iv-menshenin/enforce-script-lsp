@@ -45,4 +45,4 @@ static void Prune()
 ## Статус после ответа LSP-разработчика (index.md)
 - **Исправлено:** `Object` не имеет `IsSetForDeletion` (метод объявлен у `EntityAI`). `obj.IsSetForDeletion()` на статическом типе `Object` → `ERROR: Undefined member 'IsSetForDeletion' on type 'Object'`; после `EntityAI.Cast(obj)` — корректно без ошибки.
 - Проверено unit-тестом и изолированным E2E; с корректным root (автоопределение в `lsp_query.py`, настройки `dayz-devaliada` с COT root + Expansion defines) и профилем `server` диагностика ловит ошибку.
-- **Остаётся (мелкое, из ожидания):** в тексте диагностики нет подсказки, что метод есть у наследника (`EntityAI`) — только `Undefined member`.
+- **Исправлено (подсказка):** диагностика теперь подсказывает наследника: `Undefined member 'IsSetForDeletion' on type 'Object' ... (exists on derived class 'EntityAI'; cast first, e.g. EntityAI.Cast(...))`. Подсказка генерическая (поиск члена в ближайшем наследнике), не завязана на конкретный класс.

@@ -50,4 +50,4 @@ diagnostic `undefined function` с подсказкой `Show(false)`.
 
 ## Статус после ответа LSP-разработчика (index.md)
 - **Исправлено:** `Widget`/`ButtonWidget` не имеют `Hide()` (есть `Show(bool)`). `button.Hide()` → `ERROR: Undefined member 'Hide' on type 'ButtonWidget'`; `button.Show(false)` — без ошибки. Клиентская ветка (`#ifndef SERVER`) активна в профиле `client` (по умолчанию).
-- **Остаётся (мелкое, из ожидания):** в тексте диагностики нет подсказки `Show(false)` — только `Undefined member`.
+- **Решение по подсказке `Show(false)`:** не добавляем — это недоработка документации, а не LSP; молчаливой ошибки `Hide()` не оставляет (`Undefined member` уже ловится). Генерическая подсказка по наследнику (`exists on derived class ...`) добавлена для случаев вида `Object.IsSetForDeletion`.
