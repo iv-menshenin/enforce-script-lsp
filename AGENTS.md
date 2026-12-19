@@ -21,6 +21,7 @@ enforce-script-lsp/
     ├── workspace.rs       # config.cpp discovery, prefix map, compiled dirs
     ├── index.rs           # cross-file SymbolIndex + class hierarchy
     ├── lint.rs            # Enforce-specific lint checks
+    ├── layout.rs          # DayZ .layout GUI parser + validator
     ├── lsp.rs             # LSP server implementation (tower-lsp)
     └── utils/             # Utility modules
         ├── mod.rs         # Module declarations with doc comments
@@ -42,6 +43,7 @@ enforce-script-lsp/
   - Single-line (`//`) and multi-line (`/* */`) comments
   - Vector literals (e.g., `"1 2 3"`)
   - The `#ifdef`/`#ifndef`/`#else`/`#endif` preprocessor (evaluated against active defines)
+  - In-file `#define`/`#undef` in active branches
   - Primitive types as objects/values: `string`/`float`/`int`/`bool`/`vector`/`typename`
     followed by `.` are emitted as identifiers so `string.Empty` is a member access.
 
@@ -75,6 +77,12 @@ enforce-script-lsp/
   - Scope management (global, class, method, block)
   - Class hierarchy tracking
   - Cross-file resolution via `GlobalEnvironment` (globals, class hierarchy, inherited members)
+  - Member existence validation for known static types (fields/methods, inheritance,
+    `modded class`, implicit `Class` root); unknown/dynamic types are skipped
+  - Conservative type checking for initializers/assignments, call arguments and `return`
+    (`Incompatible parameter`, `Incompatible type`); `void` native parameters act as a
+    generic "any value" placeholder; unknown/generic/overloaded callables are skipped
+  - Duplicate declaration diagnostics (method-scoped, including `foreach` variables)
 
 ### 4. Workspace (`src/workspace.rs`)
 Discovers every `config.cpp` under the project root, parses `dir`/`files[]`/`defines[]`, and
@@ -82,8 +90,14 @@ builds:
 - `prefix_map`: `files[]` prefix (`my_mod`) → directory of the declaring `config.cpp`.
 - `compiled_dirs`: absolute paths that actually enter compilation.
 - `dependency_roots`: extra roots (e.g. the vanilla engine scripts) indexed "lightly".
-- `defines_for(path)`: walk up to the nearest `config.cpp`, return its `defines[]`.
+- `defines_for(path)`: walk up to the nearest `config.cpp` (including configs found under
+  `dependencyRoots`), return its `defines[]` merged with `default_defines` and preload
+  `#define`s (`*_Defines.c` / `*Preload*` files).
+- `style_names`: collects `<Style Name="...">` from `.styles` files (workspace, dependency
+  roots and vanilla sibling `gui/looknfeel`) for `.layout` style validation.
 - `is_compiled(path)`: is the file under a compiled directory?
+- `build_with_overrides(..., overrides)`: same as `build`, but uses in-memory texts for open
+  `config.cpp` files (unsaved editor edits) during a hot rebuild.
 
 Handles **two config.cpp styles**: prefix (`my_mod/3_Game`) and full-path
 (`SomeMod/Core/Scripts/3_Game`).
@@ -94,18 +108,36 @@ compiled dirs + dependency roots, parsing each `.c`, and extracting **signatures
 the AST** (no `SemanticAnalyzer` pass) — fast and error-tolerant on engine code. It also collects
 identifier *usages* (`by_usage`) and, in a second pass after the whole index is built, resolves
 each usage to a scope-aware identity (`g:`/`m:`/`l:`) into `by_identity` (powers find-references).
-`environment()` derives a `GlobalEnvironment` used to resolve cross-file identifiers.
+`environment()` derives a `GlobalEnvironment` used to resolve cross-file identifiers (including
+member/return types and parameter lists for type checking). `build_lenient(&[Workspace])`
+builds an index union over the client and server define profiles: each file is parsed once per
+distinct defines set, so navigation sees symbols from both `#ifdef SERVER` branches while every
+parse remains syntactically valid.
 
 ### 6. Lint (`src/lint.rs`)
 Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine limits): long
 `+` chain (>15), long `||`/`&&` chain (>8), a `&&`/`||` nested inside a string `+` expression
 (a native engine crash — a nesting trigger, distinct from chain length), ternary (forbidden),
-line break after `.` (forbidden), duplicate variable declaration in a method (Enforce has no
-block scope), field/variable shadowing a built-in class name. Each finding is a
+line break after `.` (forbidden), field/variable shadowing a built-in class name. Duplicate
+variable declarations are reported by the semantic analyzer (Enforce has no block scope, and
+`foreach` loop variables are method-scoped). Each lint finding is a
 `LintIssue { message, line, is_error }`.
 
 Note: **bitwise operators (`&` `|` `~` `<<` `>>`) ARE supported in Enforce** — there is no
 bitwise lint.
+
+### 6.1 Layout parser/validator (`src/layout.rs`)
+- **Purpose**: standalone parser + diagnostics for DayZ `.layout` GUI files (not Enforce code).
+- **Format**: one root widget, `WidgetClass [Name] { attributes; { children }; ScriptParamsClass {...} }`,
+  attributes one per line, `//` comments tolerated, quoted values/names, optional `Name "..."` attr.
+- **Checks**: braces/quotes balance, single root, known `*WidgetClass` (missing `Class` hint),
+  numeric/color/boolean/enum attribute shapes, negative `size`, unquoted multi-word attributes,
+  unknown attributes/duplicate widget names, `Margin`/`Padding` arity, exact-text dependency,
+  `style` names against `.styles` files (`Workspace.style_names`).
+- **Integration**: `lsp.rs` routes `.layout` URIs to `layout::validate_layout` and publishes
+  diagnostics; `didOpen`/`didChange` skip Enforce re-indexing for layouts; `.styles` changes
+  trigger a workspace rebuild. VS Code associates `.layout` with `enforcescript`; `lsp_query.py`
+  works with `.layout` files directly.
 
 ### 7. LSP Server (`src/lsp.rs`)
 - **Purpose**: Implements Language Server Protocol for editor integration
@@ -117,21 +149,32 @@ bitwise lint.
   - Hover information showing symbol types and definitions
   - Go-to-definition navigation (cross-file via the index)
   - Find-references, scope-aware and cross-file (global / class member / local identity)
+  - Hover shows method/function signatures (parameters, `out`/`inout`/`ref`, defaults)
+  - Call-chain type resolution through function/method return types (`GetGame().GetPlayers(...)`)
   - Signature help for functions/methods
   - Document symbols (hierarchical outline)
   - Folding ranges for classes
+  - Define profiles (`client`/`server`) with `workspace/executeCommand`
+    `enforceScriptLsp.setDefinesProfile` switching active diagnostics in a running session
+  - Debounced workspace/index rebuild on `config.cpp` changes (`didChange`/watched files)
+  - `workspaceFolders` fallback when `rootUri` is absent
   - Stub implementations for: workspace-symbols, go-to-implementation, go-to-type-definition, code-actions, rename, inlay-hints
 
 ## Data flow
 
 ```
-initialize(rootUri, dependencyRoots, defaultDefines)
-  └─ Workspace::build(root, deps, default_defines)   → configs, prefix_map, compiled_dirs, dependency_roots
+initialize(rootUri | workspaceFolders, dependencyRoots, defaultDefines, serverDefines, clientDefines, activeProfile, lint*)
+  └─ Workspace::build_with_overrides(...)   → configs (project + deps), preload defines, compiled_dirs
 initialized
-  └─ SymbolIndex::build(&workspace) → by_name, class_parents, by_usage, by_identity
-     (built on a blocking thread — async, the server stays responsive while it indexes)
-did_open(file)
-  └─ lex (with module defines) → parse → per-file semantic (with GlobalEnvironment) → lint
+  └─ build_workspace_and_index(launch) → SymbolIndex::build_lenient([client ws, server ws])
+     (union of #ifdef branches for navigation; active profile used for diagnostics)
+did_open/did_change(file)
+  ├─ .layout → layout::validate_layout (styles from Workspace.style_names) → publishDiagnostics
+  └─ .c → lex (with active profile + module/preload defines) → parse → semantic → lint → publishDiagnostics
+config.cpp changed
+  └─ debounced rebuild workspace+index → re-analyze open documents
+executeCommand(enforceScriptLsp.setDefinesProfile)
+  └─ rebuild active workspace (cheap) → re-analyze open docs (index stays lenient union)
 ```
 
 ## LSP Features
@@ -147,6 +190,8 @@ did_open(file)
 - **Signature Help** - Basic parameter hints for functions and methods
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes
+- **Layout diagnostics** - Validation of `.layout` GUI files: structure, widget classes,
+  attributes, styles, duplicate names (VS Code associates `.layout` with the server)
 
 ### Stub Implementations (Ready for Enhancement)
 - **Workspace Symbols** - Search for symbols across all Enforce Script files
@@ -216,8 +261,11 @@ cargo check
   indexing. Collect errors into `self.errors`, never print them.
 - `Symbol` carries `parent: Option<String>`: `None` = global, `Some(class)` = member. The
   `environment()` split relies on this.
-- Config is read from `initializationOptions` in `initialize` (`dependencyRoots`, `defaultDefines`,
-  `lenientMemberScope`).
+- Config is read from `initializationOptions` in `initialize` (`dependencyRoots`,
+  `defaultDefines`, `serverDefines`, `clientDefines`, `activeProfile`, `lintMaxConcat`,
+  `lintMaxLogical`, `lenientMemberScope`).
+- Type checks/member validation are intentionally conservative: skip unknown types, `auto`,
+  generic template parameters and overloaded callables to avoid false positives.
 - The parser is validated against real-world DayZ codebases; new syntax must not regress
   `cargo test` nor re-introduce parse errors on real code.
 

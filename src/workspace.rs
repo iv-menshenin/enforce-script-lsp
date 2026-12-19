@@ -75,7 +75,7 @@ fn split_prefix(entry: &str) -> (&str, &str) {
 
 /// Project-level model: all modules' configs, the prefix→directory map, and the
 /// set of directories that actually enter compilation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Workspace {
     #[allow(dead_code)] // used for dependency/vanilla roots (later steps)
     pub root: PathBuf,
@@ -93,6 +93,12 @@ pub struct Workspace {
     /// flags like `FEATURE_NETWORK_RECONCILIATION`), configured via
     /// `defaultDefines` in initializationOptions. Merged into `defines_for`.
     pub default_defines: HashSet<String>,
+    /// Defines collected from preload/`*_Defines.c` files across the workspace
+    /// and dependency roots. Merged into every file's active defines.
+    pub preload_defines: HashSet<String>,
+    /// Style names collected from `.styles` files (workspace, dependency roots,
+    /// vanilla `gui/looknfeel`). Used to validate `style` attributes in layouts.
+    pub style_names: HashSet<String>,
 }
 
 impl Workspace {
@@ -103,16 +109,52 @@ impl Workspace {
         dependency_roots: Vec<PathBuf>,
         default_defines: Vec<String>,
     ) -> Workspace {
+        Self::build_with_overrides(root, dependency_roots, default_defines, &HashMap::new())
+    }
+
+    /// Like `build`, but uses the supplied in-memory texts for open
+    /// `config.cpp` files (so an unsaved edit in the editor takes effect on the
+    /// debounced workspace rebuild without writing to disk).
+    pub fn build_with_overrides(
+        root: &Path,
+        dependency_roots: Vec<PathBuf>,
+        default_defines: Vec<String>,
+        overrides: &HashMap<PathBuf, String>,
+    ) -> Workspace {
+        let default_defines: HashSet<String> = default_defines.into_iter().collect();
+        let root_configs = discover_config_files(root);
         let mut configs = Vec::new();
-        for path in discover_config_files(root) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                configs.push(parse_config(&path, &text));
+        for path in &root_configs {
+            let text = overrides
+                .get(path)
+                .cloned()
+                .or_else(|| std::fs::read_to_string(path).ok());
+            if let Some(text) = text {
+                configs.push(parse_config(path, &text));
+            }
+        }
+        // Dependency roots also have config.cpp files (Expansion / COT /
+        // frameworks): collect their `defines[]` for `defines_for`, but do not
+        // add their `files[]` to `compiled_dirs` (dependency roots are indexed
+        // separately and would otherwise be indexed twice).
+        for dep in &dependency_roots {
+            for path in discover_config_files(dep) {
+                let text = overrides
+                    .get(&path)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(&path).ok());
+                if let Some(text) = text {
+                    configs.push(parse_config(&path, &text));
+                }
             }
         }
 
-        // prefix → directory: learn from every config.cpp that declares it.
+        // prefix → directory: learn from every root config.cpp that declares it.
         let mut prefix_map: HashMap<String, PathBuf> = HashMap::new();
         for cfg in &configs {
+            if !cfg.path.starts_with(root) {
+                continue;
+            }
             let Some(dir) = cfg.directory() else { continue };
             for entry in &cfg.files {
                 let (prefix, _) = split_prefix(entry);
@@ -122,9 +164,12 @@ impl Workspace {
             }
         }
 
-        // compiled dirs: map[prefix] + "/" + sub, for each files[] entry.
+        // compiled dirs: map[prefix] + "/" + sub, for each root files[] entry.
         let mut compiled_dirs = HashSet::new();
         for cfg in &configs {
+            if !cfg.path.starts_with(root) {
+                continue;
+            }
             let dir = cfg.directory();
             for entry in &cfg.files {
                 let (prefix, sub) = split_prefix(entry);
@@ -143,13 +188,19 @@ impl Workspace {
             }
         }
 
+        let preload_defines =
+            collect_preload_defines(root, &dependency_roots, &default_defines);
+        let style_names = collect_style_names(root, &dependency_roots);
+
         Workspace {
             root: root.to_path_buf(),
             dependency_roots,
             configs,
             prefix_map,
             compiled_dirs,
-            default_defines: default_defines.into_iter().collect(),
+            default_defines,
+            preload_defines,
+            style_names,
         }
     }
 
@@ -160,10 +211,24 @@ impl Workspace {
             .any(|dir| path.starts_with(dir))
     }
 
+    /// Nearest `config.cpp` that owns `path` (walking up from the file).
+    pub fn module_key_for(&self, path: &Path) -> Option<String> {
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            let config = d.join("config.cpp");
+            if self.configs.iter().any(|c| c.path == config) {
+                return Some(config.to_string_lossy().into_owned());
+            }
+            dir = d.parent();
+        }
+        None
+    }
+
     /// Active `defines[]` for the module that owns `path`, found by walking up
     /// from the file to the nearest `config.cpp`.
     pub fn defines_for(&self, path: &Path) -> HashSet<String> {
         let mut defines = self.default_defines.clone();
+        defines.extend(self.preload_defines.iter().cloned());
         let mut dir = path.parent();
         while let Some(d) = dir {
             let config = d.join("config.cpp");
@@ -177,10 +242,163 @@ impl Workspace {
     }
 }
 
+/// Whether a `.c` file is a preload/defines source whose `#define`s should be
+/// collected (preload mods, `*_Defines.c`, vanilla `1_core/defines.c`).
+fn is_preload_defines_file(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) != Some("c") {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if name == "defines.c" || name.ends_with("_defines.c") {
+        return true;
+    }
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .to_lowercase()
+            .contains("preload")
+    })
+}
+
+fn collect_preload_defines(
+    root: &Path,
+    dependency_roots: &[PathBuf],
+    default_defines: &HashSet<String>,
+) -> HashSet<String> {
+    let mut files = Vec::new();
+    let mut roots = vec![root.to_path_buf()];
+    roots.extend(dependency_roots.iter().cloned());
+    for scan_root in &roots {
+        let mut found = Vec::new();
+        walk_preload_files(scan_root, &mut found);
+        files.extend(found);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut collected = HashSet::new();
+    let mut known = default_defines.clone();
+    // A few fixpoint passes allow one preload file to define a flag used by
+    // another preload file processed later (paths are sorted).
+    for _ in 0..4 {
+        let mut changed = false;
+        for path in &files {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let before = known.clone();
+            let mut lexer = crate::lexer::Lexer::new(&text);
+            lexer.set_active_defines(&before);
+            lexer.tokenize();
+            for name in lexer.defined_names() {
+                if !before.contains(name) && collected.insert(name.clone()) {
+                    known.insert(name.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    collected
+}
+
+/// Walk `.styles` files under the workspace/dependencies and collect every
+/// `<Style Name="...">` declaration. DayZ `.styles` files are XML-like.
+fn collect_style_names(root: &Path, dependency_roots: &[PathBuf]) -> HashSet<String> {
+    let mut scan_roots = vec![root.to_path_buf()];
+    scan_roots.extend(dependency_roots.iter().cloned());
+    let mut style_files = Vec::new();
+    for scan_root in &scan_roots {
+        walk_style_files(scan_root, &mut style_files);
+        // Vanilla dependency roots usually point at `.../scripts`, while the
+        // styles live in the sibling `gui/looknfeel` directory.
+        if let Some(parent) = scan_root.parent() {
+            let looknfeel = parent.join("gui/looknfeel");
+            if looknfeel.is_dir() {
+                walk_style_files(&looknfeel, &mut style_files);
+            }
+        }
+        let local_looknfeel = scan_root.join("gui/looknfeel");
+        if local_looknfeel.is_dir() {
+            walk_style_files(&local_looknfeel, &mut style_files);
+        }
+    }
+    style_files.sort();
+    style_files.dedup();
+
+    let re = Regex::new(r#"<Style\s+Name="([^"]+)""#).ok();
+    let mut names = HashSet::new();
+    let Some(re) = re else { return names };
+    for path in style_files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for caps in re.captures_iter(&text) {
+            if let Some(name) = caps.get(1) {
+                names.insert(name.as_str().to_string());
+            }
+        }
+    }
+    names
+}
+
+fn walk_style_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            walk_style_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("styles"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn walk_preload_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            walk_preload_files(&path, out);
+        } else if is_preload_defines_file(&path) {
+            out.push(path);
+        }
+    }
+}
+
 /// Recursively find all `config.cpp` files under `root`, skipping junk dirs.
 fn discover_config_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk(root, &mut out);
+    // Deterministic config order (prefix_map / compiled_dirs / index build).
+    out.sort();
     out
 }
 
@@ -205,6 +423,39 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Per-test temporary directory with a unique name (safe under parallel
+    /// test runs and never touching fixed paths such as the working server's).
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "enf-lsp-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TestTempDir { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn test_split_prefix() {
@@ -271,8 +522,8 @@ class CfgMods
 
     #[test]
     fn test_workspace_build_and_is_compiled() {
-        let root = std::env::temp_dir().join("enf_lsp_ws_test");
-        let _ = std::fs::remove_dir_all(&root);
+        let tmp = TestTempDir::new("ws");
+        let root = tmp.path().to_path_buf();
         std::fs::create_dir_all(root.join("src/cons/3_Game")).unwrap();
         std::fs::create_dir_all(root.join("src/cons/4_World")).unwrap();
         std::fs::write(
@@ -294,15 +545,130 @@ class CfgMods
         assert!(ws.is_compiled(&root.join("src/cons/3_Game/foo.c")));
         assert!(ws.is_compiled(&root.join("src/cons/4_World/bar.c")));
         assert!(!ws.is_compiled(&root.join("src/cons/unlisted.c")));
+    }
 
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn test_dependency_configs_and_preload_defines_are_collected() {
+        let root_tmp = TestTempDir::new("ws-preload-root");
+        let dep_tmp = TestTempDir::new("ws-preload-dep");
+        let root = root_tmp.path();
+        let dep = dep_tmp.path();
+
+        std::fs::create_dir_all(root.join("src/mod/4_World")).unwrap();
+        std::fs::write(
+            root.join("src/mod/config.cpp"),
+            r#"class CfgMods { class M { class defs {
+                class worldScriptModule { files[] = { "Mod/4_World" }; };
+            }; defines[] = { "MOD_DEFINE" }; }; };"#,
+        )
+        .unwrap();
+        let source = root.join("src/mod/4_World/test.c");
+        std::fs::write(&source, "void F() {}\n").unwrap();
+
+        // Dependency root with its own config.cpp and a preload defines file.
+        std::fs::create_dir_all(dep.join("0_Test_Preload/Common")).unwrap();
+        std::fs::create_dir_all(dep.join("SomeMod/Scripts/4_World")).unwrap();
+        std::fs::write(
+            dep.join("SomeMod/Scripts/config.cpp"),
+            r#"class CfgMods { class D { class defs {
+                class worldScriptModule { files[] = { "SomeMod/Scripts/4_World" }; };
+            }; defines[] = { "DEP_DEFINE" }; }; };"#,
+        )
+        .unwrap();
+        let dep_source = dep.join("SomeMod/Scripts/4_World/dep.c");
+        std::fs::write(&dep_source, "void G() {}\n").unwrap();
+        std::fs::write(
+            dep.join("0_Test_Preload/Common/Test_Defines.c"),
+            "#define PRELOAD_DEFINE\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::build(
+            root,
+            vec![dep.to_path_buf()],
+            vec!["DEFAULT_DEFINE".to_string()],
+        );
+        let defines = ws.defines_for(&source);
+        assert!(defines.contains("DEFAULT_DEFINE"));
+        assert!(defines.contains("MOD_DEFINE"));
+        assert!(defines.contains("PRELOAD_DEFINE"));
+        // Dependency root config for the dependency file.
+        let dep_defines = ws.defines_for(&dep_source);
+        assert!(dep_defines.contains("DEP_DEFINE"));
+
+        // Dependency `files[]` must not be added to compiled_dirs (indexed twice).
+        assert!(ws.is_compiled(&source));
+        assert!(!ws.is_compiled(&dep_source));
+    }
+
+    #[test]
+    fn test_build_with_overrides_uses_unsaved_config_text() {
+        let tmp = TestTempDir::new("ws-override");
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("src/mod/4_World")).unwrap();
+        std::fs::create_dir_all(root.join("src/mod/5_Mission")).unwrap();
+        let cfg_path = root.join("src/mod/config.cpp");
+        std::fs::write(
+            &cfg_path,
+            r#"class CfgMods { class M { class defs {
+                class worldScriptModule { files[] = { "Mod/4_World" }; };
+            }; }; };"#,
+        )
+        .unwrap();
+        let mission_file = root.join("src/mod/5_Mission/test.c");
+        std::fs::write(&mission_file, "").unwrap();
+
+        let disk_ws = Workspace::build(&root, Vec::new(), Vec::new());
+        assert!(!disk_ws.is_compiled(&mission_file));
+
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            cfg_path,
+            r#"class CfgMods { class M { class defs {
+                class worldScriptModule { files[] = { "Mod/4_World" }; };
+                class missionScriptModule { files[] = { "Mod/5_Mission" }; };
+            }; }; };"#
+                .to_string(),
+        );
+        let ws = Workspace::build_with_overrides(&root, Vec::new(), Vec::new(), &overrides);
+        assert!(ws.is_compiled(&mission_file));
+    }
+
+    #[test]
+    fn test_collect_style_names_from_workspace_and_vanilla_sibling() {
+        let root_tmp = TestTempDir::new("ws-styles-root");
+        let dep_tmp = TestTempDir::new("ws-styles-dep");
+        let root = root_tmp.path();
+        let dep = dep_tmp.path();
+
+        let styles_dir = root.join("src/mod/GUI/looknfeel");
+        std::fs::create_dir_all(&styles_dir).unwrap();
+        std::fs::write(
+            styles_dir.join("mod.styles"),
+            r#"<WidgetStyles><Widget Name="PanelWidget"><Style Name="ModStyle" /></Widget></WidgetStyles>"#,
+        )
+        .unwrap();
+
+        // Simulate `.../DayZ Projects/scripts` with `.../gui/looknfeel/dayzwidgets.styles`.
+        let dep_scripts = dep.join("scripts");
+        let vanilla_styles = dep.join("gui/looknfeel");
+        std::fs::create_dir_all(&dep_scripts).unwrap();
+        std::fs::create_dir_all(&vanilla_styles).unwrap();
+        std::fs::write(
+            vanilla_styles.join("dayzwidgets.styles"),
+            r#"<WidgetStyles><Widget Name="PanelWidget"><Style Name="DayZDefaultPanel" /></Widget></WidgetStyles>"#,
+        )
+        .unwrap();
+
+        let ws = Workspace::build(root, vec![dep_scripts], Vec::new());
+        assert!(ws.style_names.contains("ModStyle"));
+        assert!(ws.style_names.contains("DayZDefaultPanel"));
     }
 
     #[test]
     fn test_defines_for_applies_default_defines_to_vanilla_path() {
-        let root = std::env::temp_dir().join("enf_lsp_ws_defines_test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = TestTempDir::new("ws-defines");
+        let root = tmp.path().to_path_buf();
 
         let ws = Workspace::build(&root, Vec::new(), vec!["FEATURE_X".to_string()]);
 
@@ -310,7 +676,5 @@ class CfgMods
         // default defines (vanilla/engine files have no config.cpp).
         let defines = ws.defines_for(Path::new("/nonexistent/vanilla/foo.c"));
         assert!(defines.contains("FEATURE_X"));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

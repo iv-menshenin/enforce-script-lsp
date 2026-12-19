@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::lexer::Lexer;
 use crate::parser::{
-    literal_value, type_ref_base_name, Declaration, Expression, Parser, Program, Span, Statement,
-    TypeRef,
+    format_parameters, literal_value, type_ref_base_name, Declaration, Expression, Parser,
+    Program, Span, Statement, TypeRef,
 };
 use crate::semantic::{GlobalEnvironment, Symbol, SymbolKind};
 use crate::workspace::Workspace;
@@ -67,9 +67,21 @@ pub struct SymbolIndex {
     /// Per-file local variable/parameter types (uri → name → base type name),
     /// used to resolve a `MemberMember` object's type during the second pass.
     by_local_types: HashMap<String, HashMap<String, String>>,
+    /// Indexed file URI → owning module key (`config.cpp` path). Used to
+    /// prefer same-module declarations when classes are duplicated across mods.
+    module_by_uri: HashMap<String, String>,
+    /// class name → (declaring file URI, parent class) per class declaration.
+    /// Keeps the extends relation of conflicting duplicate class declarations
+    /// resolvable per module (class_parents stores only one value per name).
+    class_decl_parents: HashMap<String, Vec<(String, Option<String>)>>,
     /// Set when a file is re-indexed: `by_identity` is out of date and must be
     /// recomputed before find-references reads it.
     by_identity_stale: bool,
+}
+
+/// File URI → local path (if the URI is a `file://` URL).
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    url::Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 /// Primitive types are not indexed as `g:` identities.
@@ -95,26 +107,50 @@ impl SymbolIndex {
     /// Parse every compiled `.c` file (project + dependency roots) and collect
     /// its symbols ("лайтово": signatures straight from the AST, no semantic pass).
     pub fn build(workspace: &Workspace) -> SymbolIndex {
+        Self::build_lenient(std::slice::from_ref(workspace))
+    }
+
+    /// Build the index across several define profiles (e.g. client + server):
+    /// each source file is parsed once per distinct active-defines set, so
+    /// symbols from both server and client `#ifdef` branches are present while
+    /// each individual parse remains syntactically valid.
+    pub fn build_lenient(workspaces: &[Workspace]) -> SymbolIndex {
         let mut index = SymbolIndex::default();
-        for dir in &workspace.compiled_dirs {
-            index_dir(dir, workspace, &mut index);
+        let Some(first) = workspaces.first() else {
+            return index;
+        };
+        // Sort roots/dirs so indexing (and therefore duplicate-name precedence)
+        // is deterministic across runs and processes.
+        let mut compiled_dirs: Vec<&PathBuf> = first.compiled_dirs.iter().collect();
+        compiled_dirs.sort();
+        for dir in compiled_dirs {
+            index_dir_lenient(dir, workspaces, &mut index);
         }
-        for root in &workspace.dependency_roots {
-            index_dir(root, workspace, &mut index);
+        let mut dependency_roots: Vec<&PathBuf> = first.dependency_roots.iter().collect();
+        dependency_roots.sort();
+        for root in dependency_roots {
+            index_dir_lenient(root, workspaces, &mut index);
         }
-        // Second pass: resolve usage identities now that the whole index exists.
         index.resolve_identities();
         index
     }
 
     fn insert(&mut self, uri: &str, symbol: Symbol) {
-        self.by_name
-            .entry(symbol.name.clone())
-            .or_default()
-            .push(IndexedSymbol {
-                uri: uri.to_string(),
-                symbol,
-            });
+        let entries = self.by_name.entry(symbol.name.clone()).or_default();
+        // The same file may be parsed once per define profile (client+server).
+        // Skip duplicate definitions that came from identical source spans.
+        if entries.iter().any(|occ| {
+            occ.uri == uri
+                && occ.symbol.span == symbol.span
+                && occ.symbol.kind == symbol.kind
+                && occ.symbol.parent == symbol.parent
+        }) {
+            return;
+        }
+        entries.push(IndexedSymbol {
+            uri: uri.to_string(),
+            symbol,
+        });
     }
 
     pub fn lookup(&self, name: &str) -> &[IndexedSymbol] {
@@ -123,25 +159,181 @@ impl SymbolIndex {
 
     /// Derive the cross-file environment (globals + class hierarchy + members)
     /// used to resolve identifiers outside the current file.
+    #[allow(dead_code)] // used by tests and bulk tooling; LSP uses environment_for_uri
     pub fn environment(&self) -> GlobalEnvironment {
+        self.environment_with_preferred_module(None)
+    }
+
+    /// Cross-file environment for a specific document URI, preferring
+    /// declarations from the same module (`config.cpp`) as that document when
+    /// two mods define a class with the same name.
+    pub fn environment_for_uri(&self, uri: &str) -> GlobalEnvironment {
+        let canonical = uri_to_path(uri)
+            .and_then(|path| url::Url::from_file_path(path).ok())
+            .map(|url| url.to_string());
+        let preferred = self
+            .module_by_uri
+            .get(uri)
+            .or_else(|| canonical.as_deref().and_then(|u| self.module_by_uri.get(u)))
+            .map(String::as_str);
+        self.environment_with_preferred_module(preferred)
+    }
+
+    fn environment_with_preferred_module(
+        &self,
+        preferred_module: Option<&str>,
+    ) -> GlobalEnvironment {
         let mut env = GlobalEnvironment::default();
-        for (name, occs) in &self.by_name {
-            for occ in occs {
+        let mut names: Vec<&String> = self.by_name.keys().collect();
+        names.sort();
+
+        // Conflicting plain class declarations with the same name (e.g. two
+        // mods in a monorepo): choose the declaration from the preferred
+        // module (or deterministically by URI), and only let its file and
+        // `modded class` extensions contribute members.
+        let mut class_allowed_uris: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut chosen_class_uris: HashMap<String, String> = HashMap::new();
+        for name in &names {
+            let occs = &self.by_name[*name];
+            let class_occs: Vec<&IndexedSymbol> = occs
+                .iter()
+                .filter(|o| {
+                    o.symbol.kind == SymbolKind::Class && o.symbol.parent.is_none()
+                })
+                .collect();
+            if class_occs.is_empty() {
+                continue;
+            }
+            let mut plain: Vec<&IndexedSymbol> = class_occs
+                .iter()
+                .copied()
+                .filter(|o| !o.symbol.modifiers.iter().any(|m| m == "modded"))
+                .collect();
+            if plain.len() > 1 {
+                plain.sort_by(|a, b| {
+                    let a_match = preferred_module.is_some()
+                        && self.module_by_uri.get(&a.uri).map(String::as_str)
+                            == preferred_module;
+                    let b_match = preferred_module.is_some()
+                        && self.module_by_uri.get(&b.uri).map(String::as_str)
+                            == preferred_module;
+                    (!a_match, &a.uri, a.symbol.span.start.line, a.symbol.span.start.column)
+                        .cmp(&(
+                            !b_match,
+                            &b.uri,
+                            b.symbol.span.start.line,
+                            b.symbol.span.start.column,
+                        ))
+                });
+                let chosen = plain[0];
+                let mut allowed: HashSet<String> = HashSet::new();
+                allowed.insert(chosen.uri.clone());
+                for o in class_occs
+                    .iter()
+                    .filter(|o| o.symbol.modifiers.iter().any(|m| m == "modded"))
+                {
+                    allowed.insert(o.uri.clone());
+                }
+                class_allowed_uris.insert((*name).clone(), allowed);
+                chosen_class_uris.insert((*name).clone(), chosen.uri.clone());
+            }
+        }
+
+        for name in names {
+            let occs = &self.by_name[name];
+            let mut sorted_occs: Vec<&IndexedSymbol> = occs.iter().collect();
+            sorted_occs.sort_by(|a, b| {
+                (&a.uri, a.symbol.span.start.line, a.symbol.span.start.column)
+                    .cmp(&(&b.uri, b.symbol.span.start.line, b.symbol.span.start.column))
+            });
+            for occ in sorted_occs {
+                if let Some(parent) = &occ.symbol.parent
+                    && matches!(
+                        occ.symbol.kind,
+                        SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+                    )
+                    && let Some(allowed) = class_allowed_uris.get(parent)
+                    && !allowed.contains(&occ.uri)
+                {
+                    continue;
+                }
                 match &occ.symbol.parent {
                     None => {
                         env.globals.insert(name.clone());
+                        if matches!(occ.symbol.kind, SymbolKind::Class | SymbolKind::Enum) {
+                            env.types.insert(name.clone());
+                        }
+                        if occ.symbol.kind == SymbolKind::Function {
+                            if env.global_function_params.contains_key(name)
+                                || env.global_function_types.contains_key(name)
+                            {
+                                env.ambiguous_functions.insert(name.clone());
+                                env.global_function_params.remove(name);
+                                env.global_function_types.remove(name);
+                            } else {
+                                if let Some(t) = &occ.symbol.type_ref {
+                                    env.global_function_types.insert(name.clone(), t.clone());
+                                }
+                                env.global_function_params
+                                    .insert(name.clone(), occ.symbol.parameters.clone());
+                            }
+                        }
                     }
                     Some(parent) => {
+                        let member_name = if occ.symbol.kind == SymbolKind::EnumVariant {
+                            name.strip_prefix(&format!("{}.", parent))
+                                .unwrap_or(name.as_str())
+                                .to_string()
+                        } else {
+                            name.clone()
+                        };
                         env.class_members
                             .entry(parent.clone())
                             .or_default()
-                            .insert(name.clone());
-                        env.all_members.insert(name.clone());
+                            .insert(member_name.clone());
+                        env.all_members.insert(member_name.clone());
+                        if matches!(
+                            occ.symbol.kind,
+                            SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+                        ) && let Some(t) = &occ.symbol.type_ref
+                        {
+                            env.class_member_types
+                                .entry(parent.clone())
+                                .or_default()
+                                .insert(member_name.clone(), t.clone());
+                        }
+                        if occ.symbol.kind == SymbolKind::Method {
+                            let overloaded = env
+                                .class_member_params
+                                .get(parent)
+                                .is_some_and(|m| m.contains_key(&member_name));
+                            if overloaded {
+                                env.ambiguous_members
+                                    .insert((parent.clone(), member_name.clone()));
+                                if let Some(methods) = env.class_member_params.get_mut(parent) {
+                                    methods.remove(&member_name);
+                                }
+                            } else {
+                                env.class_member_params
+                                    .entry(parent.clone())
+                                    .or_default()
+                                    .insert(member_name, occ.symbol.parameters.clone());
+                            }
+                        }
                     }
                 }
             }
         }
         env.class_parents = self.class_parents.clone();
+        for (name, chosen_uri) in &chosen_class_uris {
+            if let Some((_, parent)) = self
+                .class_decl_parents
+                .get(name)
+                .and_then(|decls| decls.iter().find(|(uri, _)| uri == chosen_uri))
+            {
+                env.class_parents.insert(name.clone(), parent.clone());
+            }
+        }
         env
     }
 
@@ -329,39 +521,47 @@ impl SymbolIndex {
     }
 }
 
-fn index_dir(dir: &Path, workspace: &Workspace, index: &mut SymbolIndex) {
+fn index_dir_lenient(dir: &Path, workspaces: &[Workspace], index: &mut SymbolIndex) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
         if path.is_dir() {
-            index_dir(&path, workspace, index);
+            index_dir_lenient(&path, workspaces, index);
         } else if path.extension().and_then(|e| e.to_str()) == Some("c") {
-            index_file(&path, workspace, index);
+            index_file_lenient(&path, workspaces, index);
         }
     }
 }
 
-fn index_file(path: &Path, workspace: &Workspace, index: &mut SymbolIndex) {
+fn index_file_lenient(path: &Path, workspaces: &[Workspace], index: &mut SymbolIndex) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
-    // Tolerate non-UTF-8 bytes (some vanilla files use Windows-1252) — replace
-    // them with U+FFFD instead of skipping the whole file.
     let text = String::from_utf8_lossy(&bytes).into_owned();
-
-    let Some(program) = parse_program(&text, &workspace.defines_for(path)) else {
-        return;
-    };
-
-    // URL-encode the path (e.g. spaces in "DayZ Projects") so the indexed uri
-    // matches the client's `Url` form; otherwise `l:` local identities (which
-    // embed the uri) mismatch for vanilla files with spaces in their path.
     let uri = url::Url::from_file_path(path)
         .map(|u| u.to_string())
         .unwrap_or_else(|_| format!("file://{}", path.display()));
-    index_program(&program, &uri, index);
+
+    if let Some(ws) = workspaces.first()
+        && let Some(module) = ws.module_key_for(path)
+    {
+        index.module_by_uri.insert(uri.clone(), module);
+    }
+
+    let mut parsed_sets: Vec<HashSet<String>> = Vec::new();
+    for workspace in workspaces {
+        let defines = workspace.defines_for(path);
+        if parsed_sets.iter().any(|s| s == &defines) {
+            continue;
+        }
+        parsed_sets.push(defines.clone());
+        if let Some(program) = parse_program(&text, &defines) {
+            index_program(&program, &uri, index);
+        }
+    }
 }
 
 /// Lex + parse a file's text into a Program (None on a parse error).
@@ -380,6 +580,16 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
     for decl in &program.declarations {
         match decl {
             Declaration::Class(class) => {
+                // Remember extends per declaring file so duplicate class names
+                // across modules can resolve their parents per module.
+                let parent_entries = index
+                    .class_decl_parents
+                    .entry(class.name.clone())
+                    .or_default();
+                let parent_entry = (uri.to_string(), class.extends.clone());
+                if !parent_entries.contains(&parent_entry) {
+                    parent_entries.push(parent_entry);
+                }
                 // A `modded class X` without `extends` must not overwrite the base
                 // `class X : Parent`'s parent (the modded class just adds members).
                 let is_modded = class.modifiers.iter().any(|m| m == "modded");
@@ -401,6 +611,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                         modifiers: class.modifiers.clone(),
                         parent: None,
                         value: None,
+                        signature: None,
+                        parameters: Vec::new(),
                     },
                 );
                 for field in &class.fields {
@@ -415,6 +627,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                             modifiers: field.modifiers.clone(),
                             parent: Some(class.name.clone()),
                             value: field.initializer.as_ref().and_then(literal_value),
+                            signature: None,
+                            parameters: Vec::new(),
                         },
                     );
                 }
@@ -430,6 +644,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                             modifiers: method.modifiers.clone(),
                             parent: Some(class.name.clone()),
                             value: None,
+                            signature: Some(format_parameters(&method.parameters)),
+                            parameters: method.parameters.clone(),
                         },
                     );
                 }
@@ -446,6 +662,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                         modifiers: Vec::new(),
                         parent: None,
                         value: None,
+                        signature: None,
+                        parameters: Vec::new(),
                     },
                 );
                 for variant in &enum_decl.variants {
@@ -460,6 +678,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                             modifiers: Vec::new(),
                             parent: Some(enum_decl.name.clone()),
                             value: None,
+                            signature: None,
+                            parameters: Vec::new(),
                         },
                     );
                     // DayZ also exposes each variant as a C++-style global
@@ -475,6 +695,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                             modifiers: Vec::new(),
                             parent: None,
                             value: None,
+                            signature: None,
+                            parameters: Vec::new(),
                         },
                     );
                 }
@@ -501,6 +723,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                         modifiers: Vec::new(),
                         parent: None,
                         value: None,
+                        signature: None,
+                        parameters: Vec::new(),
                     },
                 );
             }
@@ -516,6 +740,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                         modifiers: method.modifiers.clone(),
                         parent: None,
                         value: None,
+                        signature: Some(format_parameters(&method.parameters)),
+                        parameters: method.parameters.clone(),
                     },
                 );
             }
@@ -531,6 +757,8 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                         modifiers: field.modifiers.clone(),
                         parent: None,
                         value: field.initializer.as_ref().and_then(literal_value),
+                        signature: None,
+                        parameters: Vec::new(),
                     },
                 );
             }
@@ -545,11 +773,20 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
     let mut local_types = HashMap::new();
     collect_usages(program, None, None, &mut local_types, &mut usages);
 
-    index.by_local_types.insert(uri.to_string(), local_types);
+    index
+        .by_local_types
+        .entry(uri.to_string())
+        .or_default()
+        .extend(local_types);
     for usage in usages {
         let mut u = usage;
         u.uri = uri.to_string();
-        index.by_usage.entry(u.name.clone()).or_default().push(u);
+        let list = index.by_usage.entry(u.name.clone()).or_default();
+        if !list.iter().any(|existing| {
+            existing.uri == u.uri && existing.span == u.span && existing.role == u.role
+        }) {
+            list.push(u);
+        }
     }
 }
 
@@ -610,6 +847,11 @@ impl SymbolIndex {
         self.by_usage.retain(|_, v| !v.is_empty());
 
         self.by_local_types.remove(uri);
+        self.module_by_uri.remove(uri);
+        for decls in self.class_decl_parents.values_mut() {
+            decls.retain(|(u, _)| u != uri);
+        }
+        self.class_decl_parents.retain(|_, v| !v.is_empty());
 
         self.by_identity.clear();
         self.by_identity_stale = true;
@@ -866,11 +1108,24 @@ fn collect_stmt_usages(
             }
             collect_stmt_usages(body, enclosing_class, enclosing_method_line, local_types, out);
         }
-        Statement::Foreach { key_var, value_var, iterable, body, span, .. } => {
-            if let Some((type_ref, _)) = key_var {
-                collect_type_usages(type_ref, span, enclosing_class, enclosing_method_line, out);
+        Statement::Foreach { key_var, value_var, iterable, body, span: _, .. } => {
+            if let Some((type_ref, _, var_span)) = key_var {
+                collect_type_usages(
+                    type_ref,
+                    var_span,
+                    enclosing_class,
+                    enclosing_method_line,
+                    out,
+                );
             }
-            collect_type_usages(&value_var.0, span, enclosing_class, enclosing_method_line, out);
+            let (value_type, _, value_span) = value_var;
+            collect_type_usages(
+                value_type,
+                value_span,
+                enclosing_class,
+                enclosing_method_line,
+                out,
+            );
             collect_expr_usages(iterable, enclosing_class, enclosing_method_line, out);
             collect_stmt_usages(body, enclosing_class, enclosing_method_line, local_types, out);
         }
@@ -1113,6 +1368,28 @@ class Foo
     }
 
     #[test]
+    fn index_parses_both_ifdef_branches() {
+        use std::collections::HashSet;
+        let code = r#"
+class X
+{
+    #ifdef SERVER
+    void ServerMethod() {}
+    #else
+    void ClientMethod() {}
+    #endif
+}
+"#;
+        let mut index = super::SymbolIndex::default();
+        for defines in [HashSet::new(), ["SERVER".to_string()].into_iter().collect()] {
+            let program = super::parse_program(code, &defines).expect("profile parse");
+            super::index_program(&program, "file:///test.c", &mut index);
+        }
+        assert!(index.lookup("ServerMethod").iter().any(|o| o.symbol.parent.as_deref() == Some("X")));
+        assert!(index.lookup("ClientMethod").iter().any(|o| o.symbol.parent.as_deref() == Some("X")));
+    }
+
+    #[test]
     fn enum_variants_are_not_collected() {
         let code = r#"
 enum MyEnum : BaseEnum
@@ -1237,5 +1514,109 @@ class Bar
             object_name: None,
         };
         assert_eq!(index.resolve_usage_identity(&usage, &local_types), None);
+    }
+}
+
+
+#[cfg(test)]
+mod module_resolution_tests {
+    use super::*;
+    use crate::parser::type_ref_display;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "enf-lsp-index-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TestTempDir { path }
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn duplicate_class_prefers_same_module() {
+        let tmp = TestTempDir::new("dup-class");
+        let root = &tmp.path;
+        write_file(
+            &root.join("src/mods/ModA/config.cpp"),
+            r#"class CfgMods { class ModA { class defs {
+                class worldScriptModule { files[] = { "ModA/4_World" }; };
+            }; }; };"#,
+        );
+        write_file(
+            &root.join("src/mods/ModB/config.cpp"),
+            r#"class CfgMods { class ModB { class defs {
+                class worldScriptModule { files[] = { "ModB/4_World" }; };
+            }; }; };"#,
+        );
+        let file_a = root.join("src/mods/ModA/4_World/Quest.c");
+        let file_b = root.join("src/mods/ModB/4_World/Quest.c");
+        write_file(
+            &file_a,
+            "class Quest { array<DataA> m_Objectives; }\nclass DataA {}\n",
+        );
+        write_file(
+            &file_b,
+            "class Quest { array<DataB> m_Objectives; }\nclass DataB {}\n",
+        );
+
+        let ws = Workspace::build(&root, Vec::new(), Vec::new());
+        let index = SymbolIndex::build(&ws);
+        let uri_a = url::Url::from_file_path(&file_a).unwrap().to_string();
+        let uri_b = url::Url::from_file_path(&file_b).unwrap().to_string();
+
+        let env_a = index.environment_for_uri(&uri_a);
+        let env_b = index.environment_for_uri(&uri_b);
+        let type_a = env_a
+            .class_member_types
+            .get("Quest")
+            .and_then(|m| m.get("m_Objectives"))
+            .map(type_ref_display)
+            .unwrap();
+        let type_b = env_b
+            .class_member_types
+            .get("Quest")
+            .and_then(|m| m.get("m_Objectives"))
+            .map(type_ref_display)
+            .unwrap();
+        assert_eq!(type_a, "array<DataA>");
+        assert_eq!(type_b, "array<DataB>");
+
+        // Determinism: a fresh build resolves the same declarations.
+        for _ in 0..3 {
+            let rebuilt = SymbolIndex::build(&ws);
+            let env_a = rebuilt.environment_for_uri(&uri_a);
+            let type_a = env_a
+                .class_member_types
+                .get("Quest")
+                .and_then(|m| m.get("m_Objectives"))
+                .map(type_ref_display)
+                .unwrap();
+            assert_eq!(type_a, "array<DataA>");
+        }
     }
 }

@@ -136,6 +136,12 @@ pub struct Symbol {
     /// Literal value of a constant/field initializer (e.g. `= 50.0`), shown in
     /// hover. `None` for complex or absent initializers.
     pub value: Option<String>,
+    /// Formatted parameter list for methods/functions, e.g.
+    /// `(out array<Man> players, int count = 0)`. Shown in hover.
+    pub signature: Option<String>,
+    /// Structured parameters of a method/function (empty for other symbols),
+    /// used by signature/type checking.
+    pub parameters: Vec<Parameter>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,9 +186,12 @@ impl SymbolTable {
             let both_methods = matches!(symbol.kind, SymbolKind::Method)
                 && matches!(existing.kind, SymbolKind::Method);
             if !both_methods {
+                // `extract_line_from_error` uses the LAST "at line N" in the
+                // message as the diagnostic location, so put the current
+                // (duplicate) declaration line last.
                 return Err(format!(
-                    "Symbol '{}' already defined in current scope at line {}",
-                    name, existing.span.start.line
+                    "Symbol '{}' already defined in current scope (previous declaration at line {}), duplicate at line {}",
+                    name, existing.span.start.line, symbol.span.start.line
                 ));
             }
         }
@@ -253,6 +262,7 @@ pub struct SemanticAnalyzer {
     warnings: Vec<String>,
     class_hierarchy: HashMap<String, Option<String>>, // class -> parent class
     global_env: GlobalEnvironment,
+    current_return_type: Option<TypeRef>,
     /// Lenient member scoping: treat a bare name as defined if it's a member of
     /// *any* class (default false — strict namespace model).
     lenient_member_scope: bool,
@@ -268,10 +278,24 @@ pub struct SemanticAnalyzer {
 pub struct GlobalEnvironment {
     /// Names of global symbols (classes, enums, typedefs, functions, globals).
     pub globals: HashSet<String>,
+    /// Names of known class/enum/typedef types.
+    pub types: HashSet<String>,
     /// class name → parent class name (from `class X : Parent`).
     pub class_parents: HashMap<String, Option<String>>,
     /// class name → set of member names (fields, methods, enum variants).
     pub class_members: HashMap<String, HashSet<String>>,
+    /// class name → member name → declared type (fields and method returns).
+    pub class_member_types: HashMap<String, HashMap<String, TypeRef>>,
+    /// class name → method name → parameters.
+    pub class_member_params: HashMap<String, HashMap<String, Vec<Parameter>>>,
+    /// Global/module-level function name → return type.
+    pub global_function_types: HashMap<String, TypeRef>,
+    /// Global/module-level function name → parameters.
+    pub global_function_params: HashMap<String, Vec<Parameter>>,
+    /// Global function names with conflicting/overloaded definitions in the index.
+    pub ambiguous_functions: HashSet<String>,
+    /// (class, member) pairs with multiple method overloads in the index.
+    pub ambiguous_members: HashSet<(String, String)>,
     /// Every member name across all classes (union of `class_members` values).
     /// Used as a lenient "is this name defined anywhere" fallback, so a broken
     /// inheritance chain (a parent file that fails to parse) doesn't flood
@@ -293,6 +317,17 @@ impl GlobalEnvironment {
         }
         false
     }
+
+}
+
+#[derive(Debug, Clone)]
+struct CallableInfo {
+    return_type: Option<TypeRef>,
+    parameters: Vec<Parameter>,
+}
+
+fn is_numeric_type(name: Option<&str>) -> bool {
+    matches!(name, Some("int") | Some("float"))
 }
 
 impl SemanticAnalyzer {
@@ -303,6 +338,7 @@ impl SemanticAnalyzer {
             warnings: Vec::new(),
             class_hierarchy: HashMap::new(),
             global_env: GlobalEnvironment::default(),
+            current_return_type: None,
             lenient_member_scope: false,
             suppress_undefined: false,
         }
@@ -390,17 +426,21 @@ impl SemanticAnalyzer {
             modifiers: class.modifiers.clone(),
             parent: None,
             value: None,
+            signature: None,
+            parameters: Vec::new(),
         };
 
         if let Err(e) = self.symbol_table.define(symbol) {
             self.errors.push(e);
         }
 
-        // Register class hierarchy
+        // Register class hierarchy. A `modded class X` without `extends` adds
+        // members to the origin `class X`; it must not erase the origin's parent.
+        let is_modded = class.modifiers.iter().any(|m| m == "modded");
         if let Some(base) = &class.extends {
             self.class_hierarchy
                 .insert(class.name.clone(), Some(base.clone()));
-        } else {
+        } else if !is_modded {
             self.class_hierarchy.insert(class.name.clone(), None);
         }
 
@@ -417,6 +457,8 @@ impl SemanticAnalyzer {
             modifiers: Vec::new(),
             parent: None,
             value: None,
+            signature: None,
+            parameters: Vec::new(),
         };
 
         if let Err(e) = self.symbol_table.define(symbol) {
@@ -434,6 +476,8 @@ impl SemanticAnalyzer {
                 modifiers: Vec::new(),
                 parent: Some(enum_decl.name.clone()),
                 value: None,
+                signature: None,
+                parameters: Vec::new(),
             };
 
             if let Err(e) = self.symbol_table.define(variant_symbol) {
@@ -454,6 +498,8 @@ impl SemanticAnalyzer {
             modifiers: Vec::new(),
             parent: None,
             value: None,
+            signature: None,
+            parameters: Vec::new(),
         };
 
         if let Err(e) = self.symbol_table.define(symbol) {
@@ -473,6 +519,8 @@ impl SemanticAnalyzer {
             modifiers: field.modifiers.clone(),
             parent: None,
             value: field.initializer.as_ref().and_then(literal_value),
+            signature: None,
+            parameters: Vec::new(),
         };
 
         if let Err(e) = self.symbol_table.define(symbol) {
@@ -499,6 +547,8 @@ impl SemanticAnalyzer {
                 modifiers: field.modifiers.clone(),
                 parent: Some(class.name.clone()),
                 value: field.initializer.as_ref().and_then(literal_value),
+                signature: None,
+                parameters: Vec::new(),
             };
 
             if let Err(e) = self.symbol_table.define(symbol) {
@@ -508,6 +558,17 @@ impl SemanticAnalyzer {
             // Analyze field initializer if present
             if let Some(init) = &field.initializer {
                 self.analyze_expression(init)?;
+                if !self.suppress_undefined
+                    && let Some(actual) = self.expr_type_ref(init)
+                    && !self.types_compatible(&field.type_ref, &actual)
+                {
+                    self.errors.push(format!(
+                        "Incompatible type: cannot initialize '{}' with '{}' at line {}",
+                        type_ref_display(&field.type_ref),
+                        type_ref_display(&actual),
+                        init.span().start.line
+                    ));
+                }
             }
         }
 
@@ -547,6 +608,8 @@ impl SemanticAnalyzer {
             modifiers: method.modifiers.clone(),
             parent: class_name.clone(),
             value: None,
+            signature: Some(format_parameters(&method.parameters)),
+            parameters: method.parameters.clone(),
         };
 
         if let Err(e) = self.symbol_table.define(symbol) {
@@ -565,6 +628,9 @@ impl SemanticAnalyzer {
     ) -> Result<(), Vec<String>> {
         // Enter method scope
         self.symbol_table.enter_scope();
+        let previous_return_type = self
+            .current_return_type
+            .replace(method.return_type.clone());
 
         // Register parameters
         for param in &method.parameters {
@@ -577,6 +643,8 @@ impl SemanticAnalyzer {
                 modifiers: param.modifiers.clone(),
                 parent: class_name.clone(),
                 value: None,
+                signature: None,
+                parameters: Vec::new(),
             };
 
             if let Err(e) = self.symbol_table.define(param_symbol) {
@@ -591,6 +659,7 @@ impl SemanticAnalyzer {
 
         // Exit method scope
         self.symbol_table.exit_scope();
+        self.current_return_type = previous_return_type;
 
         Ok(())
     }
@@ -613,6 +682,8 @@ impl SemanticAnalyzer {
                         modifiers: modifiers.clone(),
                         parent: self.symbol_table.current_class.clone(),
                         value: initializer.as_ref().and_then(literal_value),
+                        signature: None,
+                        parameters: Vec::new(),
                     };
 
                     if let Err(e) = self.symbol_table.define(symbol) {
@@ -621,7 +692,17 @@ impl SemanticAnalyzer {
 
                     if let Some(init) = initializer {
                         self.analyze_expression(init)?;
-                        // TODO: Type check initializer against variable type
+                        if !self.suppress_undefined
+                            && let Some(actual) = self.expr_type_ref(init)
+                            && !self.types_compatible(type_ref, &actual)
+                        {
+                            self.errors.push(format!(
+                                "Incompatible type: cannot initialize '{}' with '{}' at line {}",
+                                type_ref_display(type_ref),
+                                type_ref_display(&actual),
+                                init.span().start.line
+                            ));
+                        }
                     }
                 }
             }
@@ -687,32 +768,36 @@ impl SemanticAnalyzer {
                 body,
                 ..
             } => {
-                if let Some((key_type, key_name)) = key_var {
+                if let Some((key_type, key_name, key_span)) = key_var {
                     let key_symbol = Symbol {
                         name: key_name.clone(),
                         kind: SymbolKind::Variable,
                         type_ref: Some(key_type.clone()),
-                        span: Span::new(Position::new(0, 0, 0), Position::new(0, 0, 0)),
+                        span: key_span.clone(),
                         scope: self.symbol_table.current_scope,
                         modifiers: Vec::new(),
                         parent: self.symbol_table.current_class.clone(),
                         value: None,
+                        signature: None,
+                        parameters: Vec::new(),
                     };
                     if let Err(e) = self.symbol_table.define(key_symbol) {
                         self.errors.push(e);
                     }
                 }
 
-                let (value_type, value_name) = value_var;
+                let (value_type, value_name, value_span) = value_var;
                 let value_symbol = Symbol {
                     name: value_name.clone(),
                     kind: SymbolKind::Variable,
                     type_ref: Some(value_type.clone()),
-                    span: Span::new(Position::new(0, 0, 0), Position::new(0, 0, 0)),
+                    span: value_span.clone(),
                     scope: self.symbol_table.current_scope,
                     modifiers: Vec::new(),
                     parent: self.symbol_table.current_class.clone(),
                     value: None,
+                    signature: None,
+                    parameters: Vec::new(),
                 };
                 if let Err(e) = self.symbol_table.define(value_symbol) {
                     self.errors.push(e);
@@ -730,6 +815,19 @@ impl SemanticAnalyzer {
             Statement::Return { value, .. } => {
                 if let Some(expr) = value {
                     self.analyze_expression(expr)?;
+                    if !self.suppress_undefined
+                        && let Some(expected) = self.current_return_type.clone()
+                        && type_ref_base_name(&expected) != "void"
+                        && let Some(actual) = self.expr_type_ref(expr)
+                        && !self.types_compatible(&expected, &actual)
+                    {
+                        self.errors.push(format!(
+                            "Incompatible return type: expected '{}', got '{}' at line {}",
+                            type_ref_display(&expected),
+                            type_ref_display(&actual),
+                            expr.span().start.line
+                        ));
+                    }
                 }
             }
             Statement::Delete { expression, .. } => {
@@ -774,10 +872,27 @@ impl SemanticAnalyzer {
                     }
                 }
             }
-            Expression::Binary { left, right, .. } => {
+            Expression::Binary {
+                left,
+                operator,
+                right,
+                span,
+            } => {
                 self.analyze_expression(left)?;
                 self.analyze_expression(right)?;
-                // TODO: Type checking
+                if operator == "=" && !self.suppress_undefined {
+                    if let (Some(expected), Some(actual)) =
+                        (self.expr_type_ref(left), self.expr_type_ref(right))
+                        && !self.types_compatible(&expected, &actual)
+                    {
+                        self.errors.push(format!(
+                            "Incompatible type in assignment: cannot assign '{}' to '{}' at line {}",
+                            type_ref_display(&actual),
+                            type_ref_display(&expected),
+                            span.start.line
+                        ));
+                    }
+                }
             }
             Expression::Unary { operand, .. } => {
                 self.analyze_expression(operand)?;
@@ -789,7 +904,9 @@ impl SemanticAnalyzer {
                 for arg in arguments {
                     self.analyze_expression(arg)?;
                 }
-                // TODO: Function signature checking
+                if !self.suppress_undefined {
+                    self.check_call_arguments(callee, arguments);
+                }
             }
             Expression::MemberAccess {
                 object,
@@ -797,15 +914,21 @@ impl SemanticAnalyzer {
                 span,
             } => {
                 self.analyze_expression(object)?;
-                // A module-level function called as a static member (`Class.Func()`)
-                // is a mistake — flag it.
-                if let Some(class) = self.resolve_static_class(object)
-                    && self.is_global_function(member)
-                {
-                    self.warnings.push(format!(
-                        "Undefined member '{}' on type '{}' at line {}",
-                        member, class, span.start.line
-                    ));
+                // Validate that the member exists on the receiver's static type
+                // when both the type and the full inheritance chain are known.
+                // Unknown/dynamic/unindexed types are skipped to avoid false
+                // positives (C++-only members, missing dependency roots, etc.).
+                if !self.suppress_undefined {
+                    if let Some(type_name) = self.resolve_expr_type_semantic(object)
+                        && self.is_known_type(&type_name)
+                        && self.hierarchy_complete(&type_name)
+                        && !self.member_exists(&type_name, member)
+                    {
+                        self.errors.push(format!(
+                            "Undefined member '{}' on type '{}' at line {}",
+                            member, type_name, span.start.line
+                        ));
+                    }
                 }
             }
             Expression::Index { object, index, .. } => {
@@ -843,24 +966,539 @@ impl SemanticAnalyzer {
         false
     }
 
-    /// If `object` is a class name (static access `Class.member`), return the
-    /// class name. `this`/`super`, variables, and enums are not static access.
-    fn resolve_static_class(&self, object: &Expression) -> Option<String> {
-        if let Expression::Identifier(name, _) = object {
-            let symbol = self.symbol_table.lookup(name)?;
-            if symbol.kind == SymbolKind::Class {
-                return Some(name.clone());
+    /// Parent of `class`, preferring declarations in the current document.
+    /// Every Enforce class implicitly derives from `Class` (which provides
+    /// `Cast`, `CastTo`, `ToString`, etc.), even without an explicit `extends`.
+    fn parent_of(&self, class: &str) -> Option<String> {
+        let explicit = if let Some(parent) = self.class_hierarchy.get(class) {
+            parent.clone()
+        } else {
+            self.global_env
+                .class_parents
+                .get(class)
+                .cloned()
+                .flatten()
+        };
+        if explicit.is_some() {
+            return explicit;
+        }
+        if class != "Class" && self.is_known_type("Class") {
+            Some("Class".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Whether `name` is a known class/enum/typedef type.
+    fn is_known_type(&self, name: &str) -> bool {
+        self.class_hierarchy.contains_key(name)
+            || self.global_env.types.contains(name)
+            || self.global_env.class_parents.contains_key(name)
+            || self.global_env.class_members.contains_key(name)
+            || self
+                .symbol_table
+                .get_all_symbols()
+                .iter()
+                .any(|s| s.name == name && matches!(s.kind, SymbolKind::Class | SymbolKind::Enum))
+    }
+
+    /// Whether the full inheritance chain of `class` is known (no unknown
+    /// parents). Used to gate missing-member diagnostics.
+    fn hierarchy_complete(&self, class: &str) -> bool {
+        let mut current = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = current {
+            if !self.is_known_type(&c) {
+                return false;
+            }
+            current = self.parent_of(&c);
+            guard += 1;
+            if guard > 100 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `member` exists on `class` or its ancestors (current document or
+    /// cross-file environment).
+    fn member_exists(&self, class: &str, member: &str) -> bool {
+        let mut current = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = current {
+            if self.symbol_table.lookup_in_class(&c, member).is_some() {
+                return true;
+            }
+            // Enum variants are stored under the dotted `Enum.Variant` name.
+            if self
+                .symbol_table
+                .lookup_in_class(&c, &format!("{}.{}", c, member))
+                .is_some()
+            {
+                return true;
+            }
+            if self
+                .global_env
+                .class_members
+                .get(&c)
+                .is_some_and(|m| m.contains(member))
+            {
+                return true;
+            }
+            current = self.parent_of(&c);
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Type of a member on `class` or its ancestors (full `TypeRef`).
+    fn member_type_ref_in_hierarchy(&self, class: &str, member: &str) -> Option<TypeRef> {
+        let mut current = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = current {
+            if let Some(symbol) = self
+                .symbol_table
+                .lookup_in_class(&c, member)
+                .or_else(|| {
+                    self.symbol_table
+                        .lookup_in_class(&c, &format!("{}.{}", c, member))
+                })
+                && let Some(t) = &symbol.type_ref
+            {
+                return Some(t.clone());
+            }
+            if let Some(t) = self
+                .global_env
+                .class_member_types
+                .get(&c)
+                .and_then(|m| m.get(member))
+            {
+                return Some(t.clone());
+            }
+            current = self.parent_of(&c);
+            guard += 1;
+            if guard > 100 {
+                break;
             }
         }
         None
     }
 
-    /// Whether `member` is a module-level function (a global, not a class member).
-    /// Calling such a function as `Class.Member()` is a mistake.
-    fn is_global_function(&self, member: &str) -> bool {
-        self.symbol_table
-            .lookup(member)
-            .is_some_and(|s| s.kind == SymbolKind::Function && s.parent.is_none())
+    /// Type of a member on `class` or its ancestors (base type name).
+    fn member_type_in_hierarchy(&self, class: &str, member: &str) -> Option<String> {
+        self.member_type_ref_in_hierarchy(class, member)
+            .map(|t| type_ref_base_name(&t))
+    }
+
+    /// Callable information (return type + parameters) for a class method.
+    fn member_callable_info(&self, class: &str, name: &str) -> Option<CallableInfo> {
+        let mut current = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = current {
+            if let Some(symbol) = self
+                .symbol_table
+                .lookup_in_class(&c, name)
+                .or_else(|| {
+                    self.symbol_table
+                        .lookup_in_class(&c, &format!("{}.{}", c, name))
+                })
+                && matches!(symbol.kind, SymbolKind::Method | SymbolKind::Function)
+            {
+                if self.is_local_overloaded(name, Some(c.as_str())) {
+                    return None;
+                }
+                return Some(CallableInfo {
+                    return_type: symbol.type_ref.clone(),
+                    parameters: symbol.parameters.clone(),
+                });
+            }
+            if self
+                .global_env
+                .ambiguous_members
+                .contains(&(c.clone(), name.to_string()))
+            {
+                return None;
+            }
+            if let Some(parameters) = self
+                .global_env
+                .class_member_params
+                .get(&c)
+                .and_then(|m| m.get(name))
+            {
+                let return_type = self
+                    .global_env
+                    .class_member_types
+                    .get(&c)
+                    .and_then(|m| m.get(name))
+                    .cloned();
+                return Some(CallableInfo {
+                    return_type,
+                    parameters: parameters.clone(),
+                });
+            }
+            current = self.parent_of(&c);
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        None
+    }
+
+    fn is_local_overloaded(&self, name: &str, parent: Option<&str>) -> bool {
+        let mut count = 0;
+        for symbol in self.symbol_table.get_all_symbols() {
+            if symbol.name == name
+                && symbol.parent.as_deref() == parent
+                && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+            {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolve the callable behind a call target (or a known method/function).
+    fn callable_info(&self, callee: &Expression) -> Option<CallableInfo> {
+        match callee {
+            Expression::Identifier(name, _) => {
+                if let Some(symbol) = self.symbol_table.lookup(name)
+                    && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+                {
+                    if self.is_local_overloaded(name, symbol.parent.as_deref()) {
+                        return None;
+                    }
+                    return Some(CallableInfo {
+                        return_type: symbol.type_ref.clone(),
+                        parameters: symbol.parameters.clone(),
+                    });
+                }
+                if let Some(class) = self.symbol_table.current_class.as_deref()
+                    && let Some(info) = self.member_callable_info(class, name)
+                {
+                    return Some(info);
+                }
+                if self.global_env.ambiguous_functions.contains(name) {
+                    return None;
+                }
+                if let Some(parameters) = self.global_env.global_function_params.get(name) {
+                    return Some(CallableInfo {
+                        return_type: self.global_env.global_function_types.get(name).cloned(),
+                        parameters: parameters.clone(),
+                    });
+                }
+                if let Some(return_type) = self.global_env.global_function_types.get(name) {
+                    return Some(CallableInfo {
+                        return_type: Some(return_type.clone()),
+                        parameters: Vec::new(),
+                    });
+                }
+                None
+            }
+            Expression::MemberAccess { object, member, .. } => {
+                let object_type = self.expr_type_ref(object)?;
+                let base = type_ref_base_name(&object_type);
+                self.member_callable_info(&base, member)
+            }
+            _ => None,
+        }
+    }
+
+    /// Static type of an expression (full `TypeRef`), or `None` when unknown.
+    fn expr_type_ref(&self, expr: &Expression) -> Option<TypeRef> {
+        match expr {
+            Expression::IntLiteral(_, _) => Some(TypeRef::Primitive("int".to_string())),
+            Expression::FloatLiteral(_, _) => Some(TypeRef::Primitive("float".to_string())),
+            Expression::StringLiteral(_, _) => Some(TypeRef::Primitive("string".to_string())),
+            Expression::BoolLiteral(_, _) => Some(TypeRef::Primitive("bool".to_string())),
+            Expression::NullLiteral(_) => Some(TypeRef::Primitive("null".to_string())),
+            Expression::VectorLiteral(_, _) => Some(TypeRef::Primitive("vector".to_string())),
+            Expression::Identifier(name, _) => {
+                if let Some(symbol) = self.symbol_table.lookup(name) {
+                    return match symbol.kind {
+                        SymbolKind::Variable | SymbolKind::Field | SymbolKind::Parameter => {
+                            symbol.type_ref.clone()
+                        }
+                        SymbolKind::Class | SymbolKind::Enum => {
+                            Some(TypeRef::Class(name.clone()))
+                        }
+                        _ => None,
+                    };
+                }
+                if self.is_known_type(name) {
+                    Some(TypeRef::Class(name.clone()))
+                } else {
+                    None
+                }
+            }
+            Expression::This(_) => self
+                .symbol_table
+                .current_class
+                .as_ref()
+                .map(|c| TypeRef::Class(c.clone())),
+            Expression::Super(_) => {
+                let current = self.symbol_table.current_class.as_deref()?;
+                let is_modded = self.symbol_table.lookup(current).is_some_and(|s| {
+                    s.kind == SymbolKind::Class && s.modifiers.iter().any(|m| m == "modded")
+                });
+                if is_modded {
+                    Some(TypeRef::Class(current.to_string()))
+                } else {
+                    self.parent_of(current).map(TypeRef::Class)
+                }
+            }
+            Expression::MemberAccess { object, member, .. } => {
+                let object_type = self.expr_type_ref(object)?;
+                self.member_type_ref_in_hierarchy(&type_ref_base_name(&object_type), member)
+            }
+            Expression::Call { callee, .. } => match callee.as_ref() {
+                // `TargetClass.Cast(x)` returns the target class, not `Class`.
+                Expression::MemberAccess { object, member, .. } if member == "Cast" => {
+                    self.expr_type_ref(object)
+                }
+                _ => self
+                    .callable_info(callee)
+                    .and_then(|info| info.return_type),
+            },
+            Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
+                Some(type_ref.clone())
+            }
+            Expression::TypeRef(t, _) => Some(t.clone()),
+            Expression::Index { object, .. } => {
+                let object_type = self.expr_type_ref(object)?;
+                match object_type {
+                    TypeRef::Template(name, args) if name == "array" => args.first().cloned(),
+                    TypeRef::Array(inner, _) => Some(*inner),
+                    _ => None,
+                }
+            }
+            Expression::Unary { operator, operand, .. } => {
+                if operator == "!" {
+                    Some(TypeRef::Primitive("bool".to_string()))
+                } else {
+                    self.expr_type_ref(operand)
+                }
+            }
+            Expression::Binary {
+                left,
+                operator,
+                right,
+                ..
+            } => {
+                let left_type = self.expr_type_ref(left);
+                let right_type = self.expr_type_ref(right);
+                match operator.as_str() {
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => {
+                        Some(TypeRef::Primitive("bool".to_string()))
+                    }
+                    "+" => {
+                        let l = left_type.as_ref().map(type_ref_base_name);
+                        let r = right_type.as_ref().map(type_ref_base_name);
+                        if l.as_deref() == Some("string") || r.as_deref() == Some("string") {
+                            Some(TypeRef::Primitive("string".to_string()))
+                        } else if l.as_deref() == Some("vector") || r.as_deref() == Some("vector") {
+                            // `vector + vector`, `vector + float`, ... stay vectors.
+                            Some(TypeRef::Primitive("vector".to_string()))
+                        } else if is_numeric_type(l.as_deref()) && is_numeric_type(r.as_deref()) {
+                            if l.as_deref() == Some("float") || r.as_deref() == Some("float") {
+                                Some(TypeRef::Primitive("float".to_string()))
+                            } else {
+                                Some(TypeRef::Primitive("int".to_string()))
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    "-" | "*" | "/" | "%" => {
+                        let l = left_type.as_ref().map(type_ref_base_name);
+                        let r = right_type.as_ref().map(type_ref_base_name);
+                        if operator != "%"
+                            && (l.as_deref() == Some("vector") || r.as_deref() == Some("vector"))
+                        {
+                            // `vector * float`, `float * vector`, `vector - vector`,
+                            // `vector / float` etc. produce a vector — never a float.
+                            Some(TypeRef::Primitive("vector".to_string()))
+                        } else if is_numeric_type(l.as_deref()) && is_numeric_type(r.as_deref()) {
+                            if l.as_deref() == Some("float") || r.as_deref() == Some("float") {
+                                Some(TypeRef::Primitive("float".to_string()))
+                            } else {
+                                Some(TypeRef::Primitive("int".to_string()))
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    "&" | "|" | "^" | "<<" | ">>" => left_type.or(right_type),
+                    "=" | "+=" | "-=" | "*=" | "/=" | "|=" | "&=" | "^="
+                    | "<<=" | ">>=" => left_type,
+                    _ => None,
+                }
+            }
+            Expression::Ternary { then_expr, else_expr, .. } => {
+                self.expr_type_ref(then_expr).or_else(|| self.expr_type_ref(else_expr))
+            }
+            Expression::ArrayLiteral { .. } => None,
+        }
+    }
+
+    /// Conservative type compatibility check (avoids false positives on
+    /// unknown/unindexed/generic types).
+    fn types_compatible(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
+        let exp = type_ref_base_name(expected);
+        let act = type_ref_base_name(actual);
+        // `void` parameters in native APIs (`Serializer.Read(void value_in)`)
+        // act as a generic "any value" placeholder.
+        if exp == "auto" || exp == "void" || act == "auto" || act == "null" {
+            return true;
+        }
+        if exp == act {
+            if let (TypeRef::Template(_, ea), TypeRef::Template(_, aa)) = (expected, actual)
+                && ea.len() == aa.len()
+                && !ea.is_empty()
+            {
+                return ea
+                    .iter()
+                    .zip(aa.iter())
+                    .all(|(e, a)| self.types_compatible(e, a));
+            }
+            return true;
+        }
+        let numeric = |t: &str| t == "int" || t == "float";
+        if numeric(&exp) && numeric(&act) {
+            return true;
+        }
+        let primitive =
+            |t: &str| matches!(t, "int" | "float" | "bool" | "string" | "vector" | "void");
+        if primitive(&exp) && primitive(&act) {
+            return false;
+        }
+        if primitive(&exp) || primitive(&act) {
+            // Unknown class/enum vs primitive: stay conservative.
+            return true;
+        }
+        if !self.is_known_type(&exp) || !self.is_known_type(&act) {
+            return true;
+        }
+        if exp == "Class" {
+            return true;
+        }
+        let mut current = Some(act);
+        let mut guard = 0;
+        while let Some(c) = current {
+            if c == exp {
+                return true;
+            }
+            current = self.parent_of(&c);
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        false
+    }
+
+    fn check_call_arguments(&mut self, callee: &Expression, arguments: &[Expression]) {
+        let Some(info) = self.callable_info(callee) else {
+            return;
+        };
+        for (idx, argument) in arguments.iter().enumerate() {
+            let Some(param) = info.parameters.get(idx) else {
+                break;
+            };
+            let Some(actual) = self.expr_type_ref(argument) else {
+                continue;
+            };
+            if !self.types_compatible(&param.type_ref, &actual) {
+                self.errors.push(format!(
+                    "Incompatible parameter '{}' (expected '{}', got '{}') at line {}",
+                    param.name,
+                    type_ref_display(&param.type_ref),
+                    type_ref_display(&actual),
+                    argument.span().start.line
+                ));
+            }
+        }
+    }
+
+    /// Return type of a callable name visible from the analyzer's current
+    /// class/file.
+    fn callable_return_type(&self, name: &str) -> Option<String> {
+        if let Some(enclosing) = self.symbol_table.current_class.as_deref()
+            && let Some(t) = self.member_type_in_hierarchy(enclosing, name)
+        {
+            return Some(t);
+        }
+        if let Some(symbol) = self.symbol_table.lookup(name)
+            && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+        {
+            return symbol.type_ref.as_ref().map(type_ref_base_name);
+        }
+        self.global_env
+            .global_function_types
+            .get(name)
+            .map(type_ref_base_name)
+    }
+
+    /// Resolve the static type name of an expression (used to validate member
+    /// accesses). Returns `None` when the type cannot be determined.
+    fn resolve_expr_type_semantic(&self, expr: &Expression) -> Option<String> {
+        match expr {
+            Expression::Identifier(name, _) => {
+                if let Some(symbol) = self.symbol_table.lookup(name) {
+                    return match symbol.kind {
+                        SymbolKind::Variable | SymbolKind::Field | SymbolKind::Parameter => {
+                            symbol.type_ref.as_ref().map(type_ref_base_name)
+                        }
+                        SymbolKind::Class | SymbolKind::Enum => Some(name.clone()),
+                        _ => None,
+                    };
+                }
+                if self.is_known_type(name) {
+                    return Some(name.clone());
+                }
+                None
+            }
+            Expression::This(_) => self.symbol_table.current_class.clone(),
+            Expression::Super(_) => {
+                let current = self.symbol_table.current_class.as_deref()?;
+                let is_modded = self.symbol_table.lookup(current).is_some_and(|s| {
+                    s.kind == SymbolKind::Class && s.modifiers.iter().any(|m| m == "modded")
+                });
+                if is_modded {
+                    // In `modded class X`, `super` refers to the origin `X`
+                    // (merged declaration), not to X's parent.
+                    Some(current.to_string())
+                } else {
+                    self.parent_of(current)
+                }
+            }
+            Expression::MemberAccess { object, member, .. } => {
+                let obj_type = self.resolve_expr_type_semantic(object)?;
+                self.member_type_in_hierarchy(&obj_type, member)
+            }
+            Expression::Call { callee, .. } => match callee.as_ref() {
+                // `TargetClass.Cast(x)` returns the target class, not the
+                // declared `Class` return type of the generic `Cast`.
+                Expression::MemberAccess { object, member, .. } if member == "Cast" => {
+                    self.resolve_expr_type_semantic(object)
+                }
+                Expression::Identifier(name, _) => self
+                    .callable_return_type(name)
+                    .or_else(|| self.is_known_type(name).then(|| name.clone())),
+                _ => self.resolve_expr_type_semantic(callee),
+            },
+            Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
+                Some(type_ref_base_name(type_ref))
+            }
+            Expression::TypeRef(t, _) => Some(type_ref_base_name(t)),
+            _ => None,
+        }
     }
 }
 
@@ -1106,11 +1744,397 @@ void Foo()
         let mut analyzer = SemanticAnalyzer::new();
         let _ = analyzer.analyze(&program);
 
-        let warnings = analyzer.get_warnings();
+        let errors = analyzer.get_errors();
         assert!(
-            warnings.iter().any(|w| w.contains("Undefined member 'Foo'")),
-            "expected undefined member warning, got: {:?}",
-            warnings
+            errors.iter().any(|e| e.contains("Undefined member 'Foo'")),
+            "expected undefined member error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_duplicate_foreach_variables_are_reported_at_second_declaration() {
+        let code = r#"class T {
+    void F() {
+        foreach (string pid, int pd : m_A) {}
+        foreach (string pid, int pd : m_A) {}
+        int x = 1;
+        int x = 2;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(errors.iter().any(|e| e.contains("'pid'") && e.contains("duplicate at line 4")), "{:?}", errors);
+        assert!(errors.iter().any(|e| e.contains("'pd'") && e.contains("duplicate at line 4")), "{:?}", errors);
+        assert!(errors.iter().any(|e| e.contains("'x'") && e.contains("duplicate at line 6")), "{:?}", errors);
+        assert_eq!(
+            errors.iter().filter(|e| e.contains("declared") || e.contains("already defined")).count(),
+            3,
+            "expected exactly 3 duplicate errors, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_undefined_field_on_known_class_is_reported() {
+        let code = r#"class Obj { int X; }
+class T {
+    void F(Obj o) {
+        int y = o.Missing;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            errors.iter().any(|e| e.contains("Undefined member 'Missing' on type 'Obj'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_array_contains_rejected_but_find_allowed() {
+        let code = r#"class T {
+    void F(array<string> a) {
+        if (a.Contains("x")) {}
+        int i = a.Find("x");
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        env.types.insert("array".to_string());
+        env.class_parents.insert("array".to_string(), None);
+        env.class_members
+            .entry("array".to_string())
+            .or_default()
+            .extend(["Find".to_string(), "Insert".to_string()]);
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(errors.iter().any(|e| e.contains("Undefined member 'Contains' on type 'array'")), "{:?}", errors);
+        assert!(!errors.iter().any(|e| e.contains("Undefined member 'Find'")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_inherited_member_and_unknown_type_are_not_flagged() {
+        let code = r#"class Child : Base {
+    void F(Base b, UnknownType u) {
+        int a = b.X;
+        int c = u.Anything;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        env.types.insert("Base".to_string());
+        env.class_parents.insert("Base".to_string(), None);
+        env.class_members
+            .entry("Base".to_string())
+            .or_default()
+            .insert("X".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        assert!(!analyzer.get_errors().iter().any(|e| e.contains("Undefined member")), "{:?}", analyzer.get_errors());
+    }
+
+    #[test]
+    fn test_modded_class_added_member_is_not_flagged() {
+        let code = r#"modded class X {
+    int NewField;
+    void F() {
+        int a = NewField;
+        int b = this.Old;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        env.types.insert("X".to_string());
+        env.class_parents.insert("X".to_string(), None);
+        env.class_members
+            .entry("X".to_string())
+            .or_default()
+            .insert("Old".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        assert!(!analyzer.get_errors().iter().any(|e| e.contains("Undefined member")), "{:?}", analyzer.get_errors());
+    }
+
+    #[test]
+    fn test_cast_chain_resolves_target_type() {
+        let code = r#"class Obj {
+    void Do() {}
+}
+class Other {
+    void F(Object o) {
+        Obj.Cast(o).Do();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        env.types.extend(["Class".to_string(), "Object".to_string(), "Managed".to_string()]);
+        env.class_parents.insert("Class".to_string(), None);
+        env.class_parents.insert("Managed".to_string(), Some("Class".to_string()));
+        env.class_parents.insert("Object".to_string(), Some("Managed".to_string()));
+        env.class_members
+            .entry("Class".to_string())
+            .or_default()
+            .insert("Cast".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Undefined member")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_object_missing_member_and_widget_hide_are_reported() {
+        let code = r#"class T {
+    void F(Object obj, ButtonWidget button) {
+        if (obj.IsSetForDeletion()) {}
+        button.Hide();
+        button.Show(false);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        for (name, parent) in [
+            ("Object", Some("IEntity")),
+            ("IEntity", None),
+            ("ButtonWidget", Some("UIWidget")),
+            ("UIWidget", Some("Widget")),
+            ("Widget", Some("Managed")),
+            ("Managed", None),
+        ] {
+            env.types.insert(name.to_string());
+            env.class_parents.insert(
+                name.to_string(),
+                parent.map(|p| p.to_string()),
+            );
+        }
+        env.class_members
+            .entry("Widget".to_string())
+            .or_default()
+            .insert("Show".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(errors.iter().any(|e| e.contains("Undefined member 'IsSetForDeletion' on type 'Object'")), "{:?}", errors);
+        assert!(errors.iter().any(|e| e.contains("Undefined member 'Hide' on type 'ButtonWidget'")), "{:?}", errors);
+        assert!(!errors.iter().any(|e| e.contains("Undefined member 'Show'")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_tolower_int_return_type_mismatch_is_reported() {
+        let code = r#"class string {
+    proto int ToLower();
+}
+class T {
+    void NeedString(string s) {}
+    void F(string s) {
+        string a = s.ToLower();
+        string b = s;
+        NeedString(s.ToLower());
+        NeedString(s);
+        s.ToLower();
+        int n = s.ToLower();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            errors.iter().any(|e| e.contains("cannot initialize 'string' with 'int'")),
+            "{:?}",
+            errors
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Incompatible parameter 's'") && e.contains("'int'")),
+            "{:?}",
+            errors
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("Incompatible parameter 's'"))
+                .count(),
+            1,
+            "only needString(s.ToLower()) should be flagged, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_string_concat_with_float_method_stays_string() {
+        let code = r#"class ScrollWidget {
+    proto float GetVScrollPos01();
+}
+class T {
+    ScrollWidget m_ObjectivesScroll;
+    void F() {
+        string dbgScroll = "HUD: scroll vpos01=" + m_ObjectivesScroll.GetVScrollPos01();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Incompatible")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_vector_scalar_arithmetic_is_not_flagged() {
+        let code = r#"class T {
+    static vector Pos(vector pos, vector dir) {
+        pos = pos + dir * 1.5;
+        vector scaled = dir * 2.0;
+        vector sum = pos + dir;
+        return pos;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Incompatible")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_assignment_and_return_type_mismatch() {
+        let code = r#"class T {
+    string Get() {
+        string s = "a";
+        s = 1;
+        return 1;
+    }
+    int GetInt() { return 1; }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            errors.iter().any(|e| e.contains("Incompatible type in assignment")),
+            "{:?}",
+            errors
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Incompatible return type")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_void_native_parameter_accepts_any_value() {
+        let code = r#"class Serializer {
+    proto bool Read(void value_in);
+    proto bool Write(void value_out);
+}
+class T {
+    void F(Serializer s, int n) {
+        s.Read(n);
+        s.Write(n);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Incompatible parameter")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_generic_static_access_does_not_false_positive() {
+        let code = r#"class Cfg<Class T> {
+    static bool Load(out T value) { return true; }
+}
+class Data {}
+class Use {
+    void F() {
+        Data d;
+        Cfg<Data>.Load(d);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Undefined") || e.contains("Incompatible")),
+            "{:?}",
+            analyzer.get_errors()
         );
     }
 

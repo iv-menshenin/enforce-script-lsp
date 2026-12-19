@@ -67,6 +67,53 @@ pub fn type_ref_base_name(t: &TypeRef) -> String {
     }
 }
 
+/// Human-readable type spelling for hover/signatures.
+pub fn type_ref_display(t: &TypeRef) -> String {
+    match t {
+        TypeRef::Primitive(n) => n.clone(),
+        TypeRef::Class(n) => n.clone(),
+        TypeRef::Template(n, args) => {
+            let args = args
+                .iter()
+                .map(type_ref_display)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}<{}>", n, args)
+        }
+        TypeRef::Array(inner, size) => match size {
+            Some(n) => format!("{}[{}]", type_ref_display(inner), n),
+            None => format!("{}[]", type_ref_display(inner)),
+        },
+        TypeRef::Auto => "auto".to_string(),
+    }
+}
+
+/// Render a parameter list (`(out array<Man> players, int count = 0)`) for
+/// hover/signature display.
+pub fn format_parameters(parameters: &[Parameter]) -> String {
+    let parts: Vec<String> = parameters
+        .iter()
+        .map(|param| {
+            let mut text = String::new();
+            if !param.modifiers.is_empty() {
+                text.push_str(&param.modifiers.join(" "));
+                text.push(' ');
+            }
+            text.push_str(&type_ref_display(&param.type_ref));
+            text.push(' ');
+            text.push_str(&param.name);
+            if let Some(default) = &param.default_value
+                && let Some(value) = literal_value(default)
+            {
+                text.push_str(" = ");
+                text.push_str(&value);
+            }
+            text
+        })
+        .collect();
+    format!("({})", parts.join(", "))
+}
+
 /// A human-readable value of a literal initializer (`50.0`, `5`, `"x"`, `true`).
 /// `None` for complex expressions or non-literals.
 pub fn literal_value(expr: &Expression) -> Option<String> {
@@ -249,8 +296,8 @@ pub enum Statement {
         span: Span,
     },
     Foreach {
-        key_var: Option<(TypeRef, String)>,
-        value_var: (TypeRef, String),
+        key_var: Option<(TypeRef, String, Span)>,
+        value_var: (TypeRef, String, Span),
         iterable: Expression,
         body: Box<Statement>,
         span: Span,
@@ -619,20 +666,50 @@ impl Parser {
 
         let mut modifiers = Vec::new();
 
-        // Parse modifiers
-        while self.match_token(&[
-            TokenType::Private,
-            TokenType::Protected,
-            TokenType::Static,
-            TokenType::Override,
-            TokenType::Proto,
-            TokenType::Native,
-            TokenType::Const,
-            TokenType::Ref,
-            TokenType::Autoptr,
-        ]) {
-            if let Some(token) = self.previous() {
-                modifiers.push(token.lexeme.clone());
+        // Parse modifiers, including soft modifiers tokenized as identifiers
+        // (`proto external static ...`, `proto native owned external ...`).
+        loop {
+            if self.match_token(&[
+                TokenType::Private,
+                TokenType::Protected,
+                TokenType::Static,
+                TokenType::Override,
+                TokenType::Proto,
+                TokenType::Native,
+                TokenType::Const,
+                TokenType::Ref,
+                TokenType::Autoptr,
+            ]) {
+                if let Some(token) = self.previous() {
+                    modifiers.push(token.lexeme.clone());
+                }
+                continue;
+            }
+            let Some(token) = self.current_opt() else { break };
+            let soft = match &token.token_type {
+                TokenType::Identifier(name)
+                    if matches!(
+                        name.as_str(),
+                        "volatile"
+                            | "owned"
+                            | "notnull"
+                            | "obsolete"
+                            | "reference"
+                            | "event"
+                            | "local"
+                            | "sealed"
+                            | "external"
+                    ) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = soft {
+                modifiers.push(name);
+                self.advance();
+            } else {
+                break;
             }
         }
 
@@ -1422,17 +1499,26 @@ impl Parser {
         self.consume(&TokenType::LeftParen, "Expected '(' after 'foreach'")?;
 
         // Parse loop variables
+        let first_start = Position::from_token(self.current());
         let first_type = self.parse_type()?;
         let first_name = self.consume_identifier("Expected variable name")?;
+        let first_end = Position::from_token(self.previous().unwrap());
+        let first_span = Span::new(first_start, first_end);
 
         let (key_var, value_var) = if self.match_token(&[TokenType::Comma]) {
             // Two variables: key and value
+            let value_start = Position::from_token(self.current());
             let value_type = self.parse_type()?;
             let value_name = self.consume_identifier("Expected variable name")?;
-            (Some((first_type, first_name)), (value_type, value_name))
+            let value_end = Position::from_token(self.previous().unwrap());
+            let value_span = Span::new(value_start, value_end);
+            (
+                Some((first_type, first_name, first_span)),
+                (value_type, value_name, value_span),
+            )
         } else {
             // One variable: just value
-            (None, (first_type, first_name))
+            (None, (first_type, first_name, first_span))
         };
 
         self.consume(&TokenType::Colon, "Expected ':' in foreach")?;
@@ -1926,8 +2012,11 @@ impl Parser {
                     let span = Span::from_token(token);
                     self.advance();
 
-                    // Check if this might be a vector literal
-                    if value.split_whitespace().count() == 3 {
+                    // A vector literal has the form `"x y z"` where all three
+                    // components are numbers. Arbitrary 3-word strings
+                    // (`"error: value ="`) are ordinary string literals.
+                    let parts: Vec<&str> = value.split_whitespace().collect();
+                    if parts.len() == 3 && parts.iter().all(|p| p.parse::<f64>().is_ok()) {
                         return Ok(Expression::VectorLiteral(value, span));
                     }
                     return Ok(Expression::StringLiteral(value, span));
@@ -2780,6 +2869,27 @@ void Method()
     }
 
     #[test]
+    fn test_three_word_string_is_not_vector_literal() {
+        let code = r#"void F() { string s = "HUD: scroll vpos01="; }"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let found_string = program.declarations.iter().any(|d| {
+            if let Declaration::Function(f) = d
+                && let Some(Statement::Block { statements, .. }) = &f.body
+                && let Some(Statement::VariableDeclaration { declarators, .. }) = statements.first()
+                && let Some((_, Some(Expression::StringLiteral(s, _)))) = declarators.first()
+            {
+                s == "HUD: scroll vpos01="
+            } else {
+                false
+            }
+        });
+        assert!(found_string, "expected 3-word string literal, got: {:#?}", program);
+    }
+
+    #[test]
     fn test_parse_nested_generics() {
         let code = r#"
 class dmCampCoverFinder
@@ -3182,6 +3292,29 @@ class typename
         let result = parser.parse();
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_parse_proto_external_static_modifiers() {
+        // enscript.c declares `proto external static ...` and
+        // `proto native owned external ...` — modifier order must parse.
+        let code = r#"class Class
+{
+    proto native external bool IsInherited(typename type);
+    proto native owned external string ClassName();
+    proto external static typename StaticType();
+    proto static Class Cast(Class from);
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let result = parser.parse();
+        assert!(
+            result.is_ok(),
+            "expected modifiers to parse, got {:?}",
+            result.err()
+        );
+        assert_eq!(parser.get_errors().len(), 0);
     }
 
     #[test]

@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::lexer::{Token, TokenType};
 use crate::parser::{Declaration, Expression, Program, Statement};
 
@@ -74,15 +72,13 @@ fn lint_declaration(decl: &Declaration, config: &LintConfig, issues: &mut Vec<Li
             }
             for method in &class.methods {
                 if let Some(body) = &method.body {
-                    let mut declared = HashSet::new();
-                    lint_statement(body, config, issues, &mut declared);
+                    lint_statement(body, config, issues);
                 }
             }
         }
         Declaration::Function(method) => {
             if let Some(body) = &method.body {
-                let mut declared = HashSet::new();
-                lint_statement(body, config, issues, &mut declared);
+                lint_statement(body, config, issues);
             }
         }
         Declaration::Variable(field) => {
@@ -94,12 +90,7 @@ fn lint_declaration(decl: &Declaration, config: &LintConfig, issues: &mut Vec<Li
     }
 }
 
-fn lint_statement(
-    stmt: &Statement,
-    config: &LintConfig,
-    issues: &mut Vec<LintIssue>,
-    declared: &mut HashSet<String>,
-) {
+fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIssue>) {
     match stmt {
         Statement::VariableDeclaration {
             declarators,
@@ -107,18 +98,9 @@ fn lint_statement(
             ..
         } => {
             for (name, initializer) in declarators {
-                // Enforce has no block scope — a variable name can only be declared
-                // once per function, even in different blocks / for-loop initializers.
-                if !declared.insert(name.clone()) {
-                    issues.push(LintIssue {
-                        message: format!(
-                            "Variable '{}' declared more than once in the same method",
-                            name
-                        ),
-                        line: span.start.line,
-                        is_error: true,
-                    });
-                }
+                // Note: duplicate variable declarations are reported by the
+                // semantic analyzer (method-scoped symbol table), so lint only
+                // checks the built-in-name shadowing rule here.
                 if is_reserved_type_name(name) {
                     issues.push(LintIssue {
                         message: format!(
@@ -139,7 +121,7 @@ fn lint_statement(
         }
         Statement::Block { statements, .. } => {
             for s in statements {
-                lint_statement(s, config, issues, declared);
+                lint_statement(s, config, issues);
             }
         }
         Statement::If {
@@ -149,9 +131,9 @@ fn lint_statement(
             ..
         } => {
             lint_expression(condition, config, issues, None);
-            lint_statement(then_branch, config, issues, declared);
+            lint_statement(then_branch, config, issues);
             if let Some(e) = else_branch {
-                lint_statement(e, config, issues, declared);
+                lint_statement(e, config, issues);
             }
         }
         Statement::Switch {
@@ -163,7 +145,7 @@ fn lint_statement(
                     lint_expression(ce, config, issues, None);
                 }
                 for s in case_stmts {
-                    lint_statement(s, config, issues, declared);
+                    lint_statement(s, config, issues);
                 }
             }
         }
@@ -175,7 +157,7 @@ fn lint_statement(
             ..
         } => {
             if let Some(i) = initializer {
-                lint_statement(i, config, issues, declared);
+                lint_statement(i, config, issues);
             }
             if let Some(c) = condition {
                 lint_expression(c, config, issues, None);
@@ -183,15 +165,15 @@ fn lint_statement(
             if let Some(inc) = increment {
                 lint_expression(inc, config, issues, None);
             }
-            lint_statement(body, config, issues, declared);
+            lint_statement(body, config, issues);
         }
         Statement::Foreach { iterable, body, .. } => {
             lint_expression(iterable, config, issues, None);
-            lint_statement(body, config, issues, declared);
+            lint_statement(body, config, issues);
         }
         Statement::While { condition, body, .. } => {
             lint_expression(condition, config, issues, None);
-            lint_statement(body, config, issues, declared);
+            lint_statement(body, config, issues);
         }
         Statement::Return { value, .. } => {
             if let Some(v) = value {
@@ -405,23 +387,9 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_variable_declaration() {
-        // Two `for (int i = ...)` loops — Enforce has no block scope, so the
-        // second `i` declaration is an error.
-        let code = r#"
-void F()
-{
-    for (int i = 0; i < 5; i++) {}
-    for (int i = 0; i < 5; i++) {}
-}
-"#;
-        let issues = lint_code(code);
-        assert!(issues.iter().any(|i| i.message.contains("declared more than once")));
-    }
-
-    #[test]
-    fn test_single_declaration_not_flagged() {
-        // The correct pattern: declare `i` once, use it in both loops.
+    fn test_duplicate_variable_is_not_linted_twice() {
+        // Duplicate declarations are owned by the semantic analyzer (method
+        // scope, including foreach variables); lint must not report them again.
         let code = r#"
 void F()
 {
@@ -446,6 +414,47 @@ void F()
         let code = "void F() { int x = obj.\n  field; }";
         let issues = lint_code(code);
         assert!(issues.iter().any(|i| i.message.contains("Line break")));
+    }
+
+    #[test]
+    fn test_long_concat_19_operators_feedback_example() {
+        // 19 '+' operators in one expression (20 operands) — the OneShotDevaliada
+        // `Formula too complex` case (single line: Enforce does not allow line
+        // breaks inside an expression).
+        let code = r#"void F(string a, int n)
+{
+    string s = "x=" + a + " y=" + n + " z=" + a + " w=" + n + " q=" + a + " r=" + n + " t=" + a + " u=" + n + " v=" + a + " k=" + n;
+}
+"#;
+        let issues = lint_code(code);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("Chained '+' (19 operators)")),
+            "expected concat issue, got: {:?}",
+            issues
+        );
+    }
+
+    #[test]
+    fn test_concat_threshold_boundary() {
+        // 15 operators are allowed by the default threshold; 16 are flagged.
+        let make = |ops: usize| {
+            let expr = vec!["\"x\""; ops + 1].join(" + ");
+            format!("void F() {{ string r = {}; }}", expr)
+        };
+        let issues = lint_code(&make(15));
+        assert!(
+            !issues.iter().any(|i| i.message.contains("Chained '+'")),
+            "15 operators should be allowed: {:?}",
+            issues
+        );
+        let issues = lint_code(&make(16));
+        assert!(
+            issues.iter().any(|i| i.message.contains("Chained '+' (16 operators)")),
+            "16 operators should be flagged: {:?}",
+            issues
+        );
     }
 
     #[test]

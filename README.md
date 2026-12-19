@@ -52,6 +52,10 @@ cargo run --release
   - Type inference for variables
   - Undefined symbol detection
   - Cross-file resolution of global symbols and inherited members
+  - Type-aware member validation (`obj.MissingField` / `obj.MissingMethod()`) with
+    conservative skipping of unknown/dynamic/incomplete types
+  - Conservative type checking for assignments/initializers, call arguments
+    (`Incompatible parameter`), and return types (`string x = s.ToLower()` → error)
 
 - **Diagnostics** - Real-time error and warning detection with accurate positions
   - Syntax errors from parser with line/column information
@@ -67,13 +71,15 @@ cargo run --release
 
 - **Hover Information** - Rich symbol information on hover
   - Symbol type and kind display
+  - Method/function signatures with parameters, `out`/`inout`/`ref` and defaults
   - Markdown-formatted code blocks
   - Definition location highlighting
 
 - **Go to Definition** - Navigate to symbol definitions
   - Jump from usage to definition
   - Works with classes, functions, methods, variables
-  - Cross-file via the project index
+  - Cross-file via the project index, including call chains through return types
+    (e.g. `GetGame().GetCallQueue(...).CallLater(...)`)
 
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file
   - Resolves the symbol to a canonical identity — global, class member (field/method),
@@ -103,7 +109,25 @@ cargo run --release
 - **"excluded from compilation" warning** — flags a `.c` file that is not under any
   module's `files[]` (the classic "forgot to add the directory to config.cpp" footgun).
 - **defines-aware `#ifdef`** — keeps/skips `#ifdef X`/`#ifndef X`/`#else`/`#endif` branches
-  according to the module's `defines[]` from `config.cpp`, plus the `defaultDefines` option.
+  according to the module's `defines[]` from `config.cpp`, dependency-root configs, preload
+  `#define` files (`*_Defines.c` / `*Preload*`), plus `defaultDefines`.
+- **client/server define profiles** — `activeProfile` (`client` or `server`) adds
+  `serverDefines` / `clientDefines` for diagnostics. The cross-file index is built over both
+  profiles (lenient: symbols from both `#ifdef SERVER` branches are navigable) while open
+  documents are diagnosed against the active profile. `workspace/executeCommand`
+  `enforceScriptLsp.setDefinesProfile` switches the profile in a running session without
+  restart; the VS Code extension exposes a command for it.
+- **live `config.cpp` reload** — changes to `config.cpp` (in-memory `didOpen`/`didChange` or
+  watched files) trigger a debounced workspace + index rebuild and re-analysis of open docs.
+- **`.layout` validation** — parses and validates DayZ `.layout` GUI files (in
+  `src/layout.rs`): balanced braces/quotes, single root widget, `*WidgetClass` names
+  (with suggestions), attribute arity/values/flags/colors/enums, unquoted multi-word
+  attributes, negative sizes, duplicate widget names, `Margin`/`Padding` arity,
+  `"exact text size"` without `"exact text" 1`, and `style` names collected from
+  `.styles` files (workspace, dependencies and vanilla `gui/looknfeel`). The VS Code
+  extension associates `.layout` with the language server automatically.
+- **`workspaceFolders` fallback** — if the client omits the deprecated `rootUri`, the first
+  workspace folder is used as the project root.
 - **Cross-file symbol index** — indexes all compiled `.c` files and powers go-to-definition,
   completion, hover, and scope-aware find-references across files (not just the current document).
   Built asynchronously on a blocking thread so the server stays responsive while it indexes.
@@ -117,14 +141,15 @@ cargo run --release
   `undefined identifier`.
 - **Enforce-specific lint** (`lint.rs`) — long `+`/`||`/`&&` chains, a `&&`/`||` nested inside a
   string `+` expression (a native engine crash), the ternary operator, a line break after `.`,
-  a variable declared more than once in a method, and a field/variable named after a built-in
-  class.
+  and a field/variable named after a built-in class. Duplicate variable declarations
+  (including `foreach` loop variables, which are method-scoped in Enforce) are reported by
+  the semantic analyzer with the diagnostic placed on the duplicate declaration.
 
 ### 🚧 Partially Implemented
 
-- **Member completion after `.`** — resolves `obj.`/`this.`/`super.` to the type's members
-  (including inherited ones), but does not yet resolve the return type of a method call
-  (`GetWeapon().`) or primitive members (`vector.Zero`).
+- **Member completion after `.`** — resolves `obj.`/`this.`/`super.` and call chains
+  (`GetGame().GetCallQueue().`) to the type's members (including inherited ones), but does
+  not yet resolve primitive members (`vector.Zero`) or template element types (`arr[i].`).
 
 Stubs (registered but not implemented yet):
 
@@ -202,11 +227,16 @@ In `opencode.jsonc`:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `dependencyRoots` | `string[]` | `[]` | Extra source roots to index (e.g. the vanilla engine scripts). All `.c` under them are indexed "lightly" (signatures from the AST). |
-| `defaultDefines` | `string[]` | `[]` | Preprocessor defines applied to every file (engine feature flags that no `config.cpp` declares, e.g. `FEATURE_NETWORK_RECONCILIATION`). Merged into the per-module `defines[]`. |
+| `defaultDefines` | `string[]` | `[]` | Preprocessor defines applied to every file (engine feature flags that no `config.cpp` declares, e.g. `FEATURE_NETWORK_RECONCILIATION`). Merged into the per-module `defines[]`, dependency configs and preload `#define`s. |
+| `serverDefines` | `string[]` | `["SERVER"]` | Defines added only while `activeProfile` is `server` (e.g. `SERVER`, `NO_GUI`). |
+| `clientDefines` | `string[]` | `[]` | Defines added only while `activeProfile` is `client`. |
+| `activeProfile` | `"client" \| "server"` | `"client"` | Active defines profile for diagnostics. Can be switched at runtime via `enforceScriptLsp.setDefinesProfile`. |
+| `lintMaxConcat` | `number` | `15` | Max `+` operators in one expression before the `Formula too complex` lint error. |
+| `lintMaxLogical` | `number` | `8` | Max `||`/`&&` operators in one expression. |
 | `lenientMemberScope` | `boolean` | `false` | Treat a bare name as defined if it's a member of *any* class. Affects diagnostics and navigation only — completion always stays strict. |
 
-The project root is taken from the LSP `rootUri` (the opened folder) — no configuration needed
-for a single mod.
+The project root is taken from the LSP `rootUri` (the opened folder) or the first
+`workspaceFolders` entry — no configuration needed for a single mod.
 
 ## Deploying (operational notes)
 
@@ -238,7 +268,9 @@ ls -li /proc/$(pgrep -f 'enforce-script-lsp --stdio')/exe   # "(deleted)" = stal
 - **`parser.rs`** - Parses tokens into an Abstract Syntax Tree (AST)
 - **`semantic.rs`** - Performs semantic analysis and builds symbol tables (per-file) +
   `GlobalEnvironment` for cross-file resolution
-- **`workspace.rs`** - `config.cpp` discovery, prefix map, compiled directories, `defines_for`
+- **`workspace.rs`** - `config.cpp` discovery, prefix map, compiled directories, `defines_for`,
+  module keys and `.styles` style names
+- **`layout.rs`** - `.layout` GUI parser/validator (diagnostics for brace/attribute/style/widget errors)
 - **`index.rs`** - cross-file `SymbolIndex` (name → occurrences) + class hierarchy
 - **`lint.rs`** - Enforce-specific lint checks
 - **`lsp.rs`** - LSP server implementation using tower-lsp
@@ -297,9 +329,17 @@ The implementation follows the official Enforce Script syntax as documented in `
   the base `class X : Parent`, breaking the inheritance chain. Separately, `Symbol 'X' already
   defined` is a per-file scope error (the same name declared twice in one file — e.g. a global
   function overload), not a cross-file merge issue.
-- **Engine-only functions** — engine constants are covered by a built-in list, but engine
-  *functions* (`IsInherited`, `IsKindOf`, `GetGame`, …) are not, and still read as
-  `undefined identifier` (a warning, not an error).
+- **Type checking is conservative**: assignments/arguments/returns with known primitive or
+  indexed class types are checked, but unknown/unindexed types, `auto`, generic template
+  parameters and overloaded callables are skipped to avoid false positives. Full `out`
+  lvalue/type validation and complex generic inference are not implemented yet.
+- **`#ifdef` alternatives**: diagnostics cover the active profile (`client`/`server` plus
+  config/preload defines); arbitrary alternative define combinations require a separate
+  profile/query. The index is lenient across the client/server profile pair.
+- **`.layout` validation** covers structure, widget classes, attribute formats, styles and
+  duplicate names; semantic checks such as `scriptclass` class existence, `ScriptParamsClass`
+  vs `reference` fields, `layout` template path resolution and `FindAnyWidget`/`CreateWidgets`
+  cross-file checks are planned for a later step.
 - **Persistent index cache** — the index is rebuilt from source on every start; a disk cache
   with per-file `mtime`/`size` fingerprints would skip re-parsing unchanged files on cold starts.
 

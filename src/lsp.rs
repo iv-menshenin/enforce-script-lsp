@@ -1,5 +1,6 @@
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -18,17 +19,111 @@ use crate::parser::{
 use crate::semantic::{SemanticAnalyzer, Symbol, SymbolKind, SymbolTable};
 use crate::workspace::Workspace;
 
+/// Options needed to rebuild the workspace when the defines profile or a
+/// `config.cpp` changes.
+#[derive(Debug, Clone)]
+struct LaunchConfig {
+    root: PathBuf,
+    dependency_roots: Vec<PathBuf>,
+    default_defines: Vec<String>,
+    server_defines: Vec<String>,
+    client_defines: Vec<String>,
+    active_profile: String,
+}
+
+impl LaunchConfig {
+    fn effective_defaults_for(&self, profile: &str) -> Vec<String> {
+        let mut defines = self.default_defines.clone();
+        if profile == "server" && self.server_defines.is_empty() {
+            // A server profile always implies the engine `SERVER` define unless
+            // the project supplied its own explicit server define set.
+            if !defines.contains(&"SERVER".to_string()) {
+                defines.push("SERVER".to_string());
+            }
+            return defines;
+        }
+        let extra = if profile == "server" {
+            &self.server_defines
+        } else {
+            &self.client_defines
+        };
+        for name in extra {
+            if !defines.contains(name) {
+                defines.push(name.clone());
+            }
+        }
+        defines
+    }
+
+    fn effective_defaults(&self) -> Vec<String> {
+        self.effective_defaults_for(&self.active_profile)
+    }
+}
+
+/// Build the workspace/index across the client and server define profiles.
+/// Returns the workspace for the active profile plus a union index built from
+/// both profiles (so navigation sees symbols from both `#ifdef` branches while
+/// each individual parse remains syntactically valid).
+fn build_workspace_and_index(
+    launch: &LaunchConfig,
+    overrides: &HashMap<PathBuf, String>,
+) -> (Workspace, SymbolIndex) {
+    let client_defaults = launch.effective_defaults_for("client");
+    let server_defaults = launch.effective_defaults_for("server");
+    let mut workspaces = vec![Workspace::build_with_overrides(
+        &launch.root,
+        launch.dependency_roots.clone(),
+        client_defaults.clone(),
+        overrides,
+    )];
+    if server_defaults != client_defaults {
+        workspaces.push(Workspace::build_with_overrides(
+            &launch.root,
+            launch.dependency_roots.clone(),
+            server_defaults.clone(),
+            overrides,
+        ));
+    }
+    let active_defaults = if launch.active_profile == "server" {
+        server_defaults
+    } else {
+        client_defaults
+    };
+    let active_set: HashSet<String> = active_defaults.into_iter().collect();
+    let active_workspace = workspaces
+        .iter()
+        .find(|ws| ws.default_defines == active_set)
+        .cloned()
+        .unwrap_or_else(|| {
+            Workspace::build_with_overrides(
+                &launch.root,
+                launch.dependency_roots.clone(),
+                active_set.into_iter().collect(),
+                overrides,
+            )
+        });
+    let index = SymbolIndex::build_lenient(&workspaces);
+    (active_workspace, index)
+}
+
+const PROFILE_COMMAND: &str = "enforceScriptLsp.setDefinesProfile";
+
 pub struct Backend {
     client: Client,
     documents: Arc<DashMap<String, DocumentData>>,
     workspace: Arc<RwLock<Option<Workspace>>>,
     symbol_index: Arc<RwLock<Option<SymbolIndex>>>,
+    launch: Arc<RwLock<Option<LaunchConfig>>>,
+    lint_config: Arc<RwLock<LintConfig>>,
     lenient_member_scope: Arc<AtomicBool>,
     /// Files edited but not yet re-indexed (uri → latest text), drained by the
     /// debounced re-index task.
     dirty: Arc<DashMap<String, String>>,
     /// Debounce generation: only the latest didChange triggers a re-index.
     reindex_gen: Arc<AtomicU64>,
+    /// Separate debounce generation for workspace/index rebuilds (config.cpp
+    /// changes can invalidate compiled dirs and defines for every file).
+    workspace_rebuild_gen: Arc<AtomicU64>,
 }
 
 struct DocumentData {
@@ -46,10 +141,112 @@ impl Backend {
             documents: Arc::new(DashMap::new()),
             workspace: Arc::new(RwLock::new(None)),
             symbol_index: Arc::new(RwLock::new(None)),
+            launch: Arc::new(RwLock::new(None)),
+            lint_config: Arc::new(RwLock::new(LintConfig::default())),
             lenient_member_scope: Arc::new(AtomicBool::new(false)),
             dirty: Arc::new(DashMap::new()),
             reindex_gen: Arc::new(AtomicU64::new(0)),
+            workspace_rebuild_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    async fn reanalyze_open_documents(&self) {
+        let docs: Vec<(String, String)> = self
+            .documents
+            .iter()
+            .map(|d| (d.key().clone(), d.value().text.clone()))
+            .collect();
+        for (uri, text) in docs {
+            self.analyze_document(&uri, &text).await;
+        }
+    }
+
+    /// Switch the active defines profile (`client` or `server`) and rebuild the
+    /// cheap workspace model + re-analyze open documents. The symbol index is
+    /// built in lenient mode (both `#ifdef` branches), so it does not need a
+    /// full rebuild here.
+    async fn set_defines_profile(&self, profile: &str) -> bool {
+        if profile != "client" && profile != "server" {
+            return false;
+        }
+        let Some(mut launch) = self.launch.read().unwrap().clone() else {
+            return false;
+        };
+        if launch.active_profile == profile {
+            return true;
+        }
+        launch.active_profile = profile.to_string();
+        let build_launch = launch.clone();
+        let overrides = collect_config_overrides(&self.documents);
+        let Ok(workspace) = tokio::task::spawn_blocking(move || {
+            let defaults = build_launch.effective_defaults();
+            Workspace::build_with_overrides(
+                &build_launch.root,
+                build_launch.dependency_roots.clone(),
+                defaults,
+                &overrides,
+            )
+        })
+        .await
+        else {
+            return false;
+        };
+        *self.workspace.write().unwrap() = Some(workspace);
+        *self.launch.write().unwrap() = Some(launch);
+        self.reanalyze_open_documents().await;
+        true
+    }
+
+    /// Rebuild both workspace and symbol index after `config.cpp` changes
+    /// (debounced), then re-analyze open documents.
+    fn schedule_workspace_rebuild(&self) {
+        let generation = self.workspace_rebuild_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_counter = self.workspace_rebuild_gen.clone();
+        let launch = self.launch.clone();
+        let workspace = self.workspace.clone();
+        let symbol_index = self.symbol_index.clone();
+        let lenient_member_scope = self.lenient_member_scope.clone();
+        let lint_config = self.lint_config.clone();
+        let documents = self.documents.clone();
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if generation != gen_counter.load(Ordering::SeqCst) {
+                return;
+            }
+            let launch_cfg = launch.read().unwrap().clone();
+            let Some(launch_cfg) = launch_cfg else {
+                return;
+            };
+            let overrides = collect_config_overrides(&documents);
+            let built = tokio::task::spawn_blocking(move || {
+                build_workspace_and_index(&launch_cfg, &overrides)
+            })
+            .await
+            .ok();
+            let Some((new_ws, new_index)) = built else {
+                return;
+            };
+            *workspace.write().unwrap() = Some(new_ws);
+            *symbol_index.write().unwrap() = Some(new_index);
+            let open: Vec<(String, String)> = documents
+                .iter()
+                .map(|d| (d.key().clone(), d.value().text.clone()))
+                .collect();
+            for (uri, text) in open {
+                Backend::analyze_document_impl(
+                    &uri,
+                    &text,
+                    &workspace,
+                    &symbol_index,
+                    &lenient_member_scope,
+                    &lint_config,
+                    &documents,
+                    &client,
+                )
+                .await;
+            }
+        });
     }
 
     async fn analyze_document(&self, uri: &str, text: &str) {
@@ -59,6 +256,7 @@ impl Backend {
             &self.workspace,
             &self.symbol_index,
             &self.lenient_member_scope,
+            &self.lint_config,
             &self.documents,
             &self.client,
         )
@@ -89,6 +287,7 @@ impl Backend {
         let workspace = self.workspace.clone();
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
+        let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -123,6 +322,7 @@ impl Backend {
                     &workspace,
                     &symbol_index,
                     &lenient_member_scope,
+                    &lint_config,
                     &documents,
                     &client,
                 )
@@ -137,9 +337,38 @@ impl Backend {
     workspace: &Arc<RwLock<Option<Workspace>>>,
     symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
     lenient_member_scope: &Arc<AtomicBool>,
+    lint_config: &Arc<RwLock<LintConfig>>,
     documents: &Arc<DashMap<String, DocumentData>>,
     client: &Client,
 ) {
+    if is_layout_uri(uri) {
+        let style_names = {
+            let guard = workspace.read().unwrap();
+            guard.as_ref().map(|ws| ws.style_names.clone())
+        };
+        let ctx = crate::layout::LayoutContext {
+            style_names: style_names.as_ref(),
+        };
+        let diagnostics: Vec<Diagnostic> = crate::layout::validate_layout(text, &ctx)
+            .into_iter()
+            .map(layout_diagnostic_to_lsp)
+            .collect();
+        documents.insert(
+            uri.to_string(),
+            DocumentData {
+                text: text.to_string(),
+                program: None,
+                symbol_table: None,
+                diagnostics: diagnostics.clone(),
+            },
+        );
+        let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
+        client
+            .publish_diagnostics(uri_parsed, diagnostics, None)
+            .await;
+        return;
+    }
+
     let defines = Self::defines_for_uri(uri, workspace);
 
         let mut lexer = Lexer::new(text);
@@ -184,7 +413,7 @@ impl Backend {
             let index_ready = {
                 let index = symbol_index.read().unwrap();
                 if let Some(index) = index.as_ref() {
-                    analyzer.set_global_environment(index.environment());
+                    analyzer.set_global_environment(index.environment_for_uri(uri));
                 }
                 index.is_some()
             };
@@ -214,7 +443,8 @@ impl Backend {
 
         // Enforce-specific lint checks (chained operators, line break after '.', ...).
         if let Some(ref prog) = program {
-            for issue in lint(prog, &tokens_for_lint, &LintConfig::default()) {
+            let lint_cfg = lint_config.read().unwrap();
+            for issue in lint(prog, &tokens_for_lint, &lint_cfg) {
                 diagnostics.push(lint_issue_to_diagnostic(issue));
             }
         }
@@ -472,6 +702,13 @@ impl Backend {
             return None;
         }
 
+        // Syntactically a member access (`obj.member`) but the AST walk found
+        // nothing — typically the line is inside an inactive `#ifdef` branch.
+        // Do not fall back to a same-named global symbol (misleading hover).
+        if find_member_context(&doc.text, position).is_some() {
+            return None;
+        }
+
         // 1.5. Cursor on a `modded class X` declaration name: hover the origin.
         if let Some(program) = doc.program.as_ref()
             && let Some(name) = class_name_at(program, position, &symbol_name)
@@ -690,16 +927,17 @@ fn symbol_to_hover(symbol: &crate::semantic::Symbol) -> Hover {
         Some(t) => format!("{:?}", t),
         None => "unknown".to_string(),
     };
+    let signature = symbol.signature.as_deref().unwrap_or("");
     // Show the literal value of a constant/field initializer (`= 50.0`) inline,
     // so it's visible without jumping to the definition.
     let value = match &symbol.value {
         Some(v) => format!(
-            "```enforcescript\n({}) {}: {} = {}\n```",
-            kind_str, symbol.name, type_str, v
+            "```enforcescript\n({}) {}{}: {} = {}\n```",
+            kind_str, symbol.name, signature, type_str, v
         ),
         None => format!(
-            "```enforcescript\n({}) {}: {}\n```",
-            kind_str, symbol.name, type_str
+            "```enforcescript\n({}) {}{}: {}\n```",
+            kind_str, symbol.name, signature, type_str
         ),
     };
     Hover {
@@ -753,11 +991,10 @@ fn extract_lenient_member_scope(opts: &Option<serde_json::Value>) -> bool {
         .unwrap_or(false)
 }
 
-/// Extract `defaultDefines` (preprocessor defines applied to every file) from
-/// initialization options (default empty).
-fn extract_default_defines(opts: &Option<serde_json::Value>) -> Vec<String> {
+/// Extract a string array option from initializationOptions (default empty).
+fn extract_named_string_array(opts: &Option<serde_json::Value>, key: &str) -> Vec<String> {
     opts.as_ref()
-        .and_then(|v| v.get("defaultDefines"))
+        .and_then(|v| v.get(key))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -766,6 +1003,124 @@ fn extract_default_defines(opts: &Option<serde_json::Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Extract `defaultDefines` (preprocessor defines applied to every file) from
+/// initialization options (default empty).
+fn extract_default_defines(opts: &Option<serde_json::Value>) -> Vec<String> {
+    extract_named_string_array(opts, "defaultDefines")
+}
+
+/// Extract `activeProfile` (`client` or `server`; default `client`).
+fn extract_active_profile(opts: &Option<serde_json::Value>) -> String {
+    opts.as_ref()
+        .and_then(|v| v.get("activeProfile"))
+        .and_then(|v| v.as_str())
+        .filter(|profile| *profile == "client" || *profile == "server")
+        .unwrap_or("client")
+        .to_string()
+}
+
+/// Extract lint thresholds (`lintMaxConcat`/`lintMaxLogical` or nested
+/// `lint: { maxConcat, maxLogical }`), falling back to `LintConfig::default()`.
+fn extract_lint_config(opts: &Option<serde_json::Value>) -> LintConfig {
+    let mut config = LintConfig::default();
+    let Some(root) = opts.as_ref() else {
+        return config;
+    };
+    let number = |value: Option<&serde_json::Value>| value.and_then(|v| v.as_u64());
+    if let Some(n) = number(root.get("lintMaxConcat")) {
+        config.max_concat = n as usize;
+    }
+    if let Some(n) = number(root.get("lintMaxLogical")) {
+        config.max_logical = n as usize;
+    }
+    if let Some(lint) = root.get("lint") {
+        if let Some(n) = number(lint.get("maxConcat")) {
+            config.max_concat = n as usize;
+        }
+        if let Some(n) = number(lint.get("maxLogical")) {
+            config.max_logical = n as usize;
+        }
+    }
+    config
+}
+
+/// Workspace root URI: `rootUri`, or the first `workspaceFolders` entry when
+/// a client omits the deprecated `rootUri`.
+fn root_uri_from_params(params: &InitializeParams) -> Option<Url> {
+    params.root_uri.clone().or_else(|| {
+        params
+            .workspace_folders
+            .as_ref()
+            .and_then(|folders| folders.first().map(|f| f.uri.clone()))
+    })
+}
+
+/// Collect in-memory texts of open `config.cpp` documents for workspace rebuild.
+fn collect_config_overrides(
+    documents: &Arc<DashMap<String, DocumentData>>,
+) -> HashMap<PathBuf, String> {
+    let mut overrides = HashMap::new();
+    for doc in documents.iter() {
+        if let Ok(url) = Url::parse(doc.key()) {
+            if let Ok(path) = url.to_file_path() {
+                if path.file_name().and_then(|n| n.to_str()) == Some("config.cpp") {
+                    overrides.insert(path, doc.value().text.clone());
+                }
+            }
+        }
+    }
+    overrides
+}
+
+/// Whether a document URI points to a `config.cpp` file.
+fn is_config_cpp_uri(uri: &str) -> bool {
+    Url::parse(uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .as_deref()
+        == Some("config.cpp")
+}
+
+fn uri_has_extension(uri: &str, ext: &str) -> bool {
+    Url::parse(uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.extension().and_then(|e| e.to_str()).map(str::to_string))
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn is_layout_uri(uri: &str) -> bool {
+    uri_has_extension(uri, "layout")
+}
+
+fn is_style_uri(uri: &str) -> bool {
+    uri_has_extension(uri, "styles")
+}
+
+fn layout_diagnostic_to_lsp(diag: crate::layout::LayoutDiagnostic) -> Diagnostic {
+    use crate::layout::LayoutSeverity;
+    let severity = match diag.severity {
+        LayoutSeverity::Error => DiagnosticSeverity::ERROR,
+        LayoutSeverity::Warning => DiagnosticSeverity::WARNING,
+        LayoutSeverity::Info => DiagnosticSeverity::INFORMATION,
+    };
+    Diagnostic {
+        range: Range::new(
+            Position::new(diag.line, diag.start_col),
+            Position::new(diag.line, diag.end_col.max(diag.start_col + 1)),
+        ),
+        severity: Some(severity),
+        code: None,
+        code_description: None,
+        source: Some("enforce-script-lsp".to_string()),
+        message: diag.message,
+        related_information: None,
+        tags: None,
+        data: None,
+    }
 }
 
 /// Extract line number from error message (format: "... at line N")
@@ -1215,6 +1570,53 @@ fn resolve_type_name(
     None
 }
 
+/// Resolve the return type of a callable (`GetGame()` or a method in the
+/// enclosing class). Used for chained expressions like
+/// `GetGame().GetCallQueue(...).CallLater(...)`.
+fn resolve_callable_return_type(
+    name: &str,
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    enclosing: Option<&str>,
+) -> Option<String> {
+    if let Some(st) = &doc.symbol_table {
+        for s in st.get_all_symbols() {
+            if s.name != name || !matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+                continue;
+            }
+            let is_global_function = s.kind == SymbolKind::Function && s.parent.is_none();
+            let matches_enclosing = s.kind == SymbolKind::Method
+                && (s.parent.is_none() || s.parent.as_deref() == enclosing);
+            if is_global_function || matches_enclosing {
+                if let Some(t) = &s.type_ref {
+                    return Some(type_ref_base_name(t));
+                }
+            }
+        }
+    }
+
+    let matches = index.lookup(name);
+    if let Some(occ) = matches
+        .iter()
+        .find(|m| m.symbol.kind == SymbolKind::Function && m.symbol.parent.is_none())
+        && let Some(t) = &occ.symbol.type_ref
+    {
+        return Some(type_ref_base_name(t));
+    }
+    if let Some(enclosing_class) = enclosing {
+        for ancestor in ancestry_chain(enclosing_class, index) {
+            if let Some(occ) = matches.iter().find(|m| {
+                m.symbol.kind == SymbolKind::Method
+                    && m.symbol.parent.as_deref() == Some(ancestor.as_str())
+            }) && let Some(t) = &occ.symbol.type_ref
+            {
+                return Some(type_ref_base_name(t));
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the type name of an arbitrary expression (identifier, member access,
 /// call, cast, `this`/`super`). Powers `obj.method().member` by resolving the
 /// object's type recursively through method calls and member accesses.
@@ -1241,7 +1643,13 @@ fn resolve_expr_type(
             let occ = find_member_in_hierarchy(&obj_type, member, index)?;
             occ.symbol.type_ref.as_ref().map(type_ref_base_name)
         }
-        Expression::Call { callee, .. } => resolve_expr_type(callee, doc, index, enclosing),
+        Expression::Call { callee, .. } => match callee.as_ref() {
+            Expression::Identifier(name, _) => {
+                resolve_callable_return_type(name, doc, index, enclosing)
+                    .or_else(|| resolve_expr_type(callee, doc, index, enclosing))
+            }
+            _ => resolve_expr_type(callee, doc, index, enclosing),
+        },
         Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
             Some(type_ref_base_name(type_ref))
         }
@@ -1255,10 +1663,18 @@ fn resolve_expr_type(
 fn ancestry_chain(class: &str, index: &SymbolIndex) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = Some(class.to_string());
+    let implicit_class = class != "Class" && is_class_type("Class", index);
     let mut guard = 0;
     while let Some(c) = current {
         chain.push(c.clone());
-        current = index.class_parents.get(&c).cloned().flatten();
+        let explicit = index.class_parents.get(&c).cloned().flatten();
+        current = explicit.or_else(|| {
+            if implicit_class && c != "Class" && !chain.iter().any(|x| x == "Class") {
+                Some("Class".to_string())
+            } else {
+                None
+            }
+        });
         guard += 1;
         if guard > 100 {
             break;
@@ -1446,19 +1862,45 @@ fn find_member_in_hierarchy_skip_uri<'a>(
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
-        // Discover config.cpp files and build the workspace model from rootUri.
-        if let Some(uri) = params.root_uri {
+        // Discover config.cpp files and build the workspace model from rootUri,
+        // falling back to workspaceFolders (clients that omit deprecated rootUri).
+        if let Some(uri) = root_uri_from_params(&params) {
             if let Ok(root) = uri.to_file_path() {
                 let dependency_roots = extract_dependency_roots(&params.initialization_options);
                 let default_defines = extract_default_defines(&params.initialization_options);
-                let workspace = Workspace::build(&root, dependency_roots, default_defines);
+                let server_defines = extract_named_string_array(
+                    &params.initialization_options,
+                    "serverDefines",
+                );
+                let client_defines = extract_named_string_array(
+                    &params.initialization_options,
+                    "clientDefines",
+                );
+                let active_profile = extract_active_profile(&params.initialization_options);
+                let launch = LaunchConfig {
+                    root: root.clone(),
+                    dependency_roots,
+                    default_defines,
+                    server_defines,
+                    client_defines,
+                    active_profile,
+                };
+                let effective = launch.effective_defaults();
+                let workspace = Workspace::build(
+                    &root,
+                    launch.dependency_roots.clone(),
+                    effective,
+                );
                 *self.workspace.write().unwrap() = Some(workspace);
+                *self.launch.write().unwrap() = Some(launch);
             }
         }
         self.lenient_member_scope.store(
             extract_lenient_member_scope(&params.initialization_options),
             Ordering::Relaxed,
         );
+        *self.lint_config.write().unwrap() =
+            extract_lint_config(&params.initialization_options);
 
         Ok(InitializeResult {
             server_info: Some(ServerInfo {
@@ -1489,6 +1931,10 @@ impl LanguageServer for Backend {
                 implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+                execute_command_provider: Some(ExecuteCommandOptions {
+                    commands: vec![PROFILE_COMMAND.to_string()],
+                    work_done_progress_options: Default::default(),
+                }),
                 rename_provider: Some(OneOf::Left(true)),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 inlay_hint_provider: Some(OneOf::Left(true)),
@@ -1520,8 +1966,13 @@ impl LanguageServer for Backend {
     async fn initialized(&self, _: InitializedParams) {
         // Build the cross-file symbol index on a blocking thread so the server
         // stays responsive during the (cold) ~40s vanilla-pack build.
+        let launch = self.launch.read().unwrap().clone();
+        let overrides = collect_config_overrides(&self.documents);
         let ws = self.workspace.clone();
         let index = tokio::task::spawn_blocking(move || {
+            if let Some(launch) = launch {
+                return Some(build_workspace_and_index(&launch, &overrides).1);
+            }
             let ws = ws.read().unwrap();
             ws.as_ref().map(SymbolIndex::build)
         })
@@ -1537,14 +1988,7 @@ impl LanguageServer for Backend {
 
         // Re-analyze documents opened while the index was building, so their
         // diagnostics get cross-file resolution (they were analyzed without it).
-        let docs: Vec<(String, String)> = self
-            .documents
-            .iter()
-            .map(|d| (d.key().clone(), d.value().text.clone()))
-            .collect();
-        for (uri, text) in docs {
-            self.analyze_document(&uri, &text).await;
-        }
+        self.reanalyze_open_documents().await;
 
         self.client
             .log_message(
@@ -1562,23 +2006,69 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri.to_string();
         let text = params.text_document.text;
         self.analyze_document(&uri, &text).await;
+        if is_layout_uri(&uri) {
+            return;
+        }
         // The file's text may differ from the index (edited on disk since start).
-        self.dirty.insert(uri, text);
+        self.dirty.insert(uri.clone(), text);
         self.schedule_reindex();
+        if is_config_cpp_uri(&uri) {
+            self.schedule_workspace_rebuild();
+        }
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let uri = params.text_document.uri.to_string();
         if let Some(change) = params.content_changes.into_iter().next() {
             self.analyze_document(&uri, &change.text).await;
-            self.dirty.insert(uri, change.text);
+            if is_layout_uri(&uri) {
+                return;
+            }
+            self.dirty.insert(uri.clone(), change.text);
             self.schedule_reindex();
+            if is_config_cpp_uri(&uri) {
+                self.schedule_workspace_rebuild();
+            }
         }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri.to_string();
         self.documents.remove(&uri);
+    }
+
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        if params.changes.iter().any(|change| {
+            let uri = change.uri.to_string();
+            is_config_cpp_uri(&uri) || is_style_uri(&uri)
+        }) {
+            self.schedule_workspace_rebuild();
+        }
+    }
+
+    async fn execute_command(
+        &self,
+        params: ExecuteCommandParams,
+    ) -> Result<Option<serde_json::Value>> {
+        if params.command == PROFILE_COMMAND {
+            let profile = params.arguments.first().and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        value
+                            .get("profile")
+                            .and_then(|p| p.as_str())
+                            .map(str::to_string)
+                    })
+            });
+            let Some(profile) = profile else {
+                return Ok(Some(serde_json::Value::Bool(false)));
+            };
+            let ok = self.set_defines_profile(&profile).await;
+            return Ok(Some(serde_json::Value::Bool(ok)));
+        }
+        Ok(None)
     }
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri.to_string();
@@ -2143,6 +2633,8 @@ mod tests {
                     modifiers: Vec::new(),
                     parent: Some("Base".to_string()),
                     value: None,
+                    signature: None,
+                    parameters: Vec::new(),
                 },
             }],
         );
@@ -2167,6 +2659,8 @@ mod tests {
             modifiers: Vec::new(),
             parent: parent.map(|s| s.to_string()),
             value: None,
+            signature: None,
+            parameters: Vec::new(),
         };
 
         // A field/method of the current class → a class member.
@@ -2177,5 +2671,177 @@ mod tests {
         // Globals and locals are handled separately (not class members).
         assert!(!is_class_member_of(&mk("F", SymbolKind::Function, None), "A"));
         assert!(!is_class_member_of(&mk("local", SymbolKind::Variable, Some("A")), "A"));
+    }
+
+    fn test_doc_and_index(code: &str) -> (DocumentData, SymbolIndex) {
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let doc = DocumentData {
+            text: code.to_string(),
+            program: Some(program),
+            symbol_table: Some(analyzer.get_symbol_table().clone()),
+            diagnostics: Vec::new(),
+        };
+        let mut index = SymbolIndex::default();
+        index.index_text("file:///test.c", code, &HashSet::new());
+        (doc, index)
+    }
+
+    fn position_of(code: &str, needle: &str) -> Position {
+        for (line, text) in code.lines().enumerate() {
+            if let Some(idx) = text.find(needle) {
+                let col = text[..idx].chars().count() as u32;
+                return Position::new(line as u32, col);
+            }
+        }
+        panic!("needle not found: {}", needle);
+    }
+
+    #[test]
+    fn test_resolve_call_chain_return_types() {
+        let code = r#"class ScriptCallQueue {
+    proto void CallLater(int x);
+}
+class CGame {
+    proto void GetPlayers(out array<Man> players);
+    ScriptCallQueue GetCallQueue(int category) {}
+}
+class DayZGame extends CGame {}
+DayZGame GetGame() {}
+class Test {
+    void F(array<Man> players) {
+        GetGame().GetPlayers(players);
+        GetGame().GetCallQueue(0).CallLater();
+    }
+}"#;
+        let (doc, index) = test_doc_and_index(code);
+        let program = doc.program.as_ref().unwrap();
+
+        let pos_players = position_of(code, "GetPlayers(players)");
+        let (obj_players, member) = find_member_access_at(program, pos_players).unwrap();
+        assert_eq!(member, "GetPlayers");
+        assert_eq!(
+            resolve_expr_type(obj_players, &doc, &index, Some("Test")),
+            Some("DayZGame".to_string())
+        );
+        assert!(find_member_in_hierarchy("DayZGame", "GetPlayers", &index).is_some());
+
+        let pos_calllater = position_of(code, "CallLater()");
+        let (obj_calllater, member) = find_member_access_at(program, pos_calllater).unwrap();
+        assert_eq!(member, "CallLater");
+        assert_eq!(
+            resolve_expr_type(obj_calllater, &doc, &index, Some("Test")),
+            Some("ScriptCallQueue".to_string())
+        );
+    }
+
+    #[test]
+    fn test_symbol_to_hover_includes_signature() {
+        let code = r#"class S {
+    proto native void GetPlayers(out array<Man> players);
+    proto void CallLater(func fn, int delay = 0, bool repeat = false);
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let table = analyzer.get_symbol_table();
+
+        let get_players = table.lookup_in_class("S", "GetPlayers").unwrap();
+        assert_eq!(
+            get_players.signature.as_deref(),
+            Some("(out array<Man> players)")
+        );
+        let hover = symbol_to_hover(get_players);
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected markup hover");
+        };
+        assert!(
+            markup
+                .value
+                .contains("GetPlayers(out array<Man> players)"),
+            "hover was: {}",
+            markup.value
+        );
+
+        let call_later = table.lookup_in_class("S", "CallLater").unwrap();
+        assert_eq!(
+            call_later.signature.as_deref(),
+            Some("(func fn, int delay = 0, bool repeat = false)")
+        );
+    }
+
+    #[test]
+    fn test_create_diagnostic_uses_last_line_reference() {
+        let message = "Symbol 'x' already defined in current scope (previous declaration at line 7), duplicate at line 11";
+        let diag = create_diagnostic(message.to_string(), DiagnosticSeverity::ERROR);
+        assert_eq!(diag.range.start.line, 10);
+    }
+
+    #[test]
+    fn test_root_uri_falls_back_to_workspace_folders() {
+        let mut params = InitializeParams::default();
+        let folder_uri = Url::parse("file:///tmp/ws-folder").unwrap();
+        params.workspace_folders = Some(vec![WorkspaceFolder {
+            uri: folder_uri.clone(),
+            name: "ws".to_string(),
+        }]);
+        assert_eq!(root_uri_from_params(&params), Some(folder_uri));
+
+        let root_uri = Url::parse("file:///tmp/root-uri").unwrap();
+        params.root_uri = Some(root_uri.clone());
+        assert_eq!(root_uri_from_params(&params), Some(root_uri));
+    }
+
+    #[test]
+    fn test_server_profile_defaults_to_server_define() {
+        let launch = LaunchConfig {
+            root: PathBuf::new(),
+            dependency_roots: Vec::new(),
+            default_defines: vec!["COMMON".to_string()],
+            server_defines: Vec::new(),
+            client_defines: Vec::new(),
+            active_profile: "server".to_string(),
+        };
+        let server = launch.effective_defaults();
+        assert!(server.contains(&"SERVER".to_string()));
+        assert!(server.contains(&"COMMON".to_string()));
+        let client = launch.effective_defaults_for("client");
+        assert!(!client.contains(&"SERVER".to_string()));
+    }
+
+    #[test]
+    fn test_extract_lint_config_and_profile() {
+        let opts = Some(serde_json::json!({
+            "activeProfile": "server",
+            "lintMaxConcat": 10,
+            "lint": { "maxLogical": 5 }
+        }));
+        assert_eq!(extract_active_profile(&opts), "server");
+        let cfg = extract_lint_config(&opts);
+        assert_eq!(cfg.max_concat, 10);
+        assert_eq!(cfg.max_logical, 5);
+        assert_eq!(extract_active_profile(&Some(serde_json::json!({"activeProfile":"bogus"}))), "client");
+    }
+
+    #[test]
+    fn test_is_config_cpp_uri() {
+        assert!(is_config_cpp_uri("file:///tmp/mod/config.cpp"));
+        assert!(!is_config_cpp_uri("file:///tmp/mod/4_World/foo.c"));
+    }
+
+    #[test]
+    fn test_layout_and_style_uri_detection() {
+        assert!(is_layout_uri("file:///tmp/mod/GUI/Menu.layout"));
+        assert!(is_layout_uri("file:///tmp/mod/GUI/Menu.Layout"));
+        assert!(!is_layout_uri("file:///tmp/mod/4_World/foo.c"));
+        assert!(is_style_uri("file:///tmp/mod/GUI/looknfeel/widgets.styles"));
+        assert!(!is_style_uri("file:///tmp/mod/GUI/Menu.layout"));
     }
 }

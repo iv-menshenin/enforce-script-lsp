@@ -1,0 +1,261 @@
+# Разбор фидбэка по LSP (декабрь 2026)
+
+Фидбэк собран на опыте работы над модом `dayz-devaliada` (`OneShotDevaliada`).
+Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
+и что остаётся.
+
+**Актуальность списка:** в каталоге `feedback/` **16 файлов фидбэка**. Изначально было
+учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
+`object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
+`widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
+(`vector-mul-scalar-false-positive`, `duplicate-class-across-modules-and-parallel-queries`).
+Все 16 файлов учтены в таблице ниже.
+
+## Файлы фидбэка
+
+- [2026-12-16-hover-calllater-callback-arg.md](2026-12-16-hover-calllater-callback-arg.md)
+- [2026-12-16-hover-native-methods-no-info.md](2026-12-16-hover-native-methods-no-info.md)
+- [2026-12-16-layout-not-validated.md](2026-12-16-layout-not-validated.md)
+- [2026-12-16-multiple-declaration-not-caught.md](2026-12-16-multiple-declaration-not-caught.md)
+- [2026-12-16-native-method-signatures-missing.md](2026-12-16-native-method-signatures-missing.md)
+- [2026-12-16-undefined-field-not-caught.md](2026-12-16-undefined-field-not-caught.md)
+- [2026-12-16-undefined-method-not-caught.md](2026-12-16-undefined-method-not-caught.md)
+- [2026-12-18-formula-too-complex-not-caught.md](2026-12-18-formula-too-complex-not-caught.md)
+- [2026-12-18-hover-widget-member-chain-empty.md](2026-12-18-hover-widget-member-chain-empty.md)
+- [2026-12-18-module-files-not-indexed.md](2026-12-18-module-files-not-indexed.md)
+- [2026-12-19-ifdef-branches-and-defines-not-checked.md](2026-12-19-ifdef-branches-and-defines-not-checked.md)
+- [2026-12-19-object-issetfordeletion-not-caught.md](2026-12-19-object-issetfordeletion-not-caught.md)
+- [2026-12-19-tolower-int-return-not-caught.md](2026-12-19-tolower-int-return-not-caught.md)
+- [2026-12-19-widget-hide-undefined-not-caught.md](2026-12-19-widget-hide-undefined-not-caught.md)
+- [2026-12-19-vector-mul-scalar-false-positive.md](2026-12-19-vector-mul-scalar-false-positive.md)
+- [2026-12-19-duplicate-class-across-modules-and-parallel-queries.md](2026-12-19-duplicate-class-across-modules-and-parallel-queries.md)
+
+---
+
+## Главный вывод
+
+1. **Часть первого фидбэка — ошибка конфигурации запроса.** `lsp_query.py` открывал root
+   `botorama` вместо `dayz-devaliada`: не находился `config.cpp` мода (`files[]`/`defines[]`),
+   индекс не содержал файлы мода, `#ifdef OSD_QUEST_DEBUG`-блоки вырезались. Исправлено
+   автоопределением root и чтением `.vscode/settings.json`.
+2. **Остальное — реальные пробелы сервера**, исправленные в двух проходах: проверка членов
+   типов, резолв цепочек вызовов, сигнатуры в hover, точные позиции дублей, type-checking
+   присваиваний/аргументов/возвратов.
+3. **Профили defines (`client`/`server`) и `#ifdef`:** LSP учитывает `defines[]` из
+   `config.cpp` (включая dependency-моды) и preload `#define` (`*_Defines.c`/`*Preload*`).
+   Диагностика открытого документа идёт по активному профилю, индекс строится lenient-образом
+   по клиентскому и серверному профилям (обе ветки `#ifdef SERVER` доступны для навигации).
+   Профиль переключается в живой сессии (`enforceScriptLsp.setDefinesProfile`) и через
+   `lsp_query.py --profile client|server`.
+4. **Type-checking консервативный:** ловятся несовместимые primitive/known-class типы в
+   инициализаторах, присваиваниях, аргументах и `return`; неизвестные/динамические/шаблонные
+   типы и перегрузки пропускаются (чтобы не было ложных срабатываний).
+5. **Калибровка `Formula too complex` проведена** на изолированном экземпляре DayZServer
+   (порт 2033); результаты и оставшиеся ограничения — ниже.
+
+---
+
+## Сводка по фидбэку (16/16 файлов учтены)
+
+| Фидбэк | Статус | Причина / подтверждение | Что сделано / осталось |
+|---|---|---|---|
+| [module-files-not-indexed](2026-12-18-module-files-not-indexed.md) | ✅ Исправлено | `lsp_query.py` открывал root `botorama`; конфиг мода не находился. С правильным root — 0 warnings. | Автоопределение root; чтение `.vscode/settings.json`; `workspaceFolders` fallback; живое обновление при изменении `config.cpp` (в т.ч. несохранённого текста в редакторе). |
+| [formula-too-complex-not-caught](2026-12-18-formula-too-complex-not-caught.md) | ✅ Исправлено + откалибровано | Строка была в `#ifdef OSD_QUEST_DEBUG`; root/define не активны. Правило уже было. | Пороги `lintMaxConcat`/`lintMaxLogical` настраиваются (`initializationOptions`/settings/CLI). Defaults `15`/`8` проверены на реальном компиляторе (таблица ниже): `+` в аргументе падает с 16 операторов, в присваивании — с 18; `&&` с 16; `\|\|` с 18. `15` ловит все `+`-фейлы. |
+| [hover-widget-member-chain-empty](2026-12-18-hover-widget-member-chain-empty.md) | ✅ Исправлено | Строки были неактивны по `#ifdef OSD_QUEST_DEBUG`; hover падал в поиск по голому имени. | Root/defines исправлены; member-access в активной ветке резолвится. В `get_hover` добавлена защита: если по тексту это `obj.member`, а AST-узла нет (неактивный `#ifdef`), не подставляется одноимённый глобальный символ. |
+| [multiple-declaration-not-caught](2026-12-16-multiple-declaration-not-caught.md) | ✅ Исправлено | `foreach`-символы имели `Span(0,0)`; диагностика дубля указывала на первое объявление; lint дублировал ошибку. | Span-ы `foreach`; сообщение `previous declaration at line X, duplicate at line Y` (диагностика на втором объявлении); дубль-проверка убрана из lint. Для серверной ветки — `--profile server`. |
+| [hover-calllater-callback-arg](2026-12-16-hover-calllater-callback-arg.md) | ⚠️ Требует профиля `server` | `Init` и вызов — в `#ifdef SERVER`; при активном SERVER hover по `Init` работает (bare-identifier по классу). | Спец-код для `CallLater` не нужен. Проверять с `--profile server` (или `--define SERVER`). |
+| [hover-native-methods-no-info](2026-12-16-hover-native-methods-no-info.md), [native-method-signatures-missing](2026-12-16-native-method-signatures-missing.md) | ✅ Исправлено | Ломалась цепочка `GetGame().GetPlayers(...)`: не резолвился return type глобальной функции; `Symbol` не хранил параметры. `enscript.c` не парсился из-за `proto external static`. | `resolve_callable_return_type` (функции/методы, цепочки `GetGame().GetCallQueue(...).CallLater(...)`); `Symbol.signature`/`parameters` + `format_parameters`/`type_ref_display`; hover показывает сигнатуру с `out`/дефолтами. Soft-модификаторы парсера исправлены — `enscript.c` 0 parse-ошибок. |
+| [undefined-field-not-caught](2026-12-16-undefined-field-not-caught.md), [undefined-method-not-caught](2026-12-16-undefined-method-not-caught.md) | ✅ Исправлено | Semantic проверял только `Class.GlobalFunc()`; `obj.Missing`/`array.Contains` не ловились. | Type-aware member validation: `GlobalEnvironment` хранит типы членов/возвратов/параметры; учитываются наследование, `modded class`, enum variants, static, неявный корень `Class` (`Cast/CastTo/ToString`), `Target.Cast(x)`. Неизвестные/динамические/неполные типы пропускаются. `array.Contains` → ERROR, `array.Find` — чисто. |
+| [layout-not-validated](2026-12-16-layout-not-validated.md) | ✅ Исправлено | Сервер знал только `.c`/Enforce; `.layout` не ассоциировался. | `src/layout.rs`: парсер/валидатор `.layout` (скобки/кавычки, один root, `*WidgetClass`, атрибуты/флаги/цвета/enum, негативный size, multi-word attr без кавычек, дубли имён, `Margin`/`Padding`, `"exact text size"`, `style` по `.styles`). `lsp.rs` роутит `.layout`; extension ассоциирует `.layout` и следит за `*.styles`; `Workspace.style_names`; `lsp_query.py` работает с layout. |
+| `Incompatible parameter`, `Bad type` (из [formula-too-complex](2026-12-18-formula-too-complex-not-caught.md)) | ✅ В основном: type-checking добавлен | `Incompatible parameter 'classKey'/'traderKey'` — несовместимый аргумент/присваивание `int`→`string`. `Bad type 'OSD_JsonConfig'` отдельно не воспроизведён (возможен каскад); generic static access теперь не даёт ложных. | Проверки initializer/assignment/`return`/call-args; `void`-параметры нативов трактуются как wildcard (`Serializer.Read(void)`), `Cast`-цепочка возвращает целевой тип. Перегрузки/неизвестные/шаблонные типы пропускаются. |
+| [ifdef-branches-and-defines-not-checked](2026-12-19-ifdef-branches-and-defines-not-checked.md) | ✅ Основное исправлено | Нужны defines проекта, preload-defined и проверка активных веток. | `config.cpp` под `dependencyRoots` + preload `#define` (`*_Defines.c`/`*Preload*`) собираются в `Workspace::defines_for`; `#define`/`#undef` в лексере; профили client/server (`serverDefines` по умолчанию `["SERVER"]`), можно добавлять `--server-define(s)`/settings; диагностика активного профиля; lenient-индекс по обоим профилям; live-переключение `enforceScriptLsp.setDefinesProfile`; `lsp_query --profile`. `script_*.log` автоматически не парсится (defines берутся из config/preload/профиля). |
+| [object-issetfordeletion-not-caught](2026-12-19-object-issetfordeletion-not-caught.md) | ✅ Исправлено | `Object` не имеет `IsSetForDeletion` (метод у `EntityAI`). | `obj.IsSetForDeletion()` на `Object` → `Undefined member 'IsSetForDeletion' on type 'Object'`; `EntityAI.Cast(obj)` корректно даёт `EntityAI`. Проверено unit + изолированным E2E. |
+| [tolower-int-return-not-caught](2026-12-19-tolower-int-return-not-caught.md) | ✅ Исправлено (кроме предупреждения о конкатенации) | `proto int ToLower()` возвращает `int`. | Hover показывает `ToLower(): int`; `string x = s.ToLower()` и `F(s.ToLower())` (параметр `string`) дают ERROR (`Incompatible type`/`Incompatible parameter`). Конкатенация `"a" + s.ToLower()` по-прежнему компилируется (семантически неверный ключ) — отдельного warning нет. |
+| [widget-hide-undefined-not-caught](2026-12-19-widget-hide-undefined-not-caught.md) | ✅ Исправлено | `Widget`/`ButtonWidget` не имеют `Hide()`; есть `Show(bool)`. | `button.Hide()` → `Undefined member 'Hide' on type 'ButtonWidget'`, `button.Show(false)` — без ошибки. Клиентская ветка активна в профиле `client` (по умолчанию). |
+| [vector-mul-scalar-false-positive](2026-12-19-vector-mul-scalar-false-positive.md) | ✅ Исправлено | Ложный ERROR: `pos + dir * 1.5` → `cannot assign 'float' to 'vector'`. `expr_type_ref` возвращал `float` при любом `float`-операнде, даже если второй — `vector`. | `src/semantic.rs`: `vector` в `+`/`-`/`*`/`/` даёт `vector`; числовой результат — только если оба операнда numeric; иначе консервативный `None`. Unit-тест `test_vector_scalar_arithmetic_is_not_flagged`; E2E-фикстура `pos = pos + dir * 1.5` → 0 errors в client/server. |
+| [duplicate-class-across-modules-and-parallel-queries](2026-12-19-duplicate-class-across-modules-and-parallel-queries.md) | ✅ Исправлено | В монорепо два мода с `class OSD_QuestInstance` (разные `m_Objectives`). `SymbolIndex` сливал члены одноимённых классов; из-за `HashSet<PathBuf>`/HashMap обхода порядок был случайным → иногда побеждал соседний мод (`array<OSD_Objective_Config>` вместо `array<OSD_ObjectiveData>`). | `Workspace::module_key_for` (ближайший `config.cpp`), `SymbolIndex::environment_for_uri`: при конфликте plain-классов выбирается объявление из модуля текущего файла (fallback — детерминированно по URI), члены чужих plain-дублей отфильтрованы, `modded class` добавляются; сортировка `compiled_dirs`/`read_dir`/occurences. Unit-тест `duplicate_class_prefers_same_module`; real `dayz-devaliada`: 3 последовательных + 4 параллельных запроса `OSD_QuestModule.c` → 0 errors. |
+
+---
+
+## Работа второго прохода (профили, type-checking, калибровка, инфраструктура)
+
+> Рабочий бинарник `/opt/enf-lsp/enforce-script-lsp` и запущенный LSP **не трогались**
+> (параллельная работа). Все проверки — на изолированном тестовом бинарнике
+> (`CARGO_TARGET_DIR=/tmp/opencode/enf-lsp-dev-target`), уникальных temp-каталогах и
+> отдельном экземпляре DayZServer на порту `2033`. Деплой/рестарт рабочего LSP выполнен
+> отдельно (см. «Документация и тесты» ниже).
+
+### 1. `#ifdef`, defines и профили
+
+- **`src/lexer.rs`**: `#define NAME`/`#undef NAME` внутри активных веток.
+- **`src/workspace.rs`**:
+  - `config.cpp` собираются и под `dependencyRoots` (Expansion/COT/фреймворки) — их
+    `defines[]` попадают в `defines_for`; но их `files[]` не добавляются в `compiled_dirs`
+    (чтобы не индексировать dependency-файлы дважды);
+  - сбор `#define` из preload/`*_Defines.c` (`*Preload*`-каталоги, `defines.c`) с учётом
+    `#ifdef`-обёрток и fixpoint-проходов;
+  - `build_with_overrides(..., overrides)` — пересборка с несохранённым текстом открытого
+    `config.cpp`.
+- **`src/lsp.rs`**:
+  - `LaunchConfig`: `defaultDefines`, `serverDefines`, `clientDefines`, `activeProfile`.
+    Профиль `server` по умолчанию добавляет `SERVER`, если явный `serverDefines` пуст;
+  - диагностика открытого файла — строго по активному профилю;
+  - `SymbolIndex::build_lenient(&[client_ws, server_ws])`: файл парсится один раз на каждый
+    уникальный набор defines; дедупликация определений/использований по `(uri, span)` —
+    обе ветки `#ifdef SERVER` доступны для goto/hover/навигации без дублирования;
+  - `workspace/executeCommand` `enforceScriptLsp.setDefinesProfile` (аргумент `"client"`/
+    `"server"` или `{profile: ...}`): пересобирает активный workspace и пере-анализирует
+    открытые документы без перезапуска (индекс остаётся lenient-union);
+  - `config.cpp` hot reload: `didChange`/`didOpen` + `didChangeWatchedFiles` → debounce
+    400 мс → `Workspace::build_with_overrides` + lenient index + re-analysis открытых файлов;
+  - `workspaceFolders`: `rootUri` или первый `workspaceFolders` как root.
+- **`editor/vscode/extension.js` + `package.json`**: настройки `serverDefines`,
+  `clientDefines`, `activeProfile`, `lintMaxConcat`, `lintMaxLogical`; watcher
+  `**/config.cpp`; команда `Enforce Script: Set Defines Profile`.
+- **`tools/lsp_query.py`** (и `/opt/enf-lsp/lsp_query.py`): `--profile client|server`,
+  `--server-define NAME`, `--server-defines A,B`, `--max-concat N`, `--max-logical N`;
+  чтение `serverDefines`/`clientDefines`/`activeProfile`/`lintMax*` из
+  `.vscode/settings.json`; дефолт `serverDefines = ["SERVER"]` при отсутствии ключа.
+- **Hover fallback**: при синтаксическом `obj.member` и отсутствии AST-узла (неактивный
+  `#ifdef`) hover возвращает `None`, а не одноимённый глобальный символ.
+
+### 2. Type-checking
+
+- `Symbol.parameters` (структурированные параметры) + `GlobalEnvironment` хранит
+  `class_member_types`, `class_member_params`, `global_function_types`,
+  `global_function_params`, `ambiguous_functions`, `ambiguous_members`.
+- Проверки:
+  - инициализатор переменной/поля: `Incompatible type: cannot initialize '...' with '...'`;
+  - присваивание `=`: `Incompatible type in assignment`;
+  - аргументы вызова: `Incompatible parameter '<имя>' (expected '...', got '...')`;
+  - `return`: `Incompatible return type`;
+  - `void` в параметре натива (`Serializer.Read(void value_in)`) — wildcard «любое значение»;
+  - `Target.Cast(x)` возвращает целевой тип; `Cast`/`CastTo` через неявный корень `Class`
+    не считаются отсутствующими;
+  - неизвестные/динамические/шаблонные типы, `auto`, перегрузки — пропускаются
+    (консервативно, без ложных).
+- Проверено на временной копии `OneShotDevaliada` (реальные dependencyRoots):
+  `OSD_QuestBotRegistry.c`, `OSD_QuestModule.c`, `OSD_QuestAdminMenu.c` — `0 errors, 0 warnings`;
+  `hover` по `Cast` резолвится в `Class`.
+- `Bad type 'OSD_JsonConfig'`: generic static access (`Cfg<Data>.Load(d)`) проверен — ложных
+  нет; отдельный diagnostic для «Bad type» не добавлялся, т.к. воспроизвести его на текущем
+  коде/сниппете не удалось (вероятно каскад после Formula too complex).
+
+### 3. Калибровка `Formula too complex` (изолированный DayZServer, порт 2033)
+
+Метод: временный PBO-мод (собственный Python-PBO writer, без AddonBuilder) + временные
+`serverDZ.cfg`/`profiles` в `/tmp/opencode/formula-sweep-*`; на каждый кейс запускался
+`./DayZServer ... -mod=@FormulaSweepTmp -port=2033`, ожидался `Module: World; loaded` или
+`Formula too complex`, затем процесс убивался по PID (рабочий сервер на 2302 не затрагивался;
+временный symlink `@FormulaSweepTmp` удалялся). Один кейс ≈ 6–7 с.
+
+Результаты (N = число операторов, операндов N+1):
+
+| Выражение | Контекст | Результат |
+|---|---|---|
+| `+` (single line) | `string r = ...;` | OK при N=6,8,10,12,14,16; `Formula too complex` при N=18,20 |
+| `+` (single line) | `Take(...)` | OK при N=6,8,10,12,14; `Formula too complex` при N=16,18,20 |
+| `+` (переносы строк) | любой | ошибка компиляции уже при N≥6 — переносы строк внутри выражения запрещены языком (см. codeguide), это не `Formula too complex` |
+| `||` | `bool r = ...;` | OK при N=6..16; `Formula too complex` при N=18,20,22,24 |
+| `&&` | `bool r = ...;` | OK при N=6..14; `Formula too complex` при N=16,18,20,22,24 |
+
+Вывод: текущие defaults `max_concat = 15` (флагует >15, т.е. с 16) ловят самый ранний
+подтверждённый `+`-фейл (16 в аргументе вызова) с запасом 2 для присваивания (фейл на 18);
+`max_logical = 8` остаётся консервативным (реальные фейлы `||` на 18, `&&` на 16; пороги
+настраиваемые). Тестовые кейсы зафиксированы в unit-тестах (`lint.rs`), включая
+19-операндный `+` из фидбэка.
+
+### 4. Документация и тесты
+
+- `tests`/unit: `CARGO_TARGET_DIR=/tmp/opencode/enf-lsp-dev-target cargo test` →
+  **206 passed, 0 failed, 1 ignored** (+2 теста: vector-арифметика и дубли класса по модулям).
+- Все temp-пути тестов — уникальные (`TestTempDir` в `workspace.rs`), без фиксированных
+  `/tmp`-имён. Ручные E2E — только своим debug-бинарником и временными фикстурами.
+- Обновлены `README.md`, `AGENTS.md` (форк) и гайды botorama:
+  `docs/codeguide.md` (секция LSP), `docs/ai-testing-guide.md` §7,
+  `.opencode/agent/dayz-dev.md` + глобальная копия `~/.config/opencode/agent/dayz-dev.md`.
+- `lsp_query.py` в репозитории и `/opt/enf-lsp/lsp_query.py` синхронизированы.
+- **Деплой:** release-бинарник собран в `/tmp/opencode/enf-lsp-release-target` и
+  атомарно установлен в `/opt/enf-lsp/enforce-script-lsp`; старые LSP-процессы
+  (`enforce-script-lsp --stdio`) перезапущены (новый процесс подхватил новый inode).
+  Миграция конфигов: `serverDefines: ["SERVER"]`, `clientDefines: []`,
+  `activeProfile: "client"` добавлены в `.vscode/settings.json` `dayz-devaliada` и
+  `botorama`, а также в `~/.config/opencode/opencode.jsonc`.
+- **Повторный деплой (фиксы feedback 2026-12-19):** бинарник
+  `/opt/enf-lsp/enforce-script-lsp` sha256
+  `8660296cb0d79498f5ab0d223ea4997d41a8679b5bce988011714b7c88afb717`; LSP-процесс
+  перезапущен и использует новый inode. Проверка: `OSD_QuestModule.c` (server,
+  монорепо) — 0 errors; `OSD_QuestHUD.c` / `OSD_QuestAdminMenu.c` (client) — 0 errors.
+- **Деплой layout-валидации (2026-12-19):** бинарник `/opt/enf-lsp/enforce-script-lsp`
+  sha256 `430deb7b379b713b2b2e1ea0d24850807b67f4bbda86e7ff88dccff2adf893fb`;
+  LSP-процесс остановлен (VS Code перезапустит лениво). Проверка после деплоя:
+  `OSD_QuestAdminMenu.layout` — 0 errors/0 warnings; `OSD_QuestModule.c` (server) и
+  `OSD_QuestHUD.c` (client) — 0 errors.
+
+---
+
+## Для разработчика: чеклист проверки полноты фикса
+
+После деплоя (когда параллельная работа завершится) и рестарта LSP:
+
+1. **Профили client/server:**
+   - `lsp_query.py --root <project> diagnostics <file>` (client) и
+     `--profile server diagnostics <file>`; серверная ветка `#ifdef SERVER` должна
+     проверяться только при `server`; клиентская `#ifndef SERVER` — при `client`.
+   - `--profile server` без явного `serverDefines` должен включать `SERVER` по умолчанию;
+     `--server-defines "SERVER,NO_GUI"`/settings `enforceScriptLsp.serverDefines` — расширять.
+   - В VS Code: команда `Enforce Script: Set Defines Profile` переключает профиль без
+     перезапуска сервера; diagnostics пересчитываются.
+   - Проверить оба профиля на `dmPCOTModule.c` (`JM_COT`), `OSD_Module` (`SERVER`/`OSD_QUEST_DEBUG`),
+     Expansion `#ifdef EXPANSIONMOD*`; `--verbose` показывает root/settings/defines/profile.
+2. **Auto-defines/lenient index:** `1_core/proto/enscript.c` парсится 0 errors;
+   `defines[]` из dependency `config.cpp` и `#define` из `*_Defines.c`/preload попадают в
+   `defines_for`; goto/hover находят символы из обеих веток `#ifdef SERVER` без дублей
+   find-references.
+3. **Type-checking:** на фикстуре:
+   - `string a = s.ToLower();` → ERROR; `NeedString(s.ToLower())` → `Incompatible parameter`;
+   - `string b = s;`, `int n = s.ToLower();`, `NeedString(s)` — без ошибок;
+   - `obj.IsSetForDeletion()` на `Object` → `Undefined member`;
+   - `array<string>.Contains` → ошибка, `.Find`/`.Count` — ок; `ButtonWidget.Hide` — ошибка,
+     `.Show(false)` — ок;
+   - `Serializer.Read(n)` (`void` param) — без ошибки;
+   - generic static `Cfg<Data>.Load(d)` — без ложных ошибок; перегруженные функции/методы
+     не дают ложных `Incompatible parameter`; неизвестные типы без dependencyRoots — молчат.
+4. **Дубли:** два `foreach` с одинаковыми `pid`/`pd` → ошибки на строке второго `foreach`
+   с `previous declaration at line ...`; два `int x` — одна ошибка на втором объявлении.
+5. **Hover:** `GetGame().GetPlayers(...)` → сигнатура с `out array<Man> players`;
+   `CallLater(...)` → параметры; `ToLower()` → возврат `int`; в неактивной `#ifdef`-ветке
+   hover на `o.GetScreenSize` не показывает одноимённый глобальный символ.
+6. **config.cpp hot reload:** открыть файл, отсутствующий в `files[]` → warning; изменить
+   `config.cpp` (в редакторе без сохранения или на диске с watcher) → через ~0.4–1 с warning
+   исчезает, символы нового каталога резолвятся без перезапуска.
+7. **workspaceFolders:** инициализация без `rootUri`, но с `workspaceFolders` — workspace
+   строится (unit-тест + E2E).
+8. **Formula thresholds:** `--max-concat 5`/settings меняет поведение линта; при дефолте
+   16 `+` в аргументе и 18 в присваивании диагностируются, 15 — нет (по таблице выше).
+
+---
+
+## Что остаётся (следующий этап)
+
+1. **Валидация `.layout`:** базовый парсер/валидатор реализован (`layout.rs`,
+   структурные/атрибутные/style-проверки, ассоциация в extension). Остаётся: `scriptclass`
+   против индекса классов, `ScriptParamsClass` против `reference`-полей, `layout` template
+   path, `FindAnyWidget`/`CreateWidgets` кросс-файловые проверки, автодополнение/goto по
+   виджетам/стилям.
+2. **Расширение type-checking** (за пределами консервативного слоя):
+   - проверка `out`/`inout` lvalue-семантики и более полная генерик-типизация;
+   - предупреждение о `ToLower()`/`ToUpper()` внутри строковой конкатенации (сейчас
+     компилируется, но даёт неверный ключ);
+   - `Bad type`-случай, если удастся воспроизвести на реальном компиляторе.
+3. **Defines/`#ifdef`:** если понадобятся профили помимо `client`/`server` (произвольные
+   наборы define'ов) — расширить профили/CLI; парсинг `script_*.log` для автосбора defines
+   не реализован (используются config/preload/settings).
+4. **Производительность:** `build_lenient` парсит файл дважды только если client/server
+   defines различаются и `defines_for(path)` отличается; для больших проектов можно
+   кэшировать индекс/парсинг (persistent index cache).
+5. **Мелкое:** `workspaceFolders` поддерживает только первый folder (не multi-root);
+   пост-обработка `config.cpp` watcher'ом зависит от клиента (VS Code поддержан в extension).
+6. **Закрыто 2026-12-19:** `vector * float` false-positive type-checking и
+   дублирующийся класс в разных модах монорепо — исправлены и задеплоены (см. таблицу
+   и раздел «Повторный деплой» выше).

@@ -171,6 +171,10 @@ impl Lexer {
         self.active_defines = defines.clone();
     }
 
+    pub fn defined_names(&self) -> &HashSet<String> {
+        &self.active_defines
+    }
+
     pub fn tokenize(&mut self) -> Vec<Token> {
         let mut tokens = Vec::new();
         // Conditional stack: each element is whether the current branch at that
@@ -190,6 +194,7 @@ impl Lexer {
                 TokenType::Preprocessor(directive) => {
                     let mut words = directive.split_whitespace();
                     let kw = words.next().unwrap_or("");
+                    let active_now = cond_stack.iter().all(|&b| b);
                     match kw {
                         "ifdef" => {
                             let name = words.next().unwrap_or("");
@@ -206,6 +211,20 @@ impl Lexer {
                         }
                         "endif" => {
                             cond_stack.pop();
+                        }
+                        "define" => {
+                            if active_now
+                                && let Some(name) = words.next()
+                            {
+                                self.active_defines.insert(name.to_string());
+                            }
+                        }
+                        "undef" => {
+                            if active_now
+                                && let Some(name) = words.next()
+                            {
+                                self.active_defines.remove(name);
+                            }
                         }
                         _ => {}
                     }
@@ -859,6 +878,16 @@ mod tests {
         assert!(ids.contains(&"server".to_string()));
         assert!(!ids.contains(&"client".to_string()));
         assert!(ids.contains(&"always".to_string()));
+    }
+
+    #[test]
+    fn test_preprocessor_define_and_undef() {
+        let code = "#define FOO\n#ifdef FOO\nint yes;\n#endif\n#undef FOO\n#ifdef FOO\nint no;\n#endif\n";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let ids = identifiers_of(&tokens);
+        assert!(ids.contains(&"yes".to_string()));
+        assert!(!ids.contains(&"no".to_string()));
     }
 
     #[test]
