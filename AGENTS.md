@@ -59,6 +59,8 @@ enforce-script-lsp/
   - Methods with parameters, return types, modifiers (static, private, protected, etc.)
   - Full expression parsing (binary, unary, call, member access, array access, new, cast, ternary)
   - All statement types (if, switch, for, foreach, while, return, break, continue, delete)
+  - Vanilla syntax tolerance: statements/declarations before the first `case` in a `switch`
+    (`Statement::Switch.pre_case_statements`) and extra `;` before `)` in `for (...; ...;;)`
   - Variable declarations with type inference (`auto`)
   - Template types (array<T>, map<K,V>), including nested generics (`map<string, ref array<int>>`)
   - `[attr]` registration attributes, `(ClassName)expr`/`(Type){...}` casts, `.!` negated
@@ -326,7 +328,10 @@ cargo check
   `environment()` split relies on this.
 - Config is read from `initializationOptions` in `initialize` (`dependencyRoots`,
   `defaultDefines`, `serverDefines`, `clientDefines`, `activeProfile`, `lintMaxConcat`,
-  `lintMaxLogical`, `lenientMemberScope`).
+  `lintMaxLogical`, `lenientMemberScope`, `indexDependencyUsages`, `cacheEnabled`,
+  `diagnoseDependencyRoots`). `diagnoseDependencyRoots` defaults to `false`: dependency-root
+  files are analyzed/indexed for navigation but their diagnostics are cleared before publish
+  unless explicitly enabled.
 - Type checks/member validation are intentionally conservative: skip unknown types, `auto`,
   generic template parameters and overloaded callables to avoid false positives.
 - The parser is validated against real-world DayZ codebases; new syntax must not regress

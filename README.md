@@ -252,10 +252,11 @@ In `opencode.jsonc`:
 | `clientDefines` | `string[]` | `[]` | Defines added only while `activeProfile` is `client`. |
 | `activeProfile` | `"client" \| "server"` | `"client"` | Active defines profile for diagnostics. Can be switched at runtime via `enforceScriptLsp.setDefinesProfile`. |
 | `lintMaxConcat` | `number` | `15` | Max `+` operators in one expression before the `Formula too complex` lint error. |
-| `lintMaxLogical` | `number` | `8` | Max `||`/`&&` operators in one expression. |
+| `lintMaxLogical` | `number` | `15` | Max `||`/`&&` operators in one expression (empirically 16 `&&` / 18 `||` fail in engine; vanilla 10-operator chains are valid). |
 | `lenientMemberScope` | `boolean` | `false` | Treat a bare name as defined if it's a member of *any* class. Affects diagnostics and navigation only — completion always stays strict. |
 | `indexDependencyUsages` | `boolean` | `false` | Collect identifier usages (find-references) inside dependency roots (vanilla/Expansion/COT/CF). Off by default: cuts ~800k usages to ~55k (faster startup, ~35% less memory); project usages and references to vanilla symbols from project files still work. Set `true` for the old behaviour (find-references will also list dependency-file occurrences). |
 | `cacheEnabled` | `boolean` | `true` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache/enforce-script-lsp`). Disable via this option or env `ENFORCE_LSP_CACHE=0`. |
+| `diagnoseDependencyRoots` | `boolean` | `false` | Publish parser/semantic/lint diagnostics for files under `dependencyRoots` (vanilla/Expansion/COT/CF). Off by default: those files are still parsed/indexed for hover/goto/completion, but kept quiet because engine code uses C++-only members and ASI style. Set `true` (or CLI `--diagnose-dependency-roots`) when debugging dependency sources. |
 
 The project root is taken from the LSP `rootUri` (the opened folder) or the first
 `workspaceFolders` entry — no configuration needed for a single mod.
