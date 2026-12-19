@@ -16,8 +16,9 @@ impl Default for LintConfig {
             // Enforce "Formula too complex" — empirically ~15 `+` is still fine
             // (botorama has working 15-operator chains).
             max_concat: 15,
-            // codeguide: длинная булева цепочка тоже падает (~8-10 слагаемых)
-            max_logical: 8,
+            // Empirically calibrated: 16 `&&` / 18 `||` operators fail, while
+            // vanilla chains up to 10 are valid; 15 catches only real risks.
+            max_logical: 15,
         }
     }
 }
@@ -137,9 +138,15 @@ fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIs
             }
         }
         Statement::Switch {
-            expression, cases, ..
+            expression,
+            pre_case_statements,
+            cases,
+            ..
         } => {
             lint_expression(expression, config, issues, None);
+            for stmt in pre_case_statements {
+                lint_statement(stmt, config, issues);
+            }
             for (case_expr, case_stmts) in cases {
                 if let Some(ce) = case_expr {
                     lint_expression(ce, config, issues, None);
@@ -392,10 +399,28 @@ mod tests {
 
     #[test]
     fn test_long_logical() {
-        // 9 '||' operators — over the threshold of 8.
-        let code = "void F(bool a,bool b,bool c,bool d,bool e,bool f,bool g,bool h,bool i,bool j) { if (a||b||c||d||e||f||g||h||i||j) {} }";
-        let issues = lint_code(code);
+        // 16 '||' operators — over the threshold of 15 (vanilla 10 is legal).
+        let vars: Vec<String> = (0..17).map(|i| format!("bool b{}", i)).collect();
+        let cond: Vec<String> = (0..17).map(|i| format!("b{}", i)).collect();
+        let code = format!(
+            "void F({}) {{ if ({}) {{}} }}",
+            vars.join(","),
+            cond.join("||")
+        );
+        let issues = lint_code(&code);
         assert!(issues.iter().any(|i| i.message.contains("Chained '||'")));
+    }
+
+    #[test]
+    fn test_ten_logical_operators_allowed() {
+        // Vanilla `playerbase.c:2173` has a 10-operator || chain and compiles.
+        let code = "void F(bool a,bool b,bool c,bool d,bool e,bool f,bool g,bool h,bool i,bool j,bool k) { if (a||b||c||d||e||f||g||h||i||j||k) {} }";
+        let issues = lint_code(code);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("Chained '||'")),
+            "{:?}",
+            issues
+        );
     }
 
     #[test]

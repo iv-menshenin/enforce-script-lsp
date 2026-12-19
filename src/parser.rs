@@ -317,6 +317,9 @@ pub enum Statement {
     },
     Switch {
         expression: Expression,
+        /// Statements before the first `case`/`default` label (legal in
+        /// Enforce; e.g. local declarations sharing the switch scope).
+        pre_case_statements: Vec<Statement>,
         cases: Vec<(Option<Expression>, Vec<Statement>)>, // None for default case
         span: Span,
     },
@@ -1507,6 +1510,18 @@ impl Parser {
         self.consume(&TokenType::RightParen, "Expected ')'")?;
         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
 
+        // Enforce allows statements/declarations before the first `case`
+        // label (they run in the switch's own scope, e.g.
+        // `switch (x) { float level = 0; case A: ... }`).
+        let mut pre_case_statements = Vec::new();
+        while !self.check(&TokenType::RightBrace)
+            && !self.is_at_end()
+            && !self.check(&TokenType::Case)
+            && !self.check(&TokenType::Default)
+        {
+            pre_case_statements.push(self.parse_statement()?);
+        }
+
         let mut cases = Vec::new();
 
         while !self.check(&TokenType::RightBrace) && !self.is_at_end() {
@@ -1550,6 +1565,7 @@ impl Parser {
 
         Ok(Statement::Switch {
             expression,
+            pre_case_statements,
             cases,
             span,
         })
@@ -1573,6 +1589,11 @@ impl Parser {
         };
         self.consume_semicolon_or_asi();
 
+        // Tolerate extra `;` before `)` (vanilla `for (...; ...;;)` treats the
+        // increment as empty).
+        while self.check(&TokenType::Semicolon) {
+            self.advance();
+        }
         let increment = if !self.check(&TokenType::RightParen) {
             Some(self.parse_expression()?)
         } else {
@@ -3167,6 +3188,62 @@ enum MyEnum extends MyEnumBase
         let result = parser.parse();
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_parse_switch_statements_before_first_case() {
+        // Vanilla plugin code declares locals before the first case label.
+        let code = r#"
+void F(int x)
+{
+    switch (x)
+    {
+        float level = 0.0;
+        Man man;
+        case 1:
+            level = 1.0;
+            break;
+        default:
+            break;
+    }
+}
+"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().expect("switch with pre-case statements should parse");
+        assert!(parser.get_errors().is_empty(), "{:?}", parser.get_errors());
+        let Declaration::Function(func) = &program.declarations[0] else {
+            panic!("expected function");
+        };
+        let Statement::Block { statements, .. } = func.body.as_ref().unwrap() else {
+            panic!("expected block");
+        };
+        let Statement::Switch { pre_case_statements, cases, .. } = &statements[0] else {
+            panic!("expected switch");
+        };
+        assert_eq!(pre_case_statements.len(), 2, "pre-case declarations preserved");
+        assert_eq!(cases.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_for_loop_extra_semicolon() {
+        // Vanilla `for (...; ...;;)` — empty increment with an extra `;`.
+        let code = r#"
+void F()
+{
+    int i;
+    for (i = 0; i < 3;;)
+    {
+        i++;
+    }
+}
+"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse().is_ok());
+        assert!(parser.get_errors().is_empty(), "{:?}", parser.get_errors());
     }
 
     #[test]

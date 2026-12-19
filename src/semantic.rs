@@ -331,6 +331,22 @@ fn is_numeric_type(name: Option<&str>) -> bool {
     matches!(name, Some("int") | Some("float"))
 }
 
+/// Members that the engine injects at runtime without any script declaration.
+/// `InventorySlots` is pre-populated with the first 32 CfgSlots entries
+/// uppercased (e.g. `GLOVES`, `HEADGEAR`), so those constants are absent from
+/// vanilla `inventoryslots.c` yet valid in scripts.
+fn is_engine_dynamic_member(class: &str, member: &str) -> bool {
+    match class {
+        "InventorySlots" => {
+            !member.is_empty()
+                && member
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }
+        _ => false,
+    }
+}
+
 impl SemanticAnalyzer {
     pub fn new() -> Self {
         SemanticAnalyzer {
@@ -470,6 +486,13 @@ impl SemanticAnalyzer {
 
         if let Err(e) = self.symbol_table.define(symbol) {
             self.errors.push(e);
+        }
+
+        if let Some(base) = &enum_decl.extends {
+            self.class_hierarchy
+                .insert(enum_decl.name.clone(), Some(base.clone()));
+        } else {
+            self.class_hierarchy.insert(enum_decl.name.clone(), None);
         }
 
         // Register enum variants
@@ -749,9 +772,15 @@ impl SemanticAnalyzer {
                 }
             }
             Statement::Switch {
-                expression, cases, ..
+                expression,
+                pre_case_statements,
+                cases,
+                ..
             } => {
                 self.analyze_expression(expression)?;
+                for stmt in pre_case_statements {
+                    self.analyze_statement(stmt)?;
+                }
                 for (case_expr, case_stmts) in cases {
                     if let Some(expr) = case_expr {
                         self.analyze_expression(expr)?;
@@ -1071,6 +1100,9 @@ impl SemanticAnalyzer {
     /// Whether `member` exists on `class` or its ancestors (current document or
     /// cross-file environment).
     fn member_exists(&self, class: &str, member: &str) -> bool {
+        if is_engine_dynamic_member(class, member) {
+            return true;
+        }
         let mut current = Some(class.to_string());
         let mut guard = 0;
         while let Some(c) = current {
@@ -1490,7 +1522,10 @@ impl SemanticAnalyzer {
             }
             return true;
         }
-        let numeric = |t: &str| t == "int" || t == "float";
+        // Enforce treats bool as an int-like value: vanilla code passes ints
+        // to bool parameters, returns bool from int-returning paths and
+        // assigns int/bool interchangeably.
+        let numeric = |t: &str| t == "int" || t == "float" || t == "bool";
         if numeric(&exp) && numeric(&act) {
             return true;
         }
@@ -3216,5 +3251,139 @@ enum DerivedEnum : BaseEnum
         let table = analyzer.get_symbol_table();
         assert!(table.lookup("BaseEnum").is_some());
         assert!(table.lookup("DerivedEnum").is_some());
+    }
+
+    #[test]
+    fn test_bool_int_are_compatible() {
+        // Enforce treats bool as an int-like value; vanilla code mixes them.
+        let code = r#"class T {
+    bool Flag;
+    void Set(bool state) {}
+    bool Get(int n) { return n; }
+    void F(int n, bool b) {
+        Set(n);
+        bool x = n;
+        int y = b;
+        Flag = n;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Incompatible")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_string_int_still_incompatible() {
+        let code = r#"class T {
+    void Set(string s) {}
+    void F(int n) {
+        Set(n);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            analyzer.get_errors().iter().any(|e| e.contains("Incompatible parameter 's'")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_enum_variants_inherited_from_base_enum() {
+        let code = r#"enum Base {
+    WATER = 0,
+    ENERGY = 1
+}
+enum Current : Base {
+    SPECIALTY = 2
+}
+class T {
+    void F() {
+        int a = Current.WATER;
+        int b = Current.ENERGY;
+        int c = Current.SPECIALTY;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut env = GlobalEnvironment::default();
+        env.types.extend(["Base".to_string(), "Current".to_string()]);
+        env.class_parents.insert("Base".to_string(), None);
+        env.class_parents.insert("Current".to_string(), Some("Base".to_string()));
+        env.class_members.entry("Base".to_string()).or_default().extend([
+            "WATER".to_string(),
+            "ENERGY".to_string(),
+        ]);
+        env.class_members
+            .entry("Current".to_string())
+            .or_default()
+            .insert("SPECIALTY".to_string());
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Undefined member")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+        // Same-file semantic hierarchy also resolves the base variants.
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_errors().iter().any(|e| e.contains("Undefined member")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_inventory_slots_engine_constants_are_allowed() {
+        let code = r#"class InventorySlots {
+    static const int INVALID;
+}
+class T {
+    void F() {
+        int a = InventorySlots.GLOVES;
+        int b = InventorySlots.HEADGEAR;
+        int c = InventorySlots.badLower;
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            !errors.iter().any(|e| e.contains("'GLOVES'")),
+            "{:?}",
+            errors
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("'HEADGEAR'")),
+            "{:?}",
+            errors
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Undefined member 'badLower'")),
+            "lowercase member must still be flagged: {:?}",
+            errors
+        );
     }
 }

@@ -1366,6 +1366,16 @@ fn index_program_into(
                 }
             }
             Declaration::Enum(enum_decl) => {
+                // Enum inheritance (`enum Child : Base`) must feed the same
+                // cross-file parent chain as classes, otherwise variants from
+                // `Base` look undefined on `Child`.
+                if let Some(base) = &enum_decl.extends {
+                    out.class_parent_ops.push(ClassParentOp::Class {
+                        name: enum_decl.name.clone(),
+                        extends: Some(base.clone()),
+                        is_modded: false,
+                    });
+                }
                 out.symbols.push(Symbol {
                         name: enum_decl.name.clone(),
                         kind: SymbolKind::Enum,
@@ -1573,7 +1583,14 @@ fn collect_local_defs(program: &Program, out: &mut Vec<LocalDef>) {
                     walk_stmt(e, method_line, out);
                 }
             }
-            Statement::Switch { cases, .. } => {
+            Statement::Switch {
+                pre_case_statements,
+                cases,
+                ..
+            } => {
+                for s in pre_case_statements {
+                    walk_stmt(s, method_line, out);
+                }
                 for (_, statements) in cases {
                     for s in statements {
                         walk_stmt(s, method_line, out);
@@ -2104,8 +2121,16 @@ fn collect_stmt_usages(
                 collect_stmt_usages(e, enclosing_class, enclosing_method_line, local_types, out);
             }
         }
-        Statement::Switch { expression, cases, .. } => {
+        Statement::Switch {
+            expression,
+            pre_case_statements,
+            cases,
+            ..
+        } => {
             collect_expr_usages(expression, enclosing_class, enclosing_method_line, out);
+            for s in pre_case_statements {
+                collect_stmt_usages(s, enclosing_class, enclosing_method_line, local_types, out);
+            }
             for (case_expr, statements) in cases {
                 if let Some(e) = case_expr {
                     collect_expr_usages(e, enclosing_class, enclosing_method_line, out);
@@ -2283,6 +2308,37 @@ fn collect_expr_usages(
         | Expression::VectorLiteral(..)
         | Expression::This(..)
         | Expression::Super(..) => {}
+    }
+}
+
+#[cfg(test)]
+mod enum_inheritance_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn enum_extends_registers_parent_and_exposes_base_variants() {
+        let code = r#"
+enum EPlayerStats_v130
+{
+    WATER,
+    ENERGY
+}
+enum EPlayerStats_current : EPlayerStats_v130
+{
+    SPECIALTY
+}
+"#;
+        let program = parse_program(code, &HashSet::new()).expect("should parse");
+        let mut index = SymbolIndex::default();
+        index_program(&program, "file:///test.c", &mut index);
+        let env = index.environment();
+        assert_eq!(
+            env.class_parents.get("EPlayerStats_current"),
+            Some(&Some("EPlayerStats_v130".to_string()))
+        );
+        assert!(env.has_member("EPlayerStats_current", "WATER"));
+        assert!(env.has_member("EPlayerStats_current", "SPECIALTY"));
     }
 }
 

@@ -319,6 +319,9 @@ pub struct Backend {
     launch: Arc<RwLock<Option<LaunchConfig>>>,
     lint_config: Arc<RwLock<LintConfig>>,
     lenient_member_scope: Arc<AtomicBool>,
+    /// Publish diagnostics for files inside dependency roots (default false:
+    /// vanilla/Expansion scripts are parsed for navigation but kept quiet).
+    diagnose_dependency_roots: Arc<AtomicBool>,
     /// Files edited but not yet re-indexed (uri → latest text), drained by the
     /// debounced re-index task.
     dirty: Arc<DashMap<String, String>>,
@@ -354,6 +357,7 @@ impl Backend {
             launch: Arc::new(RwLock::new(None)),
             lint_config: Arc::new(RwLock::new(LintConfig::default())),
             lenient_member_scope: Arc::new(AtomicBool::new(false)),
+            diagnose_dependency_roots: Arc::new(AtomicBool::new(false)),
             dirty: Arc::new(DashMap::new()),
             reindex_gen: Arc::new(AtomicU64::new(0)),
             workspace_rebuild_gen: Arc::new(AtomicU64::new(0)),
@@ -451,6 +455,7 @@ impl Backend {
         let all_workspaces = self.all_workspaces.clone();
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
+        let diagnose_dependency_roots = self.diagnose_dependency_roots.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
@@ -494,6 +499,7 @@ impl Backend {
                     &workspace,
                     &symbol_index,
                     &lenient_member_scope,
+                    &diagnose_dependency_roots,
                     &lint_config,
                     &documents,
                     &client,
@@ -522,6 +528,7 @@ impl Backend {
             &self.workspace,
             &self.symbol_index,
             &self.lenient_member_scope,
+            &self.diagnose_dependency_roots,
             &self.lint_config,
             &self.documents,
             &self.client,
@@ -585,6 +592,7 @@ impl Backend {
         let all_workspaces = self.all_workspaces.clone();
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
+        let diagnose_dependency_roots = self.diagnose_dependency_roots.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
@@ -660,6 +668,7 @@ impl Backend {
                     &workspace,
                     &symbol_index,
                     &lenient_member_scope,
+                    &diagnose_dependency_roots,
                     &lint_config,
                     &documents,
                     &client,
@@ -690,6 +699,7 @@ impl Backend {
     workspace: &Arc<RwLock<Option<Workspace>>>,
     symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
     lenient_member_scope: &Arc<AtomicBool>,
+    diagnose_dependency_roots: &Arc<AtomicBool>,
     lint_config: &Arc<RwLock<LintConfig>>,
     documents: &Arc<DashMap<String, DocumentData>>,
     client: &Client,
@@ -697,6 +707,9 @@ impl Backend {
     index_generation: &Arc<AtomicU64>,
 ) {
     let analyze_start = Instant::now();
+    let suppress_dependency_diagnostics =
+        !diagnose_dependency_roots.load(Ordering::Relaxed)
+            && uri_is_in_dependency(uri, workspace);
     if is_layout_uri(uri) {
         let style_names = {
             let guard = workspace.read().unwrap();
@@ -706,10 +719,13 @@ impl Backend {
         let ctx = crate::layout::LayoutContext {
             style_names: style_names.as_ref(),
         };
-        let diagnostics: Vec<Diagnostic> = crate::layout::validate_layout(text, &ctx)
+        let mut diagnostics: Vec<Diagnostic> = crate::layout::validate_layout(text, &ctx)
             .into_iter()
             .map(layout_diagnostic_to_lsp)
             .collect();
+        if suppress_dependency_diagnostics {
+            diagnostics.clear();
+        }
         let layout_ms = ms(t);
         let errors = diagnostics
             .iter()
@@ -884,6 +900,13 @@ impl Backend {
         }
     }
 
+    // Dependency roots (vanilla/Expansion/COT/CF): parsed and indexed for
+    // navigation, but their diagnostics are suppressed by default (the engine
+    // code contains C++-only members, ASI style and native quirks). Opt in with
+    // `diagnoseDependencyRoots: true`.
+    if suppress_dependency_diagnostics {
+        diagnostics.clear();
+    }
     let errors = diagnostics
         .iter()
         .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
@@ -1823,9 +1846,15 @@ fn visit_stmt_member<'a>(
             }
         }
         Statement::Switch {
-            expression, cases, ..
+            expression,
+            pre_case_statements,
+            cases,
+            ..
         } => {
             visit_expr_member(expression, line, column, found);
+            for stmt in pre_case_statements {
+                visit_stmt_member(stmt, line, column, found);
+            }
             for (case_expr, case_stmts) in cases {
                 if let Some(e) = case_expr {
                     visit_expr_member(e, line, column, found);
@@ -2762,7 +2791,14 @@ fn collect_declaration_entries(
                     walk_stmt(e, uri, method_line, out);
                 }
             }
-            Statement::Switch { cases, .. } => {
+            Statement::Switch {
+                pre_case_statements,
+                cases,
+                ..
+            } => {
+                for s in pre_case_statements {
+                    walk_stmt(s, uri, method_line, out);
+                }
                 for (_, statements) in cases {
                     for s in statements {
                         walk_stmt(s, uri, method_line, out);
@@ -3343,6 +3379,14 @@ impl LanguageServer for Backend {
         }
         self.lenient_member_scope.store(
             extract_lenient_member_scope(&params.initialization_options),
+            Ordering::Relaxed,
+        );
+        self.diagnose_dependency_roots.store(
+            extract_bool_option(
+                &params.initialization_options,
+                "diagnoseDependencyRoots",
+                false,
+            ),
             Ordering::Relaxed,
         );
         *self.lint_config.write().unwrap() =
