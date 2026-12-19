@@ -2,7 +2,9 @@
 
 Статус: базовый парсер/валидатор реализован в `src/layout.rs` и подключён к LSP
 (структурные/атрибутные/style-проверки, ассоциация `.layout` в extension).
-Кросс-файловые проверки (scriptclass/params/FindAnyWidget/CreateWidgets) — следующий этап.
+Реализованы кросс-файловые проверки `scriptclass` → класс в индексе (L042) и
+`ScriptParamsClass` → поля с модификатором `reference` (L043). Остаются
+`layout`-шаблоны, `CreateWidgets`/`FindAnyWidget` и goto/completion.
 
 ## Источники
 

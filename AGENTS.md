@@ -190,7 +190,10 @@ bitwise lint.
 - **Checks**: braces/quotes balance, single root, known `*WidgetClass` (missing `Class` hint),
   numeric/color/boolean/enum attribute shapes, negative `size`, unquoted multi-word attributes,
   unknown attributes/duplicate widget names, `Margin`/`Padding` arity, exact-text dependency,
-  `style` names against `.styles` files (`Workspace.style_names`).
+  `style` names against `.styles` files (`Workspace.style_names`), `scriptclass` class existence
+  in the symbol index and `ScriptParamsClass` keys against the class's `reference` fields
+  (provided via `LayoutContext` closures from `lsp.rs`: `SymbolIndex::class_exists` /
+  `reference_field_names`).
 - **Integration**: `lsp.rs` routes `.layout` URIs to `layout::validate_layout` and publishes
   diagnostics; `didOpen`/`didChange` skip Enforce re-indexing for layouts; `.styles` changes
   trigger a workspace rebuild. VS Code associates `.layout` with `enforcescript`; `lsp_query.py`

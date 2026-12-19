@@ -49,6 +49,12 @@ pub struct LayoutContext<'a> {
     /// Known style names collected from `.styles` files. When `None` (or empty),
     /// style references are not validated.
     pub style_names: Option<&'a HashSet<String>>,
+    /// Lookup for `scriptclass "X"` → class exists in the symbol index.
+    /// `None` disables the check (e.g. standalone layout validation).
+    pub class_exists: Option<&'a dyn Fn(&str) -> bool>,
+    /// `scriptclass` class name → names of fields with the `reference` modifier.
+    /// `None` disables `ScriptParamsClass` parameter validation.
+    pub reference_fields: Option<&'a dyn Fn(&str) -> HashSet<String>>,
 }
 
 pub fn validate_layout(text: &str, ctx: &LayoutContext<'_>) -> Vec<LayoutDiagnostic> {
@@ -59,6 +65,8 @@ pub fn validate_layout(text: &str, ctx: &LayoutContext<'_>) -> Vec<LayoutDiagnos
         pos: 0,
         diags,
         style_names: ctx.style_names,
+        class_exists: ctx.class_exists,
+        reference_fields: ctx.reference_fields,
         total_lines: text.lines().count().max(1),
     };
     parser.parse_file()
@@ -244,6 +252,8 @@ struct Parser<'a> {
     pos: usize,
     diags: Vec<LayoutDiagnostic>,
     style_names: Option<&'a HashSet<String>>,
+    class_exists: Option<&'a dyn Fn(&str) -> bool>,
+    reference_fields: Option<&'a dyn Fn(&str) -> HashSet<String>>,
     total_lines: usize,
 }
 
@@ -319,6 +329,8 @@ impl<'a> Parser<'a> {
         let mut validator = Validator {
             diags: &mut self.diags,
             style_names: self.style_names,
+            class_exists: self.class_exists,
+            reference_fields: self.reference_fields,
             seen_names: HashMap::new(),
         };
         for root in &roots {
@@ -638,6 +650,8 @@ impl<'a> Parser<'a> {
 struct Validator<'a> {
     diags: &'a mut Vec<LayoutDiagnostic>,
     style_names: Option<&'a HashSet<String>>,
+    class_exists: Option<&'a dyn Fn(&str) -> bool>,
+    reference_fields: Option<&'a dyn Fn(&str) -> HashSet<String>>,
     seen_names: HashMap<String, usize>,
 }
 
@@ -730,6 +744,7 @@ impl<'a> Validator<'a> {
         let mut has_exact_text_size = false;
         let mut exact_text_one = false;
         let mut has_scriptclass = false;
+        let mut scriptclass_name: Option<String> = None;
         for attr in &widget.attrs {
             if attr.key == "exact text" {
                 if attr.values.first().is_some_and(|v| v.text == "1") {
@@ -740,9 +755,11 @@ impl<'a> Validator<'a> {
                 has_exact_text_size = true;
             }
             if attr.key == "scriptclass"
-                && attr.values.first().is_some_and(|v| !v.text.is_empty())
+                && let Some(tok) = attr.values.first()
+                && !tok.text.trim().is_empty()
             {
                 has_scriptclass = true;
+                scriptclass_name = Some(tok.text.trim().to_string());
             }
             self.validate_attr(attr);
         }
@@ -766,6 +783,17 @@ impl<'a> Validator<'a> {
             );
         }
 
+        let reference_fields_for = |this: &Validator<'_>, class: &str| -> Option<HashSet<String>> {
+            let fields = this.reference_fields?;
+            let exists = this.class_exists?;
+            if !exists(class) {
+                return None;
+            }
+            Some(fields(class))
+        };
+        let params_reference_fields = scriptclass_name
+            .as_deref()
+            .and_then(|class| reference_fields_for(self, class));
         for block in &widget.params_blocks {
             for attr in block {
                 if attr.values.is_empty() {
@@ -774,6 +802,21 @@ impl<'a> Validator<'a> {
                         attr.key_start,
                         attr.key_end,
                         format!("Parameter '{}' has no value", attr.key),
+                    );
+                }
+                if let (Some(class), Some(fields)) =
+                    (scriptclass_name.as_deref(), params_reference_fields.as_ref())
+                    && !attr.key.is_empty()
+                    && !fields.contains(&attr.key)
+                {
+                    self.warn(
+                        attr.key_line,
+                        attr.key_start,
+                        attr.key_end,
+                        format!(
+                            "ScriptParamsClass parameter '{}' is not a reference field of scriptclass '{}'",
+                            attr.key, class
+                        ),
                     );
                 }
             }
@@ -1010,6 +1053,19 @@ impl<'a> Validator<'a> {
                     first.start_col,
                     first.end_col,
                     format!("Value of '{}' must be quoted", key),
+                );
+            }
+            if key == "scriptclass"
+                && first.kind == TokKind::Quoted
+                && !first.text.trim().is_empty()
+                && let Some(exists) = self.class_exists
+                && !exists(first.text.trim())
+            {
+                self.warn(
+                    first.line,
+                    first.start_col,
+                    first.end_col,
+                    format!("scriptclass class '{}' not found", first.text.trim()),
                 );
             }
             if key.starts_with("image") && first.kind == TokKind::Quoted {
@@ -1403,6 +1459,8 @@ mod tests {
             text,
             &LayoutContext {
                 style_names: None,
+                class_exists: None,
+                reference_fields: None,
             },
         )
     }
@@ -1550,10 +1608,61 @@ PanelWidgetClass Root {
             text,
             &LayoutContext {
                 style_names: Some(&styles),
+                class_exists: None,
+                reference_fields: None,
             },
         );
         assert!(has(&diags, LayoutSeverity::Warning, "Unknown style 'Expansnion_04'"), "{:?}", diags);
         assert!(!has(&diags, LayoutSeverity::Warning, "KnownStyle"), "{:?}", diags);
+    }
+
+    #[test]
+    fn scriptclass_and_script_params_validated_against_index() {
+        let text = r#"
+FrameWidgetClass Root {
+  scriptclass "KnownHandler"
+  ScriptParamsClass {
+    m_Label "ok"
+    m_Bogus "bad"
+  }
+  {
+    PanelWidgetClass Child {
+      scriptclass "MissingHandler"
+    }
+  }
+}
+"#;
+        let classes: HashSet<String> = ["KnownHandler".to_string()].into_iter().collect();
+        let mut refs: HashMap<String, HashSet<String>> = HashMap::new();
+        refs.insert(
+            "KnownHandler".to_string(),
+            ["m_Label".to_string()].into_iter().collect(),
+        );
+        let exists = |name: &str| classes.contains(name);
+        let fields = |name: &str| refs.get(name).cloned().unwrap_or_default();
+        let diags = validate_layout(
+            text,
+            &LayoutContext {
+                style_names: None,
+                class_exists: Some(&exists),
+                reference_fields: Some(&fields),
+            },
+        );
+        assert!(
+            has(&diags, LayoutSeverity::Warning, "m_Bogus"),
+            "{:?}",
+            diags
+        );
+        assert!(
+            has(&diags, LayoutSeverity::Warning, "not found"),
+            "{:?}",
+            diags
+        );
+        assert!(
+            !has(&diags, LayoutSeverity::Warning, "m_Label"),
+            "{:?}",
+            diags
+        );
     }
 
     #[test]

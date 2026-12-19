@@ -717,13 +717,27 @@ impl Backend {
             guard.as_ref().map(|ws| ws.style_names.clone())
         };
         let t = Instant::now();
-        let ctx = crate::layout::LayoutContext {
-            style_names: style_names.as_ref(),
+        let mut diagnostics: Vec<Diagnostic> = {
+            let index_guard = symbol_index.read().unwrap();
+            let index = index_guard.as_ref();
+            let class_exists = |name: &str| index.map_or(true, |idx| idx.class_exists(name));
+            let reference_fields = |name: &str| {
+                index
+                    .map(|idx| idx.reference_field_names(name))
+                    .unwrap_or_default()
+            };
+            let reference_fields_opt: Option<&dyn Fn(&str) -> HashSet<String>> =
+                if index.is_some() { Some(&reference_fields) } else { None };
+            let ctx = crate::layout::LayoutContext {
+                style_names: style_names.as_ref(),
+                class_exists: Some(&class_exists),
+                reference_fields: reference_fields_opt,
+            };
+            crate::layout::validate_layout(text, &ctx)
+                .into_iter()
+                .map(layout_diagnostic_to_lsp)
+                .collect()
         };
-        let mut diagnostics: Vec<Diagnostic> = crate::layout::validate_layout(text, &ctx)
-            .into_iter()
-            .map(layout_diagnostic_to_lsp)
-            .collect();
         if suppress_dependency_diagnostics {
             diagnostics.clear();
         }

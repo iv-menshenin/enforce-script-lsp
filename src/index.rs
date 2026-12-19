@@ -417,6 +417,44 @@ impl SymbolIndex {
         self.by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
+    /// Whether a script class with this name exists in the index.
+    pub fn class_exists(&self, name: &str) -> bool {
+        self.lookup(name)
+            .iter()
+            .any(|occ| occ.symbol.kind == SymbolKind::Class)
+    }
+
+    /// Names of `reference` fields on `class` and its ancestors (used to
+    /// validate `ScriptParamsClass` blocks in `.layout` files).
+    pub fn reference_field_names(&self, class: &str) -> HashSet<String> {
+        let mut chain = Vec::new();
+        let mut current = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = current {
+            chain.push(c.clone());
+            current = self.class_parents.get(&c).cloned().flatten();
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        let mut names = HashSet::new();
+        for (name, occs) in &self.by_name {
+            if occs.iter().any(|occ| {
+                occ.symbol.kind == SymbolKind::Field
+                    && occ
+                        .symbol
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| chain.contains(parent))
+                    && occ.symbol.modifiers.iter().any(|m| m == "reference")
+            }) {
+                names.insert(name.clone());
+            }
+        }
+        names
+    }
+
     /// Derive the cross-file environment (globals + class hierarchy + members)
     /// used to resolve identifiers outside the current file.
     #[allow(dead_code)] // used by tests and bulk tooling; LSP uses environment_for_uri
@@ -2702,6 +2740,27 @@ typedef Param4<int, string, string, string> ChatMessageEventParams;
             Some(&Some("Param4".to_string()))
         );
         assert!(env.has_member("ChatMessageEventParams", "param3"));
+    }
+
+    #[test]
+    fn reference_field_names_follows_inheritance_and_modifier() {
+        use std::collections::HashSet;
+        let code = r#"
+class Base {
+    reference string m_Label;
+    int m_NotReference;
+}
+class Child extends Base {
+    reference int m_Count;
+}
+"#;
+        let program = parse_program(code, &HashSet::new()).expect("should parse");
+        let mut index = SymbolIndex::default();
+        index_program(&program, "file:///test.c", &mut index);
+        let fields = index.reference_field_names("Child");
+        assert!(fields.contains("m_Label"), "{:?}", fields);
+        assert!(fields.contains("m_Count"), "{:?}", fields);
+        assert!(!fields.contains("m_NotReference"), "{:?}", fields);
     }
 
     #[test]

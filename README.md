@@ -142,7 +142,9 @@ cargo run --release
 - **live `config.cpp` reload** — changes to `config.cpp` (in-memory `didOpen`/`didChange` or
   watched files) trigger a debounced workspace + index rebuild and re-analysis of open docs.
 - **`.layout` validation** — parses and validates DayZ `.layout` GUI files (in
-  `src/layout.rs`): balanced braces/quotes, single root widget, `*WidgetClass` names
+  `src/layout.rs`): balanced braces/quotes, single root widget, `*WidgetClass` names,
+  `scriptclass` class existence in the index and `ScriptParamsClass` keys against the
+  class's `reference` fields
   (with suggestions), attribute arity/values/flags/colors/enums, unquoted multi-word
   attributes, negative sizes, duplicate widget names, `Margin`/`Padding` arity,
   `"exact text size"` without `"exact text" 1`, and `style` names collected from
