@@ -45,6 +45,26 @@ impl Span {
     }
 }
 
+/// Exact span of a token using character-width columns (Enforce identifiers are
+/// ASCII, but comments/columns elsewhere may be multi-byte; positions are char columns).
+fn token_span(token: &Token) -> Span {
+    let start = Position::from_token(token);
+    let width = token.lexeme.chars().count();
+    let end = Position::new(
+        token.line,
+        token.column + width,
+        token.offset + width,
+    );
+    Span::new(start, end)
+}
+
+/// Span from a recorded start position to the end of `token`.
+fn span_to_token_end(start: Position, token: &Token) -> Span {
+    let width = token.lexeme.chars().count();
+    let end = Position::new(token.line, token.column + width, token.offset + width);
+    Span::new(start, end)
+}
+
 /// Type reference in the AST - fields are part of the data model and will be used by LSP features
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -164,6 +184,10 @@ pub struct Parameter {
     pub modifiers: Vec<String>, // out, inout, ref
     pub type_ref: TypeRef,
     pub name: String,
+    /// Exact span of the parameter name token (for rename/prepareRename).
+    pub name_span: Span,
+    /// Exact span of the parameter type (for rename of type references).
+    pub type_span: Span,
     #[allow(dead_code)] // Will be used for signature help in LSP
     pub default_value: Option<Expression>,
     pub span: Span,
@@ -203,6 +227,8 @@ pub enum Expression {
     MemberAccess {
         object: Box<Expression>,
         member: String,
+        /// Exact span of the member name token after `.` (for rename/prepareRename).
+        member_span: Span,
         span: Span,
     },
     Index {
@@ -212,6 +238,7 @@ pub enum Expression {
     },
     New {
         type_ref: TypeRef,
+        type_span: Span,
         arguments: Vec<Expression>,
         span: Span,
     },
@@ -219,6 +246,7 @@ pub enum Expression {
     Super(Span),
     Cast {
         type_ref: TypeRef,
+        type_span: Span,
         expression: Box<Expression>,
         span: Span,
     },
@@ -266,7 +294,11 @@ pub enum Statement {
     VariableDeclaration {
         modifiers: Vec<String>,
         type_ref: TypeRef,
+        /// Exact span of the declared type token sequence.
+        type_span: Span,
         declarators: Vec<(String, Option<Expression>)>,
+        /// Exact spans of each declared variable name (parallel to `declarators`).
+        name_spans: Vec<Span>,
         span: Span,
     },
     Expression {
@@ -298,6 +330,8 @@ pub enum Statement {
     Foreach {
         key_var: Option<(TypeRef, String, Span)>,
         value_var: (TypeRef, String, Span),
+        key_name_span: Option<Span>,
+        value_name_span: Span,
         iterable: Expression,
         body: Box<Statement>,
         span: Span,
@@ -345,6 +379,8 @@ pub struct Method {
     pub modifiers: Vec<String>, // private, protected, static, override, proto, native
     pub return_type: TypeRef,
     pub name: String,
+    pub name_span: Span,
+    pub type_span: Span,
     pub parameters: Vec<Parameter>,
     pub body: Option<Statement>, // None for proto/native methods
     pub span: Span,
@@ -355,6 +391,8 @@ pub struct Field {
     pub modifiers: Vec<String>, // private, protected, static, const, ref, autoptr
     pub type_ref: TypeRef,
     pub name: String,
+    pub name_span: Span,
+    pub type_span: Span,
     pub initializer: Option<Expression>,
     pub span: Span,
 }
@@ -363,7 +401,9 @@ pub struct Field {
 pub struct Class {
     pub modifiers: Vec<String>, // modded
     pub name: String,
+    pub name_span: Span,
     pub extends: Option<String>,
+    pub extends_span: Option<Span>,
     #[allow(dead_code)] // Will be used for generic class support in LSP
     pub template_params: Vec<String>,
     pub methods: Vec<Method>,
@@ -374,6 +414,7 @@ pub struct Class {
 #[derive(Debug, Clone)]
 pub struct EnumVariant {
     pub name: String,
+    pub name_span: Span,
     pub value: Option<i64>,
     pub span: Span,
 }
@@ -381,8 +422,10 @@ pub struct EnumVariant {
 #[derive(Debug, Clone)]
 pub struct Enum {
     pub name: String,
+    pub name_span: Span,
     #[allow(dead_code)] // Will be used for enum inheritance validation in LSP
     pub extends: Option<String>,
+    pub extends_span: Option<Span>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
@@ -390,7 +433,9 @@ pub struct Enum {
 #[derive(Debug, Clone)]
 pub struct Typedef {
     pub name: String,
+    pub name_span: Span,
     pub type_ref: TypeRef,
+    pub type_span: Span,
     pub span: Span,
 }
 
@@ -498,6 +543,7 @@ impl Parser {
         self.consume(&TokenType::Class, "Expected 'class'")?;
 
         let name = self.consume_class_name()?;
+        let name_span = token_span(self.previous().unwrap());
 
         // Parse template parameters
         let template_params = if self.match_token(&[TokenType::Less]) {
@@ -507,10 +553,13 @@ impl Parser {
         };
 
         // Parse extends
+        let mut extends_span = None;
         let extends =
             if self.match_token(&[TokenType::Colon]) || self.match_token(&[TokenType::Extends]) {
                 // The base can be a generic type: `class X : array<EffectArea>`.
+                let base_start = Position::from_token(self.current());
                 let base_type = self.parse_type()?;
+                extends_span = Some(span_to_token_end(base_start, self.previous().unwrap()));
                 Some(type_ref_base_name(&base_type))
             } else {
                 None
@@ -524,7 +573,9 @@ impl Parser {
             return Ok(Declaration::Class(Class {
                 modifiers,
                 name,
+                name_span,
                 extends,
+                extends_span,
                 template_params,
                 methods: Vec::new(),
                 fields: Vec::new(),
@@ -564,7 +615,9 @@ impl Parser {
         Ok(Declaration::Class(Class {
             modifiers,
             name,
+            name_span,
             extends,
+            extends_span,
             template_params,
             methods,
             fields,
@@ -728,6 +781,7 @@ impl Parser {
         {
             let first_name_clone = first_name.clone();
             let field_start = Position::from_token(token);
+            let field_name_span = token_span(token);
             self.advance();
 
             // Check what comes after the identifier
@@ -738,8 +792,15 @@ impl Parser {
                 if is_array_field {
                     self.consume(&TokenType::RightBracket, "Expected ']' after '['")?;
                 }
-                let field =
-                    self.parse_field_rest(modifiers, TypeRef::Auto, first_name_clone, field_start)?;
+                let auto_type_span = Span::new(field_start.clone(), field_start.clone());
+                let field = self.parse_field_rest(
+                    modifiers,
+                    TypeRef::Auto,
+                    first_name_clone,
+                    field_name_span,
+                    auto_type_span,
+                    field_start,
+                )?;
                 return Ok((vec![], vec![field]));
             }
 
@@ -752,18 +813,22 @@ impl Parser {
         // Standard Enforce Script: type name = value; or type name(...) { }
         let start = Position::from_token(self.current());
         let type_ref = self.parse_type()?;
+        let type_span = span_to_token_end(start.clone(), self.previous().unwrap());
         let name = self.consume_member_name()?;
+        let name_span = token_span(self.previous().unwrap());
 
         // Array field: `float arr[4];` or `float arr[];`
         self.consume_array_brackets()?;
 
         // Check if it's a method (has parentheses)
         if self.check(&TokenType::LeftParen) {
-            let method = self.parse_method_rest(modifiers, type_ref, name, start)?;
+            let method =
+                self.parse_method_rest(modifiers, type_ref, name, name_span, type_span, start)?;
             Ok((vec![method], vec![]))
         } else {
             // It's a field
-            let field = self.parse_field_rest(modifiers, type_ref, name, start)?;
+            let field =
+                self.parse_field_rest(modifiers, type_ref, name, name_span, type_span, start)?;
             Ok((vec![], vec![field]))
         }
     }
@@ -773,6 +838,8 @@ impl Parser {
         modifiers: Vec<String>,
         return_type: TypeRef,
         name: String,
+        name_span: Span,
+        type_span: Span,
         start: Position,
     ) -> Result<Method, String> {
         self.consume(&TokenType::LeftParen, "Expected '('")?;
@@ -808,6 +875,8 @@ impl Parser {
             modifiers,
             return_type,
             name,
+            name_span,
+            type_span,
             parameters,
             body,
             span,
@@ -819,6 +888,8 @@ impl Parser {
         modifiers: Vec<String>,
         type_ref: TypeRef,
         name: String,
+        name_span: Span,
+        type_span: Span,
         start: Position,
     ) -> Result<Field, String> {
         let initializer = if self.match_token(&[TokenType::Assign]) {
@@ -838,6 +909,8 @@ impl Parser {
             modifiers,
             type_ref,
             name,
+            name_span,
+            type_span,
             initializer,
             span,
         })
@@ -848,9 +921,14 @@ impl Parser {
         self.consume(&TokenType::Enum, "Expected 'enum'")?;
 
         let name = self.consume_identifier("Expected enum name")?;
+        let name_span = token_span(self.previous().unwrap());
 
+        let mut extends_span = None;
         let extends = if self.match_token(&[TokenType::Colon]) {
-            Some(self.consume_identifier("Expected base enum name")?)
+            let ext_start = Position::from_token(self.current());
+            let ext_name = self.consume_identifier("Expected base enum name")?;
+            extends_span = Some(span_to_token_end(ext_start, self.previous().unwrap()));
+            Some(ext_name)
         } else {
             None
         };
@@ -863,6 +941,7 @@ impl Parser {
         while !self.check(&TokenType::RightBrace) && !self.is_at_end() {
             let variant_start = Position::from_token(self.current());
             let variant_name = self.consume_identifier("Expected enum variant name")?;
+            let variant_name_span = token_span(self.previous().unwrap());
 
             let value = if self.match_token(&[TokenType::Assign]) {
                 // The value may be a bitwise mask (`A | B | C`), a negative int,
@@ -884,6 +963,7 @@ impl Parser {
             let variant_end = Position::from_token(self.previous().unwrap());
             variants.push(EnumVariant {
                 name: variant_name,
+                name_span: variant_name_span,
                 value,
                 span: Span::new(variant_start, variant_end),
             });
@@ -908,7 +988,9 @@ impl Parser {
 
         Ok(Declaration::Enum(Enum {
             name,
+            name_span,
             extends,
+            extends_span,
             variants,
             span,
         }))
@@ -918,8 +1000,11 @@ impl Parser {
         let start = Position::from_token(self.current());
         self.consume(&TokenType::Typedef, "Expected 'typedef'")?;
 
+        let type_start = Position::from_token(self.current());
         let type_ref = self.parse_type()?;
+        let type_span = span_to_token_end(type_start, self.previous().unwrap());
         let name = self.consume_identifier("Expected typedef name")?;
+        let name_span = token_span(self.previous().unwrap());
 
         self.consume_semicolon_or_asi();
 
@@ -928,7 +1013,9 @@ impl Parser {
 
         Ok(Declaration::Typedef(Typedef {
             name,
+            name_span,
             type_ref,
+            type_span,
             span,
         }))
     }
@@ -936,7 +1023,9 @@ impl Parser {
     fn parse_function_or_global(&mut self, modifiers: Vec<String>) -> Result<Declaration, String> {
         let start = Position::from_token(self.current());
         let type_ref = self.parse_type()?;
+        let type_span = span_to_token_end(start.clone(), self.previous().unwrap());
         let name = self.consume_identifier("Expected function or variable name")?;
+        let name_span = token_span(self.previous().unwrap());
 
         // Array variable: `const string X[1] = ...` (the `[N]` follows the name).
         self.consume_array_brackets()?;
@@ -944,10 +1033,12 @@ impl Parser {
         // A following '(' marks a function; otherwise it's a module-level variable
         // (e.g. `static const string DM_BOTORAMA_VERSION = "3.521";`).
         if self.check(&TokenType::LeftParen) {
-            let method = self.parse_method_rest(modifiers, type_ref, name, start)?;
+            let method =
+                self.parse_method_rest(modifiers, type_ref, name, name_span, type_span, start)?;
             Ok(Declaration::Function(Box::new(method)))
         } else {
-            let field = self.parse_field_rest(modifiers, type_ref, name, start)?;
+            let field =
+                self.parse_field_rest(modifiers, type_ref, name, name_span, type_span, start)?;
             Ok(Declaration::Variable(field))
         }
     }
@@ -966,7 +1057,9 @@ impl Parser {
 
             let start = Position::from_token(self.current());
             let type_ref = self.parse_type()?;
+            let type_span = span_to_token_end(start.clone(), self.previous().unwrap());
             let name = self.consume_identifier("Expected parameter name")?;
+            let name_span = token_span(self.previous().unwrap());
 
             // Array parameter: `out vector mat[3]`, `float arr[]`.
             self.consume_array_brackets()?;
@@ -984,6 +1077,8 @@ impl Parser {
                 modifiers,
                 type_ref,
                 name,
+                name_span,
+                type_span,
                 default_value,
                 span,
             });
@@ -1180,7 +1275,9 @@ impl Parser {
         if self.is_type_start() {
             let start = Position::from_token(self.current());
             let type_ref = self.parse_type()?;
+            let type_span = span_to_token_end(start.clone(), self.previous().unwrap());
             let name = self.consume_identifier("Expected variable name")?;
+            let name_span = token_span(self.previous().unwrap());
 
             // Array variable: `float arr[4];`
             self.consume_array_brackets()?;
@@ -1193,6 +1290,7 @@ impl Parser {
             }
 
             let mut declarators = Vec::new();
+            let mut name_spans = vec![name_span];
             let initializer = if self.match_token(&[TokenType::Assign]) {
                 Some(self.parse_expression()?)
             } else {
@@ -1204,6 +1302,7 @@ impl Parser {
             // — collect each extra name with its optional initializer.
             while self.match_token(&[TokenType::Comma]) {
                 let extra_name = self.consume_identifier("Expected variable name")?;
+                name_spans.push(token_span(self.previous().unwrap()));
                 let extra_init = if self.match_token(&[TokenType::Assign]) {
                     Some(self.parse_expression()?)
                 } else {
@@ -1218,7 +1317,9 @@ impl Parser {
             return Ok(Statement::VariableDeclaration {
                 modifiers,
                 type_ref,
+                type_span,
                 declarators,
+                name_spans,
                 span: Span::new(start, end),
             });
         }
@@ -1501,25 +1602,39 @@ impl Parser {
         // Parse loop variables
         let first_start = Position::from_token(self.current());
         let first_type = self.parse_type()?;
+        let first_type_span = span_to_token_end(first_start.clone(), self.previous().unwrap());
         let first_name = self.consume_identifier("Expected variable name")?;
+        let first_name_span = token_span(self.previous().unwrap());
         let first_end = Position::from_token(self.previous().unwrap());
         let first_span = Span::new(first_start, first_end);
 
-        let (key_var, value_var) = if self.match_token(&[TokenType::Comma]) {
-            // Two variables: key and value
-            let value_start = Position::from_token(self.current());
-            let value_type = self.parse_type()?;
-            let value_name = self.consume_identifier("Expected variable name")?;
-            let value_end = Position::from_token(self.previous().unwrap());
-            let value_span = Span::new(value_start, value_end);
-            (
-                Some((first_type, first_name, first_span)),
-                (value_type, value_name, value_span),
-            )
-        } else {
-            // One variable: just value
-            (None, (first_type, first_name, first_span))
-        };
+        let (key_var, value_var, key_name_span, value_name_span, _value_type_span) =
+            if self.match_token(&[TokenType::Comma]) {
+                // Two variables: key and value
+                let value_start = Position::from_token(self.current());
+                let value_type = self.parse_type()?;
+                let value_type_span = span_to_token_end(value_start.clone(), self.previous().unwrap());
+                let value_name = self.consume_identifier("Expected variable name")?;
+                let value_name_span = token_span(self.previous().unwrap());
+                let value_end = Position::from_token(self.previous().unwrap());
+                let value_span = Span::new(value_start, value_end);
+                (
+                    Some((first_type, first_name, first_span)),
+                    (value_type, value_name, value_span),
+                    Some(first_name_span),
+                    value_name_span,
+                    value_type_span,
+                )
+            } else {
+                // One variable: just value
+                (
+                    None,
+                    (first_type, first_name, first_span),
+                    None,
+                    first_name_span,
+                    first_type_span.clone(),
+                )
+            };
 
         self.consume(&TokenType::Colon, "Expected ':' in foreach")?;
         let iterable = self.parse_expression()?;
@@ -1533,6 +1648,8 @@ impl Parser {
         Ok(Statement::Foreach {
             key_var,
             value_var,
+            key_name_span,
+            value_name_span,
             iterable,
             body,
             span,
@@ -1875,6 +1992,7 @@ impl Parser {
                 // Tolerate an incomplete member access (`obj.` with no member typed
                 // yet, e.g. while the editor is awaiting completion): use an empty
                 // member name instead of failing the whole statement.
+                let member_start = Position::from_token(self.current());
                 let member = if matches!(
                     self.current_opt().map(|t| &t.token_type),
                     Some(TokenType::Identifier(_)) | Some(TokenType::Default)
@@ -1882,6 +2000,11 @@ impl Parser {
                     self.consume_identifier("Expected member name")?
                 } else {
                     String::new()
+                };
+                let member_span = if member.is_empty() {
+                    Span::new(member_start.clone(), member_start)
+                } else {
+                    token_span(self.previous().unwrap())
                 };
                 let start = expr.span().start.clone();
                 // Span must cover the member too (not just up to its start), so
@@ -1895,6 +2018,7 @@ impl Parser {
                 let mut result = Expression::MemberAccess {
                     object: Box::new(expr),
                     member,
+                    member_span,
                     span: Span::new(start.clone(), end.clone()),
                 };
                 if negate {
@@ -2057,7 +2181,9 @@ impl Parser {
 
         if self.match_token(&[TokenType::New]) {
             let start = Position::from_token(self.previous().unwrap());
+            let type_start = Position::from_token(self.current());
             let type_ref = self.parse_type()?;
+            let type_span = span_to_token_end(type_start, self.previous().unwrap());
 
             let arguments = if self.match_token(&[TokenType::LeftParen]) {
                 let args = self.parse_arguments()?;
@@ -2072,6 +2198,7 @@ impl Parser {
 
             return Ok(Expression::New {
                 type_ref,
+                type_span,
                 arguments,
                 span,
             });
@@ -2097,13 +2224,16 @@ impl Parser {
             };
             if is_cast {
                 let start = Position::from_token(self.previous().unwrap());
+                let type_start = Position::from_token(self.current());
                 let type_ref = self.parse_type()?;
+                let type_span = span_to_token_end(type_start, self.previous().unwrap());
                 self.consume(&TokenType::RightParen, "Expected ')' after cast type")?;
                 let expression = self.parse_unary()?;
                 let end = Position::from_token(self.previous().unwrap());
                 let span = Span::new(start, end);
                 return Ok(Expression::Cast {
                     type_ref,
+                    type_span,
                     expression: Box::new(expression),
                     span,
                 });
@@ -3561,4 +3691,64 @@ class CfgVehicles
             "Config.cpp style should parse without errors"
         );
     }
+    #[test]
+    fn test_declaration_and_member_name_spans() {
+        let code = "class Foo : Base\n{\n    Foo Foo;\n    int x;\n    void Bar(out string s)\n    {\n        int x = 1;\n        this.Foo = Foo;\n    }\n}\n";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let span_text = |span: &Span| -> String {
+            let lines: Vec<Vec<char>> = code.lines().map(|l| l.chars().collect()).collect();
+            let start_line = span.start.line - 1;
+            let end_line = span.end.line - 1;
+            let mut out = String::new();
+            for i in start_line..=end_line {
+                let from = if i == start_line { span.start.column - 1 } else { 0 };
+                let to = if i == end_line { span.end.column - 1 } else { lines[i].len() };
+                out.extend(&lines[i][from..to]);
+            }
+            out
+        };
+        let Declaration::Class(class) = &program.declarations[0] else {
+            panic!("expected class");
+        };
+        assert_eq!(span_text(&class.name_span), "Foo");
+        assert_eq!(span_text(class.extends_span.as_ref().unwrap()), "Base");
+        let field = &class.fields[0];
+        assert_eq!(span_text(&field.type_span), "Foo");
+        assert_eq!(span_text(&field.name_span), "Foo");
+        assert!(field.name_span.start.column > field.type_span.start.column);
+        let method = &class.methods[0];
+        assert_eq!(span_text(&method.type_span), "void");
+        assert_eq!(span_text(&method.name_span), "Bar");
+        let param = &method.parameters[0];
+        assert_eq!(span_text(&param.type_span), "string");
+        assert_eq!(span_text(&param.name_span), "s");
+        let Statement::Block { statements, .. } = method.body.as_ref().unwrap() else {
+            panic!("expected block");
+        };
+        let Statement::VariableDeclaration { name_spans, type_span, .. } = &statements[0] else {
+            panic!("expected var decl");
+        };
+        assert_eq!(span_text(type_span), "int");
+        assert_eq!(span_text(&name_spans[0]), "x");
+        let Statement::Expression { expression, .. } = &statements[1] else {
+            panic!("expected expression");
+        };
+        let Expression::Binary { right, .. } = expression else {
+            panic!("expected assignment");
+        };
+        let Expression::Identifier(_, ident_span) = right.as_ref() else {
+            panic!("expected identifier");
+        };
+        assert_eq!(span_text(ident_span), "Foo");
+        // The assignment's left side is `this.Foo` — member span must be exact.
+        let Expression::Binary { left, .. } = expression else { panic!() };
+        let Expression::MemberAccess { member_span, .. } = left.as_ref() else {
+            panic!("expected member access");
+        };
+        assert_eq!(span_text(member_span), "Foo");
+    }
+
 }

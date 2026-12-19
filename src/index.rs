@@ -79,6 +79,16 @@ pub struct SymbolIndex {
     /// class declaration positions). Used to keep the env cache valid across
     /// body-only edits/reindex.
     file_env_signatures: HashMap<String, u64>,
+    /// Exact name-token spans of declarations: `(uri, symbol name, full span
+    /// start offset, full span end offset)` → name span. Used by rename (and
+    /// later precise navigation); intentionally not part of `Symbol` so the
+    /// existing full declaration span for hover/outline stays unchanged.
+    symbol_name_spans: HashMap<(String, String, usize, usize), Span>,
+    /// Local-variable/parameter declaration name spans keyed by identity
+    /// `l:<uri>:<method_line>:<name>`.
+    local_def_spans: HashMap<String, Vec<(String, Span)>>,
+    /// Names of local variables/parameters visible in `(uri, method_line)`.
+    local_scope_names: HashMap<(String, usize), HashSet<String>>,
     /// class name → (declaring file URI, parent class) per class declaration.
     /// Keeps the extends relation of conflicting duplicate class declarations
     /// resolvable per module (class_parents stores only one value per name).
@@ -420,6 +430,32 @@ impl SymbolIndex {
         self.file_env_signatures.get(uri).copied()
     }
 
+    /// Exact name-token span of an indexed declaration occurrence (`None` for
+    /// cached dependency data or synthetic symbols).
+    pub fn name_span_for_symbol(&self, uri: &str, symbol: &Symbol) -> Option<Span> {
+        self.symbol_name_spans
+            .get(&(
+                uri.to_string(),
+                symbol.name.clone(),
+                symbol.span.start.offset,
+                symbol.span.end.offset,
+            ))
+            .cloned()
+    }
+
+    /// Declaration name spans for a local identity (`l:<uri>:<method>:<name>`).
+    pub fn local_declaration_spans(&self, identity: &str) -> &[(String, Span)] {
+        self.local_def_spans
+            .get(identity)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Module key (`config.cpp` path) that owns a given indexed file URI.
+    pub fn module_for_uri(&self, uri: &str) -> Option<&str> {
+        self.module_by_uri.get(uri).map(String::as_str)
+    }
+
     /// Module key (`config.cpp` path) that owns the document, if known.
     pub fn preferred_module_for_uri(&self, uri: &str) -> Option<String> {
         let canonical = uri_to_path(uri)
@@ -724,8 +760,19 @@ impl SymbolIndex {
         }
     }
 
-    /// Bare / object identifier: member of enclosing class → global → local.
+    /// Bare / object identifier: local scope → member of enclosing class →
+    /// global → local fallback. Locals/parameters are checked before class
+    /// members so a local shadowing a field keeps its own identity (important
+    /// for scope-aware find-references and rename).
     fn resolve_bare_identity(&self, usage: &IndexedUsage, ctx: &ResolveContext) -> Option<String> {
+        let method_line = usage.enclosing_method_line.unwrap_or(0);
+        if self
+            .local_scope_names
+            .get(&(usage.uri.clone(), method_line))
+            .is_some_and(|names| names.contains(&usage.name))
+        {
+            return Some(format!("l:{}:{}:{}", usage.uri, method_line, usage.name));
+        }
         if let Some(class) = &usage.enclosing_class {
             if let Some(declaring) = self.find_declaring_class(class, &usage.name, ctx) {
                 return Some(format!("m:{}:{}", declaring, usage.name));
@@ -734,12 +781,7 @@ impl SymbolIndex {
         if ctx.globals.contains(&usage.name) {
             return Some(format!("g:{}", usage.name));
         }
-        Some(format!(
-            "l:{}:{}:{}",
-            usage.uri,
-            usage.enclosing_method_line.unwrap_or(0),
-            usage.name
-        ))
+        Some(format!("l:{}:{}:{}", usage.uri, method_line, usage.name))
     }
 
     /// Member access: resolve the object's type, then find the member's
@@ -765,6 +807,15 @@ impl SymbolIndex {
         local_types: &HashMap<String, String>,
         ctx: &ResolveContext,
     ) -> Option<String> {
+        if object == "this" {
+            return usage.enclosing_class.clone();
+        }
+        if object == "super" {
+            return usage
+                .enclosing_class
+                .as_ref()
+                .and_then(|class| self.class_parents.get(class).cloned().flatten());
+        }
         if self.class_parents.contains_key(object) || ctx.types.contains(object) {
             return Some(object.to_string());
         }
@@ -951,6 +1002,13 @@ fn file_env_signature(data: &FileIndexData) -> u64 {
 
 /// Per-file parsed/indexed data, collected in a worker thread and merged into
 /// the final `SymbolIndex` in deterministic path order.
+#[derive(Clone)]
+pub(crate) struct LocalDef {
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) method_line: usize,
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct FileIndexData {
     pub(crate) uri: String,
@@ -961,6 +1019,10 @@ pub(crate) struct FileIndexData {
     pub(crate) class_decl_parents: Vec<(String, Option<String>)>,
     pub(crate) usages: Vec<IndexedUsage>,
     pub(crate) local_types: HashMap<String, String>,
+    /// `(symbol name, full span start, full span end, name_span)` for declarations.
+    pub(crate) symbol_name_spans: Vec<(String, usize, usize, Span)>,
+    /// Local variable / parameter declarations with exact name spans.
+    pub(crate) local_defs: Vec<LocalDef>,
 }
 
 #[derive(Clone)]
@@ -1022,6 +1084,19 @@ impl FileIndexData {
                 u.span.start.offset,
                 u.span.end.offset,
                 usage_role_rank(u.role),
+            ))
+        });
+        let mut seen_name_spans: HashSet<(String, usize, usize)> = HashSet::new();
+        self.symbol_name_spans.retain(|(name, start, end, _)| {
+            seen_name_spans.insert((name.clone(), *start, *end))
+        });
+        let mut seen_local_defs: HashSet<(String, usize, usize, usize)> = HashSet::new();
+        self.local_defs.retain(|def| {
+            seen_local_defs.insert((
+                def.name.clone(),
+                def.span.start.offset,
+                def.span.end.offset,
+                def.method_line,
             ))
         });
     }
@@ -1184,7 +1259,7 @@ fn index_file_lenient(
         if let Some(program) = program {
             stat.parse_ok += 1;
             let t = Instant::now();
-            index_program_into(&program, &mut data, collect_usages);
+            index_program_into(&program, &mut data, collect_usages, !is_dependency);
             stat.collect_ms += ms(t);
         } else {
             stat.parse_fail += 1;
@@ -1223,7 +1298,12 @@ fn parse_program(text: &str, defines: &HashSet<String>) -> Option<Program> {
 /// Index one parsed file: register definitions (`by_name`, `class_parents`),
 /// collect identifier usages (`by_usage`), and resolve each usage's canonical
 /// scope-aware identity (`by_identity`).
-fn index_program_into(program: &Program, out: &mut FileIndexData, collect_usages_flag: bool) {
+fn index_program_into(
+    program: &Program,
+    out: &mut FileIndexData,
+    collect_usages_flag: bool,
+    collect_rename_data: bool,
+) {
     for decl in &program.declarations {
         match decl {
             Declaration::Class(class) => {
@@ -1392,6 +1472,14 @@ fn index_program_into(program: &Program, out: &mut FileIndexData, collect_usages
         }
     }
 
+    // Exact declaration name spans and local declarations (for rename).
+    // Dependency roots are never renamed (edits refused), so skip this data
+    // for them to keep the persistent snapshot small and warm merge fast.
+    if collect_rename_data {
+        collect_declaration_name_spans(program, &mut out.symbol_name_spans);
+        collect_local_defs(program, &mut out.local_defs);
+    }
+
     // Collect identifier usages (references) and local variable/parameter types
     // alongside the definitions above. Identity resolution is deferred to a
     // second pass (after the whole project is indexed), so cross-file member
@@ -1401,13 +1489,174 @@ fn index_program_into(program: &Program, out: &mut FileIndexData, collect_usages
     }
 }
 
+/// Collect exact name-token spans for top-level/class declarations.
+fn collect_declaration_name_spans(
+    program: &Program,
+    out: &mut Vec<(String, usize, usize, Span)>,
+) {
+    let mut push = |name: String, full: &Span, name_span: &Span| {
+        out.push((
+            name,
+            full.start.offset,
+            full.end.offset,
+            name_span.clone(),
+        ));
+    };
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Class(class) => {
+                push(class.name.clone(), &class.span, &class.name_span);
+                for field in &class.fields {
+                    push(field.name.clone(), &field.span, &field.name_span);
+                }
+                for method in &class.methods {
+                    push(method.name.clone(), &method.span, &method.name_span);
+                }
+            }
+            Declaration::Enum(enum_decl) => {
+                push(enum_decl.name.clone(), &enum_decl.span, &enum_decl.name_span);
+                for variant in &enum_decl.variants {
+                    push(
+                        format!("{}.{}", enum_decl.name, variant.name),
+                        &variant.span,
+                        &variant.name_span,
+                    );
+                    push(
+                        format!("{}{}", enum_decl.name, variant.name),
+                        &variant.span,
+                        &variant.name_span,
+                    );
+                }
+            }
+            Declaration::Typedef(typedef) => {
+                push(typedef.name.clone(), &typedef.span, &typedef.name_span);
+            }
+            Declaration::Function(method) => {
+                push(method.name.clone(), &method.span, &method.name_span);
+            }
+            Declaration::Variable(field) => {
+                push(field.name.clone(), &field.span, &field.name_span);
+            }
+        }
+    }
+}
+
+/// Collect local variable/parameter/foreach declarations with exact name spans.
+fn collect_local_defs(program: &Program, out: &mut Vec<LocalDef>) {
+    fn walk_stmt(stmt: &Statement, method_line: usize, out: &mut Vec<LocalDef>) {
+        match stmt {
+            Statement::VariableDeclaration {
+                declarators,
+                name_spans,
+                ..
+            } => {
+                for ((name, _), span) in declarators.iter().zip(name_spans.iter()) {
+                    out.push(LocalDef {
+                        name: name.clone(),
+                        span: span.clone(),
+                        method_line,
+                    });
+                }
+            }
+            Statement::Block { statements, .. } => {
+                for s in statements {
+                    walk_stmt(s, method_line, out);
+                }
+            }
+            Statement::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk_stmt(then_branch, method_line, out);
+                if let Some(e) = else_branch {
+                    walk_stmt(e, method_line, out);
+                }
+            }
+            Statement::Switch { cases, .. } => {
+                for (_, statements) in cases {
+                    for s in statements {
+                        walk_stmt(s, method_line, out);
+                    }
+                }
+            }
+            Statement::For {
+                initializer, body, ..
+            } => {
+                if let Some(init) = initializer {
+                    walk_stmt(init, method_line, out);
+                }
+                walk_stmt(body, method_line, out);
+            }
+            Statement::Foreach {
+                key_var,
+                key_name_span,
+                value_var,
+                value_name_span,
+                body,
+                ..
+            } => {
+                if let (Some((_, name, _)), Some(span)) = (key_var, key_name_span) {
+                    out.push(LocalDef {
+                        name: name.clone(),
+                        span: span.clone(),
+                        method_line,
+                    });
+                }
+                out.push(LocalDef {
+                    name: value_var.1.clone(),
+                    span: value_name_span.clone(),
+                    method_line,
+                });
+                walk_stmt(body, method_line, out);
+            }
+            Statement::While { body, .. } => walk_stmt(body, method_line, out),
+            _ => {}
+        }
+    }
+
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Class(class) => {
+                for method in &class.methods {
+                    let method_line = method.span.start.line;
+                    for param in &method.parameters {
+                        out.push(LocalDef {
+                            name: param.name.clone(),
+                            span: param.name_span.clone(),
+                            method_line,
+                        });
+                    }
+                    if let Some(body) = &method.body {
+                        walk_stmt(body, method_line, out);
+                    }
+                }
+            }
+            Declaration::Function(method) => {
+                let method_line = method.span.start.line;
+                for param in &method.parameters {
+                    out.push(LocalDef {
+                        name: param.name.clone(),
+                        span: param.name_span.clone(),
+                        method_line,
+                    });
+                }
+                if let Some(body) = &method.body {
+                    walk_stmt(body, method_line, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
     let mut data = FileIndexData {
         uri: uri.to_string(),
         ..Default::default()
     };
-    index_program_into(program, &mut data, true);
+    index_program_into(program, &mut data, true, true);
     data.dedup();
     index.apply_file_data(data);
 }
@@ -1471,6 +1720,14 @@ impl SymbolIndex {
         self.by_local_types.remove(uri);
         self.module_by_uri.remove(uri);
         self.file_env_signatures.remove(uri);
+        self.symbol_name_spans
+            .retain(|(key_uri, _, _, _), _| key_uri != uri);
+        for defs in self.local_def_spans.values_mut() {
+            defs.retain(|(def_uri, _)| def_uri != uri);
+        }
+        self.local_def_spans.retain(|_, defs| !defs.is_empty());
+        self.local_scope_names
+            .retain(|(scope_uri, _), _| scope_uri != uri);
         for decls in self.class_decl_parents.values_mut() {
             decls.retain(|(u, _)| u != uri);
         }
@@ -1483,6 +1740,8 @@ impl SymbolIndex {
     /// Merge per-file data into the final index (deterministic file order).
     pub(crate) fn apply_file_data(&mut self, data: FileIndexData) {
         let env_signature = file_env_signature(&data);
+        let name_spans = data.symbol_name_spans;
+        let local_defs = data.local_defs;
         let uri = data.uri;
         self.file_env_signatures.insert(uri.clone(), env_signature);
         if let Some(module) = data.module {
@@ -1528,6 +1787,21 @@ impl SymbolIndex {
                 .entry(usage.name.clone())
                 .or_default()
                 .push(usage);
+        }
+        for (name, full_start, full_end, span) in name_spans {
+            self.symbol_name_spans
+                .insert((uri.clone(), name, full_start, full_end), span);
+        }
+        for def in local_defs {
+            self.local_scope_names
+                .entry((uri.clone(), def.method_line))
+                .or_default()
+                .insert(def.name.clone());
+            let identity = format!("l:{}:{}:{}", uri, def.method_line, def.name);
+            let list = self.local_def_spans.entry(identity).or_default();
+            if !list.iter().any(|(u, s)| u == &uri && s == &def.span) {
+                list.push((uri.clone(), def.span));
+            }
         }
     }
 
@@ -1597,7 +1871,7 @@ impl SymbolIndex {
             }
             parsed_sets.push(defines.clone());
             if let Some(program) = parse_program(text, defines) {
-                index_program_into(&program, &mut data, collect_usages);
+                index_program_into(&program, &mut data, collect_usages, true);
             }
         }
         data.dedup();
@@ -1624,13 +1898,16 @@ fn collect_usages(
                         out,
                         parent,
                         UsageRole::Type,
-                        class.span.clone(),
+                        class
+                            .extends_span
+                            .clone()
+                            .unwrap_or_else(|| class.span.clone()),
                         class_name,
                         None,
                     );
                 }
                 for field in &class.fields {
-                    collect_type_usages(&field.type_ref, &field.span, class_name, None, out);
+                    collect_type_usages(&field.type_ref, &field.type_span, class_name, None, out);
                     if let Some(init) = &field.initializer {
                         collect_expr_usages(init, class_name, None, out);
                     }
@@ -1639,13 +1916,13 @@ fn collect_usages(
                     let method_line = Some(method.span.start.line);
                     collect_type_usages(
                         &method.return_type,
-                        &method.span,
+                        &method.type_span,
                         class_name,
                         method_line,
                         out,
                     );
                     for param in &method.parameters {
-                        collect_type_usages(&param.type_ref, &param.span, class_name, method_line, out);
+                        collect_type_usages(&param.type_ref, &param.type_span, class_name, method_line, out);
                         local_types.insert(
                             param.name.clone(),
                             type_ref_base_name(&param.type_ref),
@@ -1667,7 +1944,10 @@ fn collect_usages(
                         out,
                         parent,
                         UsageRole::Type,
-                        enum_decl.span.clone(),
+                        enum_decl
+                            .extends_span
+                            .clone()
+                            .unwrap_or_else(|| enum_decl.span.clone()),
                         enclosing_class,
                         None,
                     );
@@ -1676,7 +1956,7 @@ fn collect_usages(
             Declaration::Typedef(typedef) => {
                 collect_type_usages(
                     &typedef.type_ref,
-                    &typedef.span,
+                    &typedef.type_span,
                     enclosing_class,
                     enclosing_method_line,
                     out,
@@ -1684,9 +1964,9 @@ fn collect_usages(
             }
             Declaration::Function(method) => {
                 let method_line = Some(method.span.start.line);
-                collect_type_usages(&method.return_type, &method.span, None, method_line, out);
+                collect_type_usages(&method.return_type, &method.type_span, None, method_line, out);
                 for param in &method.parameters {
-                    collect_type_usages(&param.type_ref, &param.span, None, method_line, out);
+                    collect_type_usages(&param.type_ref, &param.type_span, None, method_line, out);
                     local_types.insert(
                         param.name.clone(),
                         type_ref_base_name(&param.type_ref),
@@ -1702,7 +1982,7 @@ fn collect_usages(
             Declaration::Variable(field) => {
                 collect_type_usages(
                     &field.type_ref,
-                    &field.span,
+                    &field.type_span,
                     enclosing_class,
                     enclosing_method_line,
                     out,
@@ -1799,8 +2079,8 @@ fn collect_stmt_usages(
     out: &mut Vec<IndexedUsage>,
 ) {
     match stmt {
-        Statement::VariableDeclaration { type_ref, declarators, span, .. } => {
-            collect_type_usages(type_ref, span, enclosing_class, enclosing_method_line, out);
+        Statement::VariableDeclaration { type_ref, type_span, declarators, .. } => {
+            collect_type_usages(type_ref, type_span, enclosing_class, enclosing_method_line, out);
             let base = type_ref_base_name(type_ref);
             for (name, init) in declarators {
                 local_types.insert(name.clone(), base.clone());
@@ -1901,10 +2181,17 @@ fn collect_expr_usages(
                 enclosing_method_line,
             );
         }
-        Expression::MemberAccess { object, member, span } => {
+        Expression::MemberAccess {
+            object,
+            member,
+            member_span,
+            span: _,
+        } => {
             // The object is a reference (MemberObject) when it is a plain
-            // identifier; otherwise recurse (e.g. `a.b.c` → `a` is the object).
-            let mut object_name = None;
+            // identifier; `this`/`super` are kept as pseudo-objects so member
+            // usages resolve to the enclosing/ancestor class. Otherwise recurse
+            // (e.g. `a.b.c` → `a` is the object).
+            let mut object_name: Option<String> = None;
             if let Expression::Identifier(name, object_span) = &**object {
                 push_usage(
                     out,
@@ -1914,18 +2201,26 @@ fn collect_expr_usages(
                     enclosing_class,
                     enclosing_method_line,
                 );
-                object_name = Some(name.as_str());
+                object_name = Some(name.clone());
             } else {
-                collect_expr_usages(object, enclosing_class, enclosing_method_line, out);
+                match &**object {
+                    Expression::This(_) => object_name = Some("this".to_string()),
+                    Expression::Super(_) => object_name = Some("super".to_string()),
+                    _ => collect_expr_usages(
+                        object,
+                        enclosing_class,
+                        enclosing_method_line,
+                        out,
+                    ),
+                }
             }
-            // The member is a reference (MemberMember). The exact member span is
-            // not tracked by the parser yet, so fall back to the whole
-            // member-access span; refine later via `find_name_position`.
+            // The member is a reference (MemberMember) with the exact member
+            // token span (for precise find-references/rename).
             push_member_usage(
                 out,
                 member,
-                object_name,
-                span.clone(),
+                object_name.as_deref(),
+                member_span.clone(),
                 enclosing_class,
                 enclosing_method_line,
             );
@@ -1952,14 +2247,24 @@ fn collect_expr_usages(
                 collect_expr_usages(element, enclosing_class, enclosing_method_line, out);
             }
         }
-        Expression::New { type_ref, arguments, span } => {
-            collect_type_usages(type_ref, span, enclosing_class, enclosing_method_line, out);
+        Expression::New {
+            type_ref,
+            type_span,
+            arguments,
+            ..
+        } => {
+            collect_type_usages(type_ref, type_span, enclosing_class, enclosing_method_line, out);
             for arg in arguments {
                 collect_expr_usages(arg, enclosing_class, enclosing_method_line, out);
             }
         }
-        Expression::Cast { type_ref, expression, span } => {
-            collect_type_usages(type_ref, span, enclosing_class, enclosing_method_line, out);
+        Expression::Cast {
+            type_ref,
+            type_span,
+            expression,
+            ..
+        } => {
+            collect_type_usages(type_ref, type_span, enclosing_class, enclosing_method_line, out);
             collect_expr_usages(expression, enclosing_class, enclosing_method_line, out);
         }
         Expression::TypeRef(type_ref, span) => {
@@ -2484,4 +2789,40 @@ class X
             assert_eq!(type_a, "array<DataA>");
         }
     }
+    #[test]
+    fn local_shadowing_and_this_member_use_scope_aware_identities() {
+        use std::collections::HashSet;
+        let code = "class A\n{\n    int x;\n    void F(int x)\n    {\n        x = 1;\n    }\n    void G()\n    {\n        x = 2;\n        this.x = 3;\n    }\n}\n";
+        let program = parse_program(code, &HashSet::new()).expect("parse");
+        let uri = "file:///test.c";
+        let mut index = SymbolIndex::default();
+        index_program(&program, uri, &mut index);
+        index.resolve_identities();
+
+        let lines: Vec<&str> = code.lines().collect();
+        let f_line = lines.iter().position(|l| l.contains("void F")).unwrap() + 1;
+        let local_identity = format!("l:{}:{}:x", uri, f_line);
+        assert!(index.by_identity.contains_key(&local_identity), "{:?}", index.by_identity.keys());
+        // Field `x` usages: bare in G and `this.x`; the local `x` in F is separate.
+        let field_occs = index.by_identity.get("m:A:x").expect("field identity");
+        assert_eq!(field_occs.len(), 2, "{:?}", field_occs);
+        assert!(field_occs.iter().all(|(_, s)| s.start.line != f_line + 2));
+
+        let decls = index.local_declaration_spans(&local_identity);
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].1.start.line, f_line);
+        assert_eq!(decls[0].1.start.column, 16);
+
+        // Exact declaration name span for the field (not its type/whole decl).
+        let field_sym = index
+            .lookup("x")
+            .iter()
+            .find(|o| o.symbol.kind == SymbolKind::Field)
+            .unwrap();
+        let field_name_span = index.name_span_for_symbol(&field_sym.uri, &field_sym.symbol).unwrap();
+        assert_eq!(field_name_span.start.line, 3);
+        assert_eq!(field_name_span.start.column, 9);
+        assert_eq!(field_name_span.end.column, 10);
+    }
+
 }

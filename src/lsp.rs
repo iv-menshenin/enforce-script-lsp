@@ -15,7 +15,7 @@ use crate::index::{IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole};
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms};
 use crate::parser::{
-    type_ref_base_name, Class, Declaration, Expression, Parser, Program, Span, Statement,
+    type_ref_base_name, Class, Declaration, Expression, Parser, Program, Span, Statement, TypeRef,
 };
 use crate::semantic::{GlobalEnvironment, SemanticAnalyzer, Symbol, SymbolKind, SymbolTable};
 use crate::workspace::Workspace;
@@ -2296,6 +2296,983 @@ fn find_member_in_hierarchy_skip_uri<'a>(
         })
 }
 
+const WORKSPACE_SYMBOL_LIMIT: usize = 200;
+
+fn semantic_kind_to_lsp(kind: &SymbolKind) -> tower_lsp::lsp_types::SymbolKind {
+    match kind {
+        SymbolKind::Class => tower_lsp::lsp_types::SymbolKind::CLASS,
+        SymbolKind::Enum => tower_lsp::lsp_types::SymbolKind::ENUM,
+        SymbolKind::Function => tower_lsp::lsp_types::SymbolKind::FUNCTION,
+        SymbolKind::Method => tower_lsp::lsp_types::SymbolKind::METHOD,
+        SymbolKind::Field => tower_lsp::lsp_types::SymbolKind::FIELD,
+        SymbolKind::Variable => tower_lsp::lsp_types::SymbolKind::VARIABLE,
+        SymbolKind::Parameter => tower_lsp::lsp_types::SymbolKind::VARIABLE,
+        SymbolKind::EnumVariant => tower_lsp::lsp_types::SymbolKind::ENUM_MEMBER,
+    }
+}
+
+fn location_sort_key(loc: &Location) -> (String, u32, u32, u32, u32) {
+    (
+        loc.uri.to_string(),
+        loc.range.start.line,
+        loc.range.start.character,
+        loc.range.end.line,
+        loc.range.end.character,
+    )
+}
+
+fn locations_to_goto_response(mut locations: Vec<Location>) -> Option<GotoDefinitionResponse> {
+    locations.sort_by_key(location_sort_key);
+    locations.dedup_by_key(|loc| location_sort_key(loc));
+    match locations.len() {
+        0 => None,
+        1 => Some(GotoDefinitionResponse::Scalar(locations.remove(0))),
+        _ => Some(GotoDefinitionResponse::Array(locations)),
+    }
+}
+
+/// All classes that transitively derive from `base` (deterministic order).
+fn derived_classes(base: &str, index: &SymbolIndex) -> Vec<String> {
+    if base == "Class" {
+        // Every class implicitly derives from `Class`; listing all symbols is
+        // not useful for go-to-implementation.
+        return Vec::new();
+    }
+    let mut derived: Vec<String> = index
+        .class_parents
+        .keys()
+        .filter(|name| {
+            name.as_str() != base
+                && ancestry_chain(name, index)
+                    .iter()
+                    .skip(1)
+                    .any(|ancestor| ancestor == base)
+        })
+        .cloned()
+        .collect();
+    derived.sort();
+    derived
+}
+
+fn position_inside_span(span: &Span, position: Position) -> bool {
+    let line = position.line as usize + 1;
+    let column = position.character as usize + 1;
+    span_contains(span, line, column)
+}
+
+fn method_implementation_locations(
+    base: &str,
+    member: &str,
+    index: &SymbolIndex,
+    exclude: Option<(&str, &Span)>,
+) -> Vec<Location> {
+    let mut classes = vec![base.to_string()];
+    classes.extend(derived_classes(base, index));
+    let mut locations = Vec::new();
+    for occ in index.lookup(member) {
+        if occ.symbol.kind != SymbolKind::Method {
+            continue;
+        }
+        let Some(parent) = occ.symbol.parent.as_deref() else {
+            continue;
+        };
+        if !classes.iter().any(|c| c == parent) {
+            continue;
+        }
+        if let Some((ex_uri, ex_span)) = exclude
+            && same_file(&occ.uri, ex_uri)
+            && occ.symbol.span == *ex_span
+        {
+            continue;
+        }
+        if let Ok(url) = Url::parse(&occ.uri) {
+            locations.push(Location {
+                uri: url,
+                range: span_to_range(&occ.symbol.span),
+            });
+        }
+    }
+    locations.sort_by_key(location_sort_key);
+    locations.dedup_by_key(|loc| location_sort_key(loc));
+    locations
+}
+
+fn class_implementation_locations(base: &str, index: &SymbolIndex) -> Vec<Location> {
+    let mut locations = Vec::new();
+    for derived in derived_classes(base, index) {
+        for occ in index.lookup(&derived) {
+            if occ.symbol.kind == SymbolKind::Class
+                && occ.symbol.parent.is_none()
+                && let Ok(url) = Url::parse(&occ.uri)
+            {
+                locations.push(Location {
+                    uri: url,
+                    range: span_to_range(&occ.symbol.span),
+                });
+            }
+        }
+    }
+    locations.sort_by_key(location_sort_key);
+    locations.dedup_by_key(|loc| location_sort_key(loc));
+    locations
+}
+
+/// Resolve go-to-implementation targets for the symbol under `position`.
+fn implementation_locations(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    position: Position,
+) -> Vec<Location> {
+    let Some(program) = doc.program.as_ref() else {
+        return Vec::new();
+    };
+    let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
+        return Vec::new();
+    };
+    let enclosing = enclosing_class(program, position);
+
+    // 1. Member access / member call: `obj.Method()`.
+    if let Some((object_expr, member)) = find_member_access_at(program, position)
+        && member == symbol_name
+    {
+        let Some(obj_type) = resolve_expr_type(object_expr, doc, index, enclosing.as_deref()) else {
+            return Vec::new();
+        };
+        let Some(def) = find_member_in_hierarchy(&obj_type, member, index) else {
+            return Vec::new();
+        };
+        return match def.symbol.kind {
+            SymbolKind::Method => def
+                .symbol
+                .parent
+                .as_deref()
+                .map(|parent| method_implementation_locations(parent, member, index, None))
+                .unwrap_or_default(),
+            SymbolKind::Field => def
+                .symbol
+                .type_ref
+                .as_ref()
+                .and_then(type_definition_target)
+                .map(|target| class_implementation_locations(&target, index))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    }
+
+    // 2. Cursor on a class declaration name (including `modded class X`).
+    if class_name_at(program, position, &symbol_name).is_some() {
+        return class_implementation_locations(&symbol_name, index);
+    }
+
+    // 3. Cursor on a method declaration/name inside the enclosing class (or
+    //    an inherited method).
+    if let Some(class) = enclosing.as_deref()
+        && let Some(def) = find_member_in_hierarchy(class, &symbol_name, index)
+        && def.symbol.kind == SymbolKind::Method
+        && let Some(parent) = def.symbol.parent.as_deref()
+    {
+        let exclude = if same_file(&def.uri, uri) && position_inside_span(&def.symbol.span, position) {
+            Some((def.uri.as_str(), &def.symbol.span))
+        } else {
+            None
+        };
+        return method_implementation_locations(parent, &symbol_name, index, exclude);
+    }
+
+    // 4. Cursor on a class name used as a type/value.
+    if index
+        .lookup(&symbol_name)
+        .iter()
+        .any(|o| o.symbol.kind == SymbolKind::Class && !is_modded(&o.symbol))
+    {
+        return class_implementation_locations(&symbol_name, index);
+    }
+
+    Vec::new()
+}
+
+/// Target type name for go-to-type-definition. For `array<Foo>` / `map<K,Foo>`
+/// prefers the class argument (`Foo`), falling back to the template name.
+fn type_definition_target(t: &TypeRef) -> Option<String> {
+    match t {
+        TypeRef::Primitive(_) | TypeRef::Auto => None,
+        TypeRef::Class(name) => Some(name.clone()),
+        TypeRef::Array(inner, _) => type_definition_target(inner),
+        TypeRef::Template(name, args) => {
+            for arg in args {
+                if let Some(target) = type_definition_target(arg) {
+                    return Some(target);
+                }
+            }
+            Some(name.clone())
+        }
+    }
+}
+
+fn find_type_definition_location(
+    target: &str,
+    current_uri: &str,
+    index: &SymbolIndex,
+) -> Option<Location> {
+    let mut matches: Vec<&IndexedSymbol> = index
+        .lookup(target)
+        .iter()
+        .filter(|occ| matches!(occ.symbol.kind, SymbolKind::Class | SymbolKind::Enum))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let preferred = index.preferred_module_for_uri(current_uri);
+    matches.sort_by(|a, b| {
+        let a_pref = preferred.is_some()
+            && index.module_for_uri(&a.uri).map(str::to_string) == preferred;
+        let b_pref = preferred.is_some()
+            && index.module_for_uri(&b.uri).map(str::to_string) == preferred;
+        let a_modded = is_modded(&a.symbol);
+        let b_modded = is_modded(&b.symbol);
+        (!a_pref, a_modded, &a.uri, a.symbol.span.start.line, a.symbol.span.start.column).cmp(&(
+            !b_pref,
+            b_modded,
+            &b.uri,
+            b.symbol.span.start.line,
+            b.symbol.span.start.column,
+        ))
+    });
+    let occ = matches[0];
+    let url = Url::parse(&occ.uri).ok()?;
+    Some(Location {
+        uri: url,
+        range: span_to_range(&occ.symbol.span),
+    })
+}
+
+/// Resolve go-to-type-definition for the symbol/expression at `position`.
+fn type_definition_location(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    position: Position,
+) -> Option<Location> {
+    let symbol_name = find_symbol_at_position(&doc.text, position)?;
+    let enclosing = doc
+        .program
+        .as_ref()
+        .and_then(|program| enclosing_class(program, position));
+
+    // 1. Member access: `obj.field` / `obj.method()`.
+    if let Some(program) = doc.program.as_ref()
+        && let Some((object_expr, member)) = find_member_access_at(program, position)
+        && member == symbol_name
+    {
+        let obj_type = resolve_expr_type(object_expr, doc, index, enclosing.as_deref())?;
+        let occ = find_member_in_hierarchy(&obj_type, &symbol_name, index)?;
+        let target = occ.symbol.type_ref.as_ref().and_then(type_definition_target)?;
+        return find_type_definition_location(&target, uri, index);
+    }
+
+    let cursor_line = position.line as usize + 1;
+
+    // 2. Pick the most relevant symbol with this name from the current document:
+    //    fields in the enclosing class, the nearest local/parameter declaration
+    //    at or above the cursor, then functions/methods.
+    let mut best_type: Option<TypeRef> = None;
+    let mut best_score: Option<(u8, usize)> = None;
+    if let Some(st) = doc.symbol_table.as_ref() {
+        for s in st.get_all_symbols() {
+            if s.name != symbol_name {
+                continue;
+            }
+            let Some(t) = &s.type_ref else {
+                continue;
+            };
+            let score = match s.kind {
+                SymbolKind::Field
+                    if s.parent.as_deref() == enclosing.as_deref()
+                        || enclosing.is_none() =>
+                {
+                    (0u8, 0usize)
+                }
+                SymbolKind::Variable | SymbolKind::Parameter
+                    if s.span.start.line <= cursor_line =>
+                {
+                    (1, usize::MAX - s.span.start.line)
+                }
+                SymbolKind::Function | SymbolKind::Method => (2, 0),
+                SymbolKind::Class | SymbolKind::Enum => (3, 0),
+                _ => continue,
+            };
+            if best_score.is_none_or(|prev| score < prev) {
+                best_score = Some(score);
+                best_type = Some(t.clone());
+            }
+        }
+    }
+
+    // 3. Fall back to the cross-file index (members of the enclosing class or
+    //    globals).
+    if best_type.is_none() {
+        if let Some(class) = enclosing.as_deref() {
+            if let Some(occ) = find_member_in_hierarchy(class, &symbol_name, index) {
+                best_type = occ.symbol.type_ref.clone();
+            }
+        }
+        if best_type.is_none() {
+            for occ in index.lookup(&symbol_name) {
+                if matches!(
+                    occ.symbol.kind,
+                    SymbolKind::Function
+                        | SymbolKind::Variable
+                        | SymbolKind::Class
+                        | SymbolKind::Enum
+                ) {
+                    best_type = occ.symbol.type_ref.clone();
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(t) = best_type
+        && let Some(target) = type_definition_target(&t)
+    {
+        return find_type_definition_location(&target, uri, index);
+    }
+
+    // 4. Cursor directly on a type name (class/enum/typedef usage).
+    if index
+        .lookup(&symbol_name)
+        .iter()
+        .any(|o| matches!(o.symbol.kind, SymbolKind::Class | SymbolKind::Enum))
+    {
+        return find_type_definition_location(&symbol_name, uri, index);
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Rename helpers (scope-aware via SymbolIndex::by_identity)
+// ---------------------------------------------------------------------------
+
+/// Whether `name` is a valid Enforce Script identifier and not a keyword/primitive.
+fn is_renameable_identifier(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "class"
+            | "enum"
+            | "typedef"
+            | "extends"
+            | "modded"
+            | "static"
+            | "const"
+            | "ref"
+            | "autoptr"
+            | "proto"
+            | "native"
+            | "private"
+            | "protected"
+            | "override"
+            | "out"
+            | "inout"
+            | "new"
+            | "delete"
+            | "return"
+            | "if"
+            | "else"
+            | "switch"
+            | "case"
+            | "default"
+            | "for"
+            | "foreach"
+            | "while"
+            | "break"
+            | "continue"
+            | "thread"
+            | "true"
+            | "false"
+            | "null"
+            | "this"
+            | "super"
+            | "int"
+            | "float"
+            | "bool"
+            | "string"
+            | "vector"
+            | "void"
+            | "typename"
+            | "auto"
+            | "Class"
+            | "Managed"
+            | "Object"
+    )
+}
+
+/// All declarations in a program as `(identity, name, exact name span)`.
+fn collect_declaration_entries(
+    program: &Program,
+    uri: &str,
+    out: &mut Vec<(String, String, Span)>,
+) {
+    fn walk_stmt(
+        stmt: &Statement,
+        uri: &str,
+        method_line: usize,
+        out: &mut Vec<(String, String, Span)>,
+    ) {
+        match stmt {
+            Statement::VariableDeclaration {
+                declarators,
+                name_spans,
+                ..
+            } => {
+                for ((name, _), span) in declarators.iter().zip(name_spans.iter()) {
+                    out.push((
+                        format!("l:{}:{}:{}", uri, method_line, name),
+                        name.clone(),
+                        span.clone(),
+                    ));
+                }
+            }
+            Statement::Block { statements, .. } => {
+                for s in statements {
+                    walk_stmt(s, uri, method_line, out);
+                }
+            }
+            Statement::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk_stmt(then_branch, uri, method_line, out);
+                if let Some(e) = else_branch {
+                    walk_stmt(e, uri, method_line, out);
+                }
+            }
+            Statement::Switch { cases, .. } => {
+                for (_, statements) in cases {
+                    for s in statements {
+                        walk_stmt(s, uri, method_line, out);
+                    }
+                }
+            }
+            Statement::For {
+                initializer, body, ..
+            } => {
+                if let Some(init) = initializer {
+                    walk_stmt(init, uri, method_line, out);
+                }
+                walk_stmt(body, uri, method_line, out);
+            }
+            Statement::Foreach {
+                key_var,
+                key_name_span,
+                value_var,
+                value_name_span,
+                body,
+                ..
+            } => {
+                if let (Some((_, name, _)), Some(span)) = (key_var, key_name_span) {
+                    out.push((
+                        format!("l:{}:{}:{}", uri, method_line, name),
+                        name.clone(),
+                        span.clone(),
+                    ));
+                }
+                out.push((
+                    format!("l:{}:{}:{}", uri, method_line, value_var.1),
+                    value_var.1.clone(),
+                    value_name_span.clone(),
+                ));
+                walk_stmt(body, uri, method_line, out);
+            }
+            Statement::While { body, .. } => walk_stmt(body, uri, method_line, out),
+            _ => {}
+        }
+    }
+
+    let push_method_locals =
+        |method: &crate::parser::Method, out: &mut Vec<(String, String, Span)>| {
+            let method_line = method.span.start.line;
+            for param in &method.parameters {
+                out.push((
+                    format!("l:{}:{}:{}", uri, method_line, param.name),
+                    param.name.clone(),
+                    param.name_span.clone(),
+                ));
+            }
+            if let Some(body) = &method.body {
+                walk_stmt(body, uri, method_line, out);
+            }
+        };
+
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Class(class) => {
+                out.push((
+                    format!("g:{}", class.name),
+                    class.name.clone(),
+                    class.name_span.clone(),
+                ));
+                for field in &class.fields {
+                    out.push((
+                        format!("m:{}:{}", class.name, field.name),
+                        field.name.clone(),
+                        field.name_span.clone(),
+                    ));
+                }
+                for method in &class.methods {
+                    out.push((
+                        format!("m:{}:{}", class.name, method.name),
+                        method.name.clone(),
+                        method.name_span.clone(),
+                    ));
+                    push_method_locals(method, out);
+                }
+            }
+            Declaration::Enum(enum_decl) => {
+                out.push((
+                    format!("g:{}", enum_decl.name),
+                    enum_decl.name.clone(),
+                    enum_decl.name_span.clone(),
+                ));
+                for variant in &enum_decl.variants {
+                    out.push((
+                        format!("m:{}:{}", enum_decl.name, variant.name),
+                        variant.name.clone(),
+                        variant.name_span.clone(),
+                    ));
+                }
+            }
+            Declaration::Typedef(typedef) => {
+                out.push((
+                    format!("g:{}", typedef.name),
+                    typedef.name.clone(),
+                    typedef.name_span.clone(),
+                ));
+            }
+            Declaration::Function(method) => {
+                out.push((
+                    format!("g:{}", method.name),
+                    method.name.clone(),
+                    method.name_span.clone(),
+                ));
+                push_method_locals(method, out);
+            }
+            Declaration::Variable(field) => {
+                out.push((
+                    format!("g:{}", field.name),
+                    field.name.clone(),
+                    field.name_span.clone(),
+                ));
+            }
+        }
+    }
+}
+
+fn word_range_at_position(text: &str, position: Position) -> Option<Range> {
+    let line = text.lines().nth(position.line as usize)?;
+    let chars: Vec<char> = line.chars().collect();
+    let col = position.character as usize;
+    if col >= chars.len() {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
+        start -= 1;
+    }
+    let mut end = col;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    Some(Range::new(
+        Position::new(position.line, start as u32),
+        Position::new(position.line, end as u32),
+    ))
+}
+
+fn local_types_from_doc(doc: &DocumentData) -> HashMap<String, String> {
+    let mut local_types = HashMap::new();
+    if let Some(st) = doc.symbol_table.as_ref() {
+        for s in st.get_all_symbols() {
+            if matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
+                && let Some(t) = &s.type_ref
+            {
+                local_types.insert(s.name.clone(), type_ref_base_name(t));
+            }
+        }
+    }
+    local_types
+}
+
+/// Resolve the scope-aware identity + exact name range under `position`.
+/// Declarations are matched directly from the AST (including locals); usages
+/// go through the same identity resolution as `references`.
+fn resolve_rename_target(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    position: Position,
+) -> Option<(String, String, Range)> {
+    let program = doc.program.as_ref()?;
+    let mut declarations = Vec::new();
+    collect_declaration_entries(program, uri, &mut declarations);
+    if let Some((identity, name, span)) = declarations
+        .into_iter()
+        .find(|(_, _, span)| position_inside_span(span, position))
+    {
+        return Some((identity, name, span_to_range(&span)));
+    }
+
+    let symbol_name = find_symbol_at_position(&doc.text, position)?;
+    let range = word_range_at_position(&doc.text, position)?;
+    let (role, object_name) = match find_member_context(&doc.text, position) {
+        Some((object, _)) if object != symbol_name => {
+            (UsageRole::MemberMember, Some(object))
+        }
+        _ => (UsageRole::Bare, None),
+    };
+    let local_types = local_types_from_doc(doc);
+    let enclosing_class = enclosing_class(program, position);
+    let enclosing_method_line = enclosing_method(program, position).map(|s| s.start.line);
+    let usage = IndexedUsage {
+        name: symbol_name.clone(),
+        uri: uri.to_string(),
+        span: Span::new(
+            crate::parser::Position::new(0, 0, 0),
+            crate::parser::Position::new(0, 0, 0),
+        ),
+        role,
+        object_name,
+        enclosing_class,
+        enclosing_method_line,
+    };
+    let identity = index.resolve_usage_identity(&usage, &local_types)?;
+    Some((identity, symbol_name, range))
+}
+
+fn uri_is_in_dependency(
+    uri: &str,
+    workspace: &Arc<RwLock<Option<Workspace>>>,
+) -> bool {
+    let Some(path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else {
+        return false;
+    };
+    let guard = workspace.read().unwrap();
+    guard
+        .as_ref()
+        .is_some_and(|ws| ws.dependency_roots.iter().any(|root| path.starts_with(root)))
+}
+
+/// Declaration spans for an identity from the index (+ the current open AST).
+/// Returns `(uri, exact name span)` pairs.
+fn collect_identity_declaration_spans(
+    index: &SymbolIndex,
+    doc: &DocumentData,
+    doc_uri: &str,
+    identity: &str,
+    target_module: Option<&str>,
+) -> Vec<(String, Span)> {
+    let mut result = Vec::new();
+    let module_matches = |uri: &str| -> bool {
+        match target_module {
+            None => true,
+            Some(module) => index.module_for_uri(uri) == Some(module),
+        }
+    };
+
+    if identity.starts_with("l:") {
+        for (uri, span) in index.local_declaration_spans(identity) {
+            if uri == doc_uri {
+                result.push((uri.clone(), span.clone()));
+            }
+        }
+        // Latest in-editor text may not be reindexed yet: include its AST.
+        if let Some(program) = doc.program.as_ref() {
+            let mut entries = Vec::new();
+            collect_declaration_entries(program, doc_uri, &mut entries);
+            for (ident, _, span) in entries {
+                if ident == identity {
+                    result.push((doc_uri.to_string(), span));
+                }
+            }
+        }
+    } else if let Some(name) = identity.strip_prefix("g:") {
+        for occ in index.lookup(name) {
+            if occ.symbol.parent.is_none()
+                && is_definition_kind(&occ.symbol.kind)
+                && module_matches(&occ.uri)
+            {
+                let span = index
+                    .name_span_for_symbol(&occ.uri, &occ.symbol)
+                    .unwrap_or_else(|| occ.symbol.span.clone());
+                result.push((occ.uri.clone(), span));
+            }
+        }
+    } else if let Some(rest) = identity.strip_prefix("m:") {
+        if let Some((class_name, member)) = rest.split_once(':') {
+            let mut candidates: Vec<String> = vec![member.to_string()];
+            candidates.push(format!("{}.{}", class_name, member));
+            for candidate in candidates {
+                for occ in index.lookup(&candidate) {
+                    if occ.symbol.parent.as_deref() == Some(class_name)
+                        && matches!(
+                            occ.symbol.kind,
+                            SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+                        )
+                        && module_matches(&occ.uri)
+                    {
+                        let span = index
+                            .name_span_for_symbol(&occ.uri, &occ.symbol)
+                            .unwrap_or_else(|| occ.symbol.span.clone());
+                        result.push((occ.uri.clone(), span));
+                    }
+                }
+            }
+        }
+    }
+
+    result.sort_by(|a, b| (a.0.as_str(), a.1.start.offset).cmp(&(b.0.as_str(), b.1.start.offset)));
+    result.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    result
+}
+
+/// Extract all whole-word occurrences of `name` inside a parser span, as
+/// LSP ranges (0-based character columns). Works for both exact identifier
+/// spans and multi-token type spans (`array<Foo>` → `Foo`).
+fn identifier_ranges_in_span(text: &str, span: &Span, name: &str) -> Vec<Range> {
+    let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
+    let start_line = span.start.line.saturating_sub(1);
+    let end_line = span.end.line.saturating_sub(1);
+    let name_chars: Vec<char> = name.chars().collect();
+    if name_chars.is_empty() || start_line >= lines.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    for line_idx in start_line..=end_line.min(lines.len().saturating_sub(1)) {
+        let chars = &lines[line_idx];
+        let from = if line_idx == start_line {
+            span.start.column.saturating_sub(1)
+        } else {
+            0
+        };
+        let to = if line_idx == end_line {
+            span.end.column.saturating_sub(1).min(chars.len())
+        } else {
+            chars.len()
+        };
+        if from >= to || to > chars.len() {
+            continue;
+        }
+        let mut i = from;
+        while i + name_chars.len() <= to {
+            if chars[i..i + name_chars.len()] == name_chars[..]
+                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+                && (i + name_chars.len() >= chars.len()
+                    || !(chars[i + name_chars.len()].is_alphanumeric()
+                        || chars[i + name_chars.len()] == '_'))
+            {
+                ranges.push(Range::new(
+                    Position::new(line_idx as u32, i as u32),
+                    Position::new(line_idx as u32, (i + name_chars.len()) as u32),
+                ));
+                i += name_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    ranges
+}
+
+fn read_document_text(
+    uri: &str,
+    documents: &Arc<DashMap<String, DocumentData>>,
+) -> Option<String> {
+    if let Some(doc) = documents.get(uri) {
+        return Some(doc.text.clone());
+    }
+    let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+    std::fs::read_to_string(path).ok()
+}
+
+/// Build a scope-aware `WorkspaceEdit` for renaming the symbol at `position`.
+/// Returns `Err(message)` for an invalid operation; `Ok(None)` when nothing
+/// renameable is under the cursor.
+fn build_rename_edit(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    position: Position,
+    new_name: &str,
+    documents: &Arc<DashMap<String, DocumentData>>,
+    workspace: &Arc<RwLock<Option<Workspace>>>,
+) -> std::result::Result<Option<WorkspaceEdit>, String> {
+    if !is_renameable_identifier(new_name) {
+        return Err(format!("'{}' is not a valid Enforce Script identifier", new_name));
+    }
+    if uri_is_in_dependency(uri, workspace) {
+        return Err("Cannot rename symbols declared in dependency roots".to_string());
+    }
+    let Some((identity, current_name, _range)) =
+        resolve_rename_target(doc, index, uri, position)
+    else {
+        return Err("No renameable symbol at position".to_string());
+    };
+    if !is_renameable_identifier(&current_name) {
+        return Err(format!("'{}' cannot be renamed", current_name));
+    }
+    if current_name == new_name {
+        return Ok(None);
+    }
+
+    let target_module = index.preferred_module_for_uri(uri).or_else(|| {
+        let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+        workspace
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|ws| ws.module_key_for(&path))
+    });
+
+    // Renaming a method must also rename overrides in derived classes: their
+    // usages resolve to `m:<Derived>:<method>` identities. Include those
+    // identities only for classes that actually declare the method.
+    let mut target_identities: Vec<String> = vec![identity.clone()];
+    if let Some(rest) = identity.strip_prefix("m:")
+        && let Some((class_name, member)) = rest.split_once(':')
+    {
+        let is_method = index
+            .lookup(member)
+            .iter()
+            .any(|occ| {
+                occ.symbol.kind == SymbolKind::Method
+                    && occ.symbol.parent.as_deref() == Some(class_name)
+            })
+            || index
+                .lookup(&format!("{}.{}", class_name, member))
+                .iter()
+                .any(|occ| {
+                    occ.symbol.kind == SymbolKind::Method
+                        && occ.symbol.parent.as_deref() == Some(class_name)
+                });
+        if is_method {
+            for derived in derived_classes(class_name, index) {
+                let declares = index.lookup(member).iter().any(|occ| {
+                    occ.symbol.kind == SymbolKind::Method
+                        && occ.symbol.parent.as_deref() == Some(derived.as_str())
+                });
+                if declares {
+                    target_identities.push(format!("m:{}:{}", derived, member));
+                }
+            }
+        }
+    }
+
+    let mut spans_by_uri: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut all_decls_dependency = true;
+    let mut decl_count = 0usize;
+    for target_identity in &target_identities {
+        let decl_spans = collect_identity_declaration_spans(
+            index,
+            doc,
+            uri,
+            target_identity,
+            target_module.as_deref(),
+        );
+        for (decl_uri, span) in decl_spans {
+            decl_count += 1;
+            if !uri_is_in_dependency(&decl_uri, workspace) {
+                all_decls_dependency = false;
+            }
+            spans_by_uri.entry(decl_uri).or_default().push(span);
+        }
+        if let Some(occurrences) = index.by_identity.get(target_identity) {
+            let is_local = target_identity.starts_with("l:");
+            for (occ_uri, span) in occurrences {
+                if !is_local {
+                    if let Some(module) = target_module.as_deref()
+                        && index.module_for_uri(occ_uri) != Some(module)
+                    {
+                        continue;
+                    }
+                }
+                spans_by_uri
+                    .entry(occ_uri.clone())
+                    .or_default()
+                    .push(span.clone());
+            }
+        }
+    }
+    if decl_count == 0 {
+        return Err(format!("Cannot determine declaration for '{}'", current_name));
+    }
+    if all_decls_dependency {
+        return Err("Cannot rename symbols declared in dependency roots".to_string());
+    }
+
+    let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+    for (occ_uri, spans) in spans_by_uri {
+        let Some(text) = read_document_text(&occ_uri, documents) else {
+            continue;
+        };
+        let Ok(url) = Url::parse(&occ_uri) else {
+            continue;
+        };
+        let mut seen: HashSet<(u32, u32, u32, u32)> = HashSet::new();
+        let mut edits: Vec<TextEdit> = Vec::new();
+        for span in spans {
+            for range in identifier_ranges_in_span(&text, &span, &current_name) {
+                let key = (
+                    range.start.line,
+                    range.start.character,
+                    range.end.line,
+                    range.end.character,
+                );
+                if seen.insert(key) {
+                    edits.push(TextEdit {
+                        range,
+                        new_text: new_name.to_string(),
+                    });
+                }
+            }
+        }
+        if !edits.is_empty() {
+            // Apply edits from the end of the file backwards so positions stay valid.
+            edits.sort_by(|a, b| {
+                (b.range.start.line, b.range.start.character)
+                    .cmp(&(a.range.start.line, a.range.start.character))
+            });
+            changes.insert(url, edits);
+        }
+    }
+
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(WorkspaceEdit {
+        changes: Some(changes),
+        document_changes: None,
+        change_annotations: None,
+    }))
+}
+
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
@@ -2404,7 +3381,10 @@ impl LanguageServer for Backend {
                     commands: vec![PROFILE_COMMAND.to_string()],
                     work_done_progress_options: Default::default(),
                 }),
-                rename_provider: Some(OneOf::Left(true)),
+                rename_provider: Some(OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: WorkDoneProgressOptions::default(),
+                })),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 inlay_hint_provider: Some(OneOf::Left(true)),
                 semantic_tokens_provider: Some(
@@ -3033,26 +4013,122 @@ impl LanguageServer for Backend {
 
     async fn symbol(
         &self,
-        _params: WorkspaceSymbolParams,
+        params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
-        // TODO: Implement workspace symbols
-        Ok(None)
+        let _log = RequestLogGuard::new("workspace_symbol", String::new());
+        let query = params.query.trim().to_lowercase();
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let mut seen: HashSet<(String, usize, usize, String)> = HashSet::new();
+        let mut items: Vec<(u8, String, String, SymbolInformation)> = Vec::new();
+        for (name, occs) in &index.by_name {
+            let lower = name.to_lowercase();
+            if !query.is_empty() && !lower.contains(&query) {
+                continue;
+            }
+            let rank = if query.is_empty() {
+                2u8
+            } else if lower == query {
+                0
+            } else if lower.starts_with(&query) {
+                1
+            } else {
+                2
+            };
+            for occ in occs {
+                let sym = &occ.symbol;
+                if matches!(sym.kind, SymbolKind::Parameter) {
+                    continue;
+                }
+                // Enum variants are indexed both as `Enum.Variant` and as the
+                // C++-style global `EnumVariant`; keep only the dotted form.
+                if sym.kind == SymbolKind::EnumVariant && sym.parent.is_none() {
+                    continue;
+                }
+                if !seen.insert((
+                    occ.uri.clone(),
+                    sym.span.start.offset,
+                    sym.span.end.offset,
+                    name.clone(),
+                )) {
+                    continue;
+                }
+                let Ok(url) = Url::parse(&occ.uri) else {
+                    continue;
+                };
+                #[allow(deprecated)]
+                let info = SymbolInformation {
+                    name: sym.name.clone(),
+                    kind: semantic_kind_to_lsp(&sym.kind),
+                    tags: None,
+                    deprecated: None,
+                    location: Location {
+                        uri: url,
+                        range: span_to_range(&sym.span),
+                    },
+                    container_name: sym.parent.clone(),
+                };
+                items.push((rank, lower.clone(), sym.name.clone(), info));
+            }
+        }
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.location.uri.as_str().cmp(b.3.location.uri.as_str()))
+                .then_with(|| {
+                    (a.3.location.range.start.line, a.3.location.range.start.character).cmp(&(
+                        b.3.location.range.start.line,
+                        b.3.location.range.start.character,
+                    ))
+                })
+        });
+        let out: Vec<SymbolInformation> = items
+            .into_iter()
+            .take(WORKSPACE_SYMBOL_LIMIT)
+            .map(|(_, _, _, info)| info)
+            .collect();
+        Ok(Some(out))
     }
 
     async fn goto_implementation(
         &self,
-        _params: request::GotoImplementationParams,
+        params: request::GotoImplementationParams,
     ) -> Result<Option<request::GotoImplementationResponse>> {
-        // TODO: Implement go to implementation
-        Ok(None)
+        let uri = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+        let uri_str = uri.to_string();
+        let _log = RequestLogGuard::new("goto_implementation", uri_str.clone());
+        let Some(doc) = self.documents.get(&uri_str) else {
+            return Ok(None);
+        };
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let locations = implementation_locations(&doc, index, &uri_str, position);
+        Ok(locations_to_goto_response(locations))
     }
 
     async fn goto_type_definition(
         &self,
-        _params: request::GotoTypeDefinitionParams,
+        params: request::GotoTypeDefinitionParams,
     ) -> Result<Option<request::GotoTypeDefinitionResponse>> {
-        // TODO: Implement go to type definition
-        Ok(None)
+        let uri = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+        let uri_str = uri.to_string();
+        let _log = RequestLogGuard::new("goto_type_definition", uri_str.clone());
+        let Some(doc) = self.documents.get(&uri_str) else {
+            return Ok(None);
+        };
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let location = type_definition_location(&doc, index, &uri_str, position);
+        Ok(location.map(GotoDefinitionResponse::Scalar))
     }
 
     async fn code_action(&self, _params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -3060,13 +4136,90 @@ impl LanguageServer for Backend {
         Ok(None)
     }
 
-    async fn rename(&self, _params: RenameParams) -> Result<Option<WorkspaceEdit>> {
-        // TODO: Implement rename
-        Ok(None)
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let uri = params.text_document.uri;
+        let position = params.position;
+        let uri_str = uri.to_string();
+        let _log = RequestLogGuard::new("prepare_rename", uri_str.clone());
+        let Some(doc) = self.documents.get(&uri_str) else {
+            return Ok(None);
+        };
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let Some((identity, name, range)) =
+            resolve_rename_target(&doc, index, &uri_str, position)
+        else {
+            return Ok(None);
+        };
+        if !is_renameable_identifier(&name) || uri_is_in_dependency(&uri_str, &self.workspace) {
+            return Ok(None);
+        }
+        let target_module = index.preferred_module_for_uri(&uri_str).or_else(|| {
+            let path = Url::parse(&uri_str).ok()?.to_file_path().ok()?;
+            self.workspace
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|ws| ws.module_key_for(&path))
+        });
+        let decls = collect_identity_declaration_spans(
+            index,
+            &doc,
+            &uri_str,
+            &identity,
+            target_module.as_deref(),
+        );
+        if decls.is_empty()
+            || decls
+                .iter()
+                .all(|(decl_uri, _)| uri_is_in_dependency(decl_uri, &self.workspace))
+        {
+            return Ok(None);
+        }
+        Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
+            range,
+            placeholder: name,
+        }))
+    }
+
+    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        let uri = params.text_document_position.text_document.uri;
+        let position = params.text_document_position.position;
+        let uri_str = uri.to_string();
+        let _log = RequestLogGuard::new("rename", uri_str.clone());
+        let Some(doc) = self.documents.get(&uri_str) else {
+            return Ok(None);
+        };
+        {
+            let mut guard = self.symbol_index.write().unwrap();
+            if let Some(index) = guard.as_mut() {
+                index.ensure_identities();
+            }
+        }
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        match build_rename_edit(
+            &doc,
+            index,
+            &uri_str,
+            position,
+            &params.new_name,
+            &self.documents,
+            &self.workspace,
+        ) {
+            Ok(edit) => Ok(edit),
+            Err(message) => Err(tower_lsp::jsonrpc::Error::invalid_params(message)),
+        }
     }
 
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
-        // TODO: Implement folding ranges
         let uri = params.text_document.uri.to_string();
         let _log = RequestLogGuard::new("folding_range", uri.clone());
         let mut ranges = Vec::new();
@@ -3457,4 +4610,128 @@ class Test {
         assert!(is_style_uri("file:///tmp/mod/GUI/looknfeel/widgets.styles"));
         assert!(!is_style_uri("file:///tmp/mod/GUI/Menu.layout"));
     }
+    #[test]
+    fn test_renameable_identifier_validation() {
+        assert!(is_renameable_identifier("m_Value"));
+        assert!(is_renameable_identifier("_x"));
+        assert!(!is_renameable_identifier("class"));
+        assert!(!is_renameable_identifier("int"));
+        assert!(!is_renameable_identifier("1abc"));
+        assert!(!is_renameable_identifier("a-b"));
+        assert!(!is_renameable_identifier("~Foo"));
+    }
+
+    #[test]
+    fn test_identifier_ranges_in_span_handles_types_and_names() {
+        let text = "    Foo Foo;\n    array<Foo> xs;\n";
+        let foo_type = Span::new(
+            crate::parser::Position::new(1, 5, 4),
+            crate::parser::Position::new(1, 8, 7),
+        );
+        let r = identifier_ranges_in_span(text, &foo_type, "Foo");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].start, Position::new(0, 4));
+        assert_eq!(r[0].end, Position::new(0, 7));
+
+        let array_type = Span::new(
+            crate::parser::Position::new(2, 5, 15),
+            crate::parser::Position::new(2, 15, 25),
+        );
+        let r = identifier_ranges_in_span(text, &array_type, "Foo");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].start, Position::new(1, 10));
+        assert_eq!(r[0].end, Position::new(1, 13));
+        assert!(identifier_ranges_in_span(text, &foo_type, "Fo").is_empty());
+    }
+
+    #[test]
+    fn test_type_definition_target_prefers_template_argument() {
+        assert_eq!(
+            type_definition_target(&TypeRef::Class("Foo".into())),
+            Some("Foo".into())
+        );
+        assert_eq!(
+            type_definition_target(&TypeRef::Template(
+                "array".into(),
+                vec![TypeRef::Class("Foo".into())]
+            )),
+            Some("Foo".into())
+        );
+        assert_eq!(type_definition_target(&TypeRef::Primitive("int".into())), None);
+    }
+
+    #[test]
+    fn test_rename_field_does_not_touch_same_named_type() {
+        let code = "class Foo\n{\n    int a;\n}\nclass Holder\n{\n    Foo Foo;\n    void F()\n    {\n        Foo = Foo;\n    }\n}\n";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let uri = "file:///test.c";
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(uri, code, &HashSet::new(), true, None);
+        index.resolve_identities();
+
+        let doc = DocumentData {
+            text: code.to_string(),
+            program: Some(program),
+            symbol_table: None,
+            diagnostics: Vec::new(),
+        };
+        let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
+        documents.insert(
+            uri.to_string(),
+            DocumentData {
+                text: code.to_string(),
+                program: None,
+                symbol_table: None,
+                diagnostics: Vec::new(),
+            },
+        );
+        let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
+        // Cursor on the field name `Foo` in `    Foo Foo;` (line 7, column 9).
+        let edit = build_rename_edit(
+            &doc,
+            &index,
+            uri,
+            Position::new(6, 8),
+            "RenamedField",
+            &documents,
+            &workspace,
+        )
+        .expect("rename ok")
+        .expect("edits");
+        let edits = edit.changes.unwrap().into_values().next().unwrap();
+        assert_eq!(edits.len(), 3, "{:?}", edits);
+        // Declaration name (line 6 col 8..11 0-based) and two usages in F().
+        let mut starts: Vec<(u32, u32)> = edits
+            .iter()
+            .map(|e| (e.range.start.line, e.range.start.character))
+            .collect();
+        starts.sort();
+        assert_eq!(starts, vec![(6, 8), (9, 8), (9, 14)]);
+        assert!(edits.iter().all(|e| e.new_text == "RenamedField"));
+
+        // Renaming the class `Foo` must touch the type token (col 4) but not
+        // the field name (col 8).
+        let class_edit = build_rename_edit(
+            &doc,
+            &index,
+            uri,
+            Position::new(0, 6),
+            "Bar",
+            &documents,
+            &workspace,
+        )
+        .expect("rename class ok")
+        .expect("edits");
+        let class_edits = class_edit.changes.unwrap().into_values().next().unwrap();
+        let mut starts: Vec<(u32, u32)> = class_edits
+            .iter()
+            .map(|e| (e.range.start.line, e.range.start.character))
+            .collect();
+        starts.sort();
+        assert_eq!(starts, vec![(0, 6), (6, 4)]);
+    }
+
 }

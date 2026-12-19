@@ -91,6 +91,21 @@ cargo run --release
   - Member access (`obj.method`) resolves through the object's declared type
   - Returns every matching usage across the whole project, not just the current file
 
+- **Go to Implementation** - From a method declaration/call (or a class) find overrides
+  and implementations in derived classes (including `modded class` members)
+
+- **Go to Type Definition** - From a variable/field/parameter/member expression jump to
+  the class/enum definition of its type (`array<Foo>` prefers `Foo`)
+
+- **Workspace Symbols** - Search symbols across the indexed project/dependencies
+  (`workspace/symbol`; case-insensitive substring, prefix/exact ranking, capped)
+
+- **Rename** (with `prepareRename`) - Scope-aware rename based on the identity tree
+  (`g:`/`m:`/`l:`), not textual replacement: renames declarations and usages of the same
+  symbol across files, keeps same-named fields/locals in other scopes untouched, expands
+  method overrides in derived classes, respects duplicate-class module priority, and
+  refuses keywords/primitives/builtins and dependency-root symbols
+
 - **Signature Help** - Function/method parameter hints
   - Basic signature information
   - Shows function names and signatures
@@ -159,11 +174,7 @@ cargo run --release
 
 Stubs (registered but not implemented yet):
 
-- **Workspace Symbols** - Global symbol search
-- **Go to Implementation** - Navigate to implementations
-- **Go to Type Definition** - Navigate to type definitions
 - **Code Actions** - Quick fixes and refactorings
-- **Rename** - Symbol renaming
 - **Inlay Hints** - Inline type/parameter hints
 
 ## Building

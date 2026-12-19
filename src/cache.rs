@@ -23,7 +23,7 @@ use crate::semantic::{Symbol, SymbolKind};
 use crate::workspace::Workspace;
 
 const MAGIC: &[u8; 8] = b"ENFDC001";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_CACHE_ENTRIES: usize = 5;
 
 // ---------------------------------------------------------------------------
@@ -259,6 +259,8 @@ impl Writer {
         }
         self.type_ref(&p.type_ref);
         self.str(&p.name);
+        self.span(&p.name_span);
+        self.span(&p.type_span);
         self.span(&p.span);
     }
     fn symbol(&mut self, s: &Symbol) {
@@ -340,6 +342,19 @@ impl Writer {
         self.usize(d.usages.len());
         for u in &d.usages {
             self.usage(u);
+        }
+        self.usize(d.symbol_name_spans.len());
+        for (name, start, end, name_span) in &d.symbol_name_spans {
+            self.str(name);
+            self.usize(*start);
+            self.usize(*end);
+            self.span(name_span);
+        }
+        self.usize(d.local_defs.len());
+        for def in &d.local_defs {
+            self.str(&def.name);
+            self.span(&def.span);
+            self.usize(def.method_line);
         }
     }
 }
@@ -449,11 +464,15 @@ impl<'a> Reader<'a> {
         }
         let type_ref = self.type_ref()?;
         let name = self.string()?;
+        let name_span = self.span()?;
+        let type_span = self.span()?;
         let span = self.span()?;
         Some(Parameter {
             modifiers,
             type_ref,
             name,
+            name_span,
+            type_span,
             // Default value is an AST expression; not needed after indexing
             // (signature is preformatted in Symbol.signature).
             default_value: None,
@@ -557,6 +576,24 @@ impl<'a> Reader<'a> {
         for _ in 0..un {
             usages.push(self.usage()?);
         }
+        let sn = self.count(10_000_000)?;
+        let mut symbol_name_spans = Vec::with_capacity(sn.min(4096));
+        for _ in 0..sn {
+            let name = self.string()?;
+            let start = self.usize()?;
+            let end = self.usize()?;
+            let name_span = self.span()?;
+            symbol_name_spans.push((name, start, end, name_span));
+        }
+        let dn = self.count(10_000_000)?;
+        let mut local_defs = Vec::with_capacity(dn.min(4096));
+        for _ in 0..dn {
+            local_defs.push(crate::index::LocalDef {
+                name: self.string()?,
+                span: self.span()?,
+                method_line: self.usize()?,
+            });
+        }
         Some(FileIndexData {
             uri,
             module,
@@ -565,6 +602,8 @@ impl<'a> Reader<'a> {
             class_decl_parents,
             usages,
             local_types,
+            symbol_name_spans,
+            local_defs,
         })
     }
 }
@@ -981,6 +1020,8 @@ mod tests {
                     modifiers: vec!["out".to_string()],
                     type_ref: TypeRef::Class("string".to_string()),
                     name: "s".to_string(),
+                    name_span: span.clone(),
+                    type_span: span.clone(),
                     default_value: None,
                     span: span.clone(),
                 }],
@@ -998,6 +1039,12 @@ mod tests {
             ],
             class_decl_parents: vec![("Foo".to_string(), Some("Base".to_string()))],
             local_types: HashMap::from([("x".to_string(), "Foo".to_string())]),
+            symbol_name_spans: vec![("Foo".to_string(), span.start.offset, span.end.offset, span.clone())],
+            local_defs: vec![crate::index::LocalDef {
+                name: "local".to_string(),
+                span: span.clone(),
+                method_line: 3,
+            }],
             usages: vec![IndexedUsage {
                 name: "Bar".to_string(),
                 uri: "file:///dep/Foo.c".to_string(),

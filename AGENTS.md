@@ -66,6 +66,12 @@ enforce-script-lsp/
   - Tolerates incomplete code while the editor awaits completion: an incomplete member access
     (`obj.` with no member yet) yields an empty member name, and an expression statement may
     omit the trailing `;` before `}`/EOF.
+  - AST nodes keep exact token spans for rename: `name_span` on declarations/parameters/enum
+    variants, `type_span` on declarations/parameters/statements/`new`/`cast`, `member_span` on
+    `MemberAccess`, `name_spans` on local `VariableDeclaration`, `extends_span` on class/enum,
+    plus `key_name_span`/`value_name_span` on `foreach`.
+  - Index stores declaration name spans and local definitions (`LocalDef`) so rename edits
+    exact identifier tokens even when a type and a field share a name (`Foo Foo;`).
 
 ### 3. Semantic Analyzer (`src/semantic.rs`)
 - **Purpose**: Builds symbol tables and performs semantic analysis
@@ -234,6 +240,16 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Go to Definition** - Navigate to symbol definitions using symbol table lookups (cross-file)
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file (resolves a
   global / class-member / local identity; member access resolves through the object's type)
+- **Go to Implementation** - Overrides/implementations in derived classes for methods
+  (and derived classes for a class); uses `class_parents`, excludes the declaration under cursor
+- **Go to Type Definition** - Class/enum definition of a variable/field/parameter/member
+  expression type (`array<Foo>` → `Foo`; skips primitives)
+- **Workspace Symbols** - `workspace/symbol` search over `by_name` (substring/prefix/exact
+  ranking, project + dependency symbols, capped at 200)
+- **Rename** (`prepareRename` + `rename`) - Scope-aware edits from `by_identity` +
+  exact declaration name spans; uses parser `name_span`/`member_span`/`type_span`, expands
+  method overrides in derived classes, filters duplicate-class modules, refuses
+  keywords/primitives/builtins/dependency-root symbols; edits sorted backwards per file
 - **Signature Help** - Basic parameter hints for functions and methods
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes
@@ -241,11 +257,7 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
   attributes, styles, duplicate names (VS Code associates `.layout` with the server)
 
 ### Stub Implementations (Ready for Enhancement)
-- **Workspace Symbols** - Search for symbols across all Enforce Script files
-- **Go to Implementation** - Navigate to method implementations in derived classes
-- **Go to Type Definition** - Jump to type definitions for variables and parameters
 - **Code Actions** - Quick fixes for common errors and refactoring suggestions
-- **Rename** - Rename symbols with automatic updates across all files
 - **Inlay Hints** - Display inferred types and parameter names inline
 
 ## Dependencies (`Cargo.toml`)

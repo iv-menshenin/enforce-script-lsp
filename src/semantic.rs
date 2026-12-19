@@ -688,6 +688,7 @@ impl SemanticAnalyzer {
                 type_ref,
                 declarators,
                 span,
+                ..
             } => {
                 for (name, initializer) in declarators {
                     let symbol = Symbol {
@@ -928,7 +929,8 @@ impl SemanticAnalyzer {
                     if let Expression::MemberAccess {
                         object,
                         member,
-                        span: member_span,
+                        member_span,
+                        ..
                     } = callee.as_ref()
                         && let Expression::StringLiteral(literal, _) = object.as_ref()
                     {
@@ -948,6 +950,7 @@ impl SemanticAnalyzer {
                 object,
                 member,
                 span,
+                ..
             } => {
                 self.analyze_expression(object)?;
                 // Validate that the member exists on the receiver's static type
@@ -2335,6 +2338,8 @@ class T {
                     modifiers: Vec::new(),
                     type_ref: crate::parser::TypeRef::Primitive("typename".to_string()),
                     name: "type".to_string(),
+                    name_span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                    type_span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
                     default_value: None,
                     span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
                 }],
