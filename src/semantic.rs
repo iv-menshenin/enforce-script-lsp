@@ -335,6 +335,23 @@ fn is_numeric_type(name: Option<&str>) -> bool {
 /// `InventorySlots` is pre-populated with the first 32 CfgSlots entries
 /// uppercased (e.g. `GLOVES`, `HEADGEAR`), so those constants are absent from
 /// vanilla `inventoryslots.c` yet valid in scripts.
+/// Whether an expression can be passed to an `out`/`inout` parameter:
+/// identifiers, member accesses and index expressions are assignable lvalues;
+/// literals, calls, casts, unary/binary expressions are not.
+fn is_assignable_lvalue(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Identifier(_, _)
+            | Expression::MemberAccess { .. }
+            | Expression::Index { .. }
+            // Enforce accepts `this` as an `out` object target (e.g.
+            // `JsonFileLoader<T>.LoadFile(file, this, error)`) and `null` as an
+            // ignored `out` argument (`GetObjectsAtPosition3D(..., null)`).
+            | Expression::This(_)
+            | Expression::NullLiteral(_)
+    )
+}
+
 fn is_engine_dynamic_member(class: &str, member: &str) -> bool {
     match class {
         "InventorySlots" => {
@@ -1355,6 +1372,37 @@ impl SemanticAnalyzer {
         self.expr_type_ref(expr)
     }
 
+    /// Substitute a container template parameter (`T` for array/set/map,
+    /// `TKey`/`TValue` for map) in a member/return type.
+    fn substitute_template_param(&self, container: &TypeRef, ty: TypeRef) -> TypeRef {
+        if let TypeRef::Template(name, args) = container {
+            let base = type_ref_base_name(&ty);
+            let replacement = match (name.as_str(), base.as_str()) {
+                ("array" | "set", "T") => args.first(),
+                ("map", "TKey") => args.first(),
+                ("map", "TValue") => args.get(1),
+                _ => None,
+            };
+            if let Some(t) = replacement {
+                return t.clone();
+            }
+        }
+        ty
+    }
+
+    /// Return type of a call, with container template substitution for
+    /// `array<T>.Get` / `map<K,V>.Get` etc.
+    fn callable_return_type_ref(&self, callee: &Expression) -> Option<TypeRef> {
+        let info = self.callable_info(callee)?;
+        let return_type = info.return_type?;
+        if let Expression::MemberAccess { object, .. } = callee
+            && let Some(object_type) = self.expr_object_type_ref(object)
+        {
+            return Some(self.substitute_template_param(&object_type, return_type));
+        }
+        Some(return_type)
+    }
+
     fn expr_type_ref(&self, expr: &Expression) -> Option<TypeRef> {
         match expr {
             Expression::IntLiteral(_, _) => Some(TypeRef::Primitive("int".to_string())),
@@ -1402,16 +1450,16 @@ impl SemanticAnalyzer {
             }
             Expression::MemberAccess { object, member, .. } => {
                 let object_type = self.expr_object_type_ref(object)?;
-                self.member_type_ref_in_hierarchy(&type_ref_base_name(&object_type), member)
+                let base = type_ref_base_name(&object_type);
+                let member_type = self.member_type_ref_in_hierarchy(&base, member)?;
+                Some(self.substitute_template_param(&object_type, member_type))
             }
             Expression::Call { callee, .. } => match callee.as_ref() {
                 // `TargetClass.Cast(x)` returns the target class, not `Class`.
                 Expression::MemberAccess { object, member, .. } if member == "Cast" => {
                     self.expr_object_type_ref(object)
                 }
-                _ => self
-                    .callable_info(callee)
-                    .and_then(|info| info.return_type),
+                _ => self.callable_return_type_ref(callee),
             },
             Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
                 Some(type_ref.clone())
@@ -1420,7 +1468,12 @@ impl SemanticAnalyzer {
             Expression::Index { object, .. } => {
                 let object_type = self.expr_type_ref(object)?;
                 match object_type {
-                    TypeRef::Template(name, args) if name == "array" => args.first().cloned(),
+                    TypeRef::Template(name, args) if name == "array" || name == "set" => {
+                        args.first().cloned()
+                    }
+                    TypeRef::Template(name, args) if name == "map" => {
+                        args.get(1).cloned().or_else(|| args.first().cloned())
+                    }
                     TypeRef::Array(inner, _) => Some(*inner),
                     _ => None,
                 }
@@ -1567,6 +1620,19 @@ impl SemanticAnalyzer {
             let Some(param) = info.parameters.get(idx) else {
                 break;
             };
+            if let Some(modifier) = param
+                .modifiers
+                .iter()
+                .find(|m| matches!(m.as_str(), "out" | "inout"))
+                && !is_assignable_lvalue(argument)
+            {
+                self.errors.push(format!(
+                    "Parameter '{}' is '{}' and requires a variable, field or index at line {}",
+                    param.name,
+                    modifier,
+                    argument.span().start.line
+                ));
+            }
             let Some(actual) = self.expr_type_ref(argument) else {
                 continue;
             };
@@ -1635,8 +1701,13 @@ impl SemanticAnalyzer {
                 }
             }
             Expression::MemberAccess { object, member, .. } => {
-                let obj_type = self.resolve_expr_type_semantic(object)?;
-                self.member_type_in_hierarchy(&obj_type, member)
+                let object_type = self.expr_object_type_ref(object)?;
+                let base = type_ref_base_name(&object_type);
+                let member_type = self.member_type_ref_in_hierarchy(&base, member)?;
+                Some(type_ref_base_name(&self.substitute_template_param(
+                    &object_type,
+                    member_type,
+                )))
             }
             Expression::Call { callee, .. } => match callee.as_ref() {
                 // `TargetClass.Cast(x)` returns the target class, not the
@@ -1647,12 +1718,18 @@ impl SemanticAnalyzer {
                 Expression::Identifier(name, _) => self
                     .callable_return_type(name)
                     .or_else(|| self.is_known_type(name).then(|| name.clone())),
-                _ => self.resolve_expr_type_semantic(callee),
+                _ => self
+                    .callable_return_type_ref(callee)
+                    .map(|t| type_ref_base_name(&t))
+                    .or_else(|| self.resolve_expr_type_semantic(callee)),
             },
             Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
                 Some(type_ref_base_name(type_ref))
             }
             Expression::TypeRef(t, _) => Some(type_ref_base_name(t)),
+            Expression::Index { .. } => self
+                .expr_type_ref(expr)
+                .map(|t| type_ref_base_name(&t)),
             _ => None,
         }
     }
@@ -3349,6 +3426,159 @@ class T {
             "{:?}",
             analyzer.get_errors()
         );
+    }
+
+    #[test]
+    fn test_out_and_inout_require_assignable_lvalue() {
+        let code = r#"class T {
+    void Out(out int value) {}
+    void Inout(inout string text) {}
+    void OutObj(out T value) {}
+    void F(int n, string s, array<int> arr) {
+        Out(n);
+        Out(arr[0]);
+        Out(1);
+        Out(n + 1);
+        Inout(s);
+        Inout("literal");
+        OutObj(this);
+        OutObj(null);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        let out_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("requires a variable, field or index"))
+            .collect();
+        assert_eq!(out_errors.len(), 3, "{:?}", errors);
+        assert!(out_errors.iter().any(|e| e.contains("'out'") && e.contains("line 8")), "{:?}", errors);
+        assert!(out_errors.iter().any(|e| e.contains("line 9")), "{:?}", errors);
+        assert!(out_errors.iter().any(|e| e.contains("'inout'") && e.contains("line 11")), "{:?}", errors);
+        assert!(!out_errors.iter().any(|e| e.contains("line 6") || e.contains("line 7") || e.contains("line 10") || e.contains("line 12") || e.contains("line 13")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_generic_container_get_returns_substituted_type() {
+        let code = r#"class Item {
+    void Ping() {}
+}
+class T {
+    void F(array<Item> items, map<string, Item> lookup) {
+        items.Get(0).Ping();
+        lookup.Get("k").Ping();
+        items.Get(0).Missing();
+        lookup.Get("k").Missing();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut env = GlobalEnvironment::default();
+        env.types.extend([
+            "Item".to_string(),
+            "array".to_string(),
+            "map".to_string(),
+            "string".to_string(),
+        ]);
+        env.class_parents.insert("Item".to_string(), None);
+        env.class_parents.insert("array".to_string(), None);
+        env.class_parents.insert("map".to_string(), None);
+        env.class_members
+            .entry("Item".to_string())
+            .or_default()
+            .insert("Ping".to_string());
+        env.class_members
+            .entry("array".to_string())
+            .or_default()
+            .extend(["Get".to_string(), "Count".to_string()]);
+        env.class_members
+            .entry("map".to_string())
+            .or_default()
+            .extend(["Get".to_string(), "Count".to_string()]);
+        env.class_member_params
+            .entry("array".to_string())
+            .or_default()
+            .insert(
+                "Get".to_string(),
+                vec![crate::parser::Parameter {
+                    modifiers: Vec::new(),
+                    type_ref: TypeRef::Primitive("int".to_string()),
+                    name: "n".to_string(),
+                    name_span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                    type_span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                    default_value: None,
+                    span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                }],
+            );
+        env.class_member_params
+            .entry("map".to_string())
+            .or_default()
+            .insert(
+                "Get".to_string(),
+                vec![crate::parser::Parameter {
+                    modifiers: Vec::new(),
+                    type_ref: TypeRef::Primitive("string".to_string()),
+                    name: "key".to_string(),
+                    name_span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                    type_span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                    default_value: None,
+                    span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                }],
+            );
+        env.class_member_types
+            .entry("array".to_string())
+            .or_default()
+            .insert("Get".to_string(), TypeRef::Class("T".to_string()));
+        env.class_member_types
+            .entry("map".to_string())
+            .or_default()
+            .insert("Get".to_string(), TypeRef::Class("TValue".to_string()));
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        let missing_count = errors
+            .iter()
+            .filter(|e| e.contains("Undefined member 'Missing' on type 'Item'"))
+            .count();
+        assert_eq!(missing_count, 2, "{:?}", errors);
+        assert!(!errors.iter().any(|e| e.contains("Undefined member 'Ping'")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_generic_index_element_types_are_inferred() {
+        let code = r#"class Item {
+    void Ping() {}
+}
+class T {
+    void F(array<Item> items, map<string, Item> lookup, set<Item> unique) {
+        items[0].Ping();
+        lookup["k"].Ping();
+        unique[0].Ping();
+        items[0].Missing();
+        lookup["k"].Missing();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        let missing_count = errors
+            .iter()
+            .filter(|e| e.contains("Undefined member 'Missing' on type 'Item'"))
+            .count();
+        assert_eq!(missing_count, 2, "{:?}", errors);
+        assert!(!errors.iter().any(|e| e.contains("Undefined member 'Ping'")), "{:?}", errors);
     }
 
     #[test]

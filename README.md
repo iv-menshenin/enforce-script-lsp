@@ -381,9 +381,12 @@ The implementation follows the official Enforce Script syntax as documented in `
   defined` is a per-file scope error (the same name declared twice in one file — e.g. a global
   function overload), not a cross-file merge issue.
 - **Type checking is conservative**: assignments/arguments/returns with known primitive or
-  indexed class types are checked, but unknown/unindexed types, `auto`, generic template
-  parameters and overloaded callables are skipped to avoid false positives. Full `out`
-  lvalue/type validation and complex generic inference are not implemented yet.
+  indexed class types are checked; `out`/`inout` arguments must be assignable lvalues
+  (variables, fields, indexes, `this`/`null` are accepted). Container generic inference
+  covers `array<T>`/`set<T>` indexing and `.Get()` → `T`, `map<K,V>` indexing/`.Get()` →
+  `V`; user-defined generic class template substitution and full `out` type inference remain
+  conservative/limited. Unknown/unindexed types, `auto`, generic template parameters and
+  overloaded callables are skipped to avoid false positives.
 - **`#ifdef` alternatives**: diagnostics cover the active profile (`client`/`server` plus
   config/preload defines); arbitrary alternative define combinations require a separate
   profile/query. The index is lenient across the client/server profile pair.

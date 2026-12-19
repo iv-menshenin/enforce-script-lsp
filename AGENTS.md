@@ -91,7 +91,10 @@ enforce-script-lsp/
     `modded class`, implicit `Class` root); unknown/dynamic types are skipped
   - Conservative type checking for initializers/assignments, call arguments and `return`
     (`Incompatible parameter`, `Incompatible type`); `void` native parameters act as a
-    generic "any value" placeholder; unknown/generic/overloaded callables are skipped
+    generic "any value" placeholder; unknown/generic/overloaded callables are skipped;
+    `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
+    plus `this`/`null` accepted by Enforce), and container generic inference substitutes
+    `T`/`TKey`/`TValue` for `array<T>`/`set<T>`/`map<K,V>` index/`.Get()` results
   - Duplicate declaration diagnostics (method-scoped, including `foreach` variables)
 
 ### 4. Workspace (`src/workspace.rs`)
