@@ -118,7 +118,10 @@ parse remains syntactically valid.
 Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine limits): long
 `+` chain (>15), long `||`/`&&` chain (>8), a `&&`/`||` nested inside a string `+` expression
 (a native engine crash — a nesting trigger, distinct from chain length), ternary (forbidden),
-line break after `.` (forbidden), field/variable shadowing a built-in class name. Duplicate
+line break after `.` (forbidden), field/variable shadowing a built-in class name, and
+`ToLower()`/`ToUpper()` used as an operand of `+` (warning: they mutate the string and return
+`int`). Missing-member diagnostics include a derived-class hint when the member exists on a
+subclass (e.g. `Object.IsSetForDeletion()` → `EntityAI`). Duplicate
 variable declarations are reported by the semantic analyzer (Enforce has no block scope, and
 `foreach` loop variables are method-scoped). Each lint finding is a
 `LintIssue { message, line, is_error }`.

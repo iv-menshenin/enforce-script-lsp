@@ -211,6 +211,26 @@ fn lint_expression(
                     is_error: true,
                 });
             }
+            if operator == "+" {
+                // `string.ToLower()` / `ToUpper()` mutate the string in place and
+                // return `int`; inside a `+` chain the result becomes a number
+                // (and the receiver is silently mutated) instead of the lowercased
+                // text. This compiles silently in Enforce, so report a warning.
+                for operand in [left.as_ref(), right.as_ref()] {
+                    if let Some((method, line)) = mutating_case_call(operand) {
+                        issues.push(LintIssue {
+                            message: format!(
+                                "{}() mutates the string in place and returns int; \
+                                 do not use it in a string '+' concatenation \
+                                 (call it on a separate line)",
+                                method
+                            ),
+                            line,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
             if operator == "+" || operator == "||" || operator == "&&" {
                 // Flag only at the root of a maximal same-operator chain.
                 if parent_op != Some(operator.as_str()) {
@@ -308,6 +328,23 @@ fn is_logical_binary(expr: &Expression) -> bool {
         expr,
         Expression::Binary { operator, .. } if operator == "&&" || operator == "||"
     )
+}
+
+/// If `expr` is a direct call to `string.ToLower()`/`ToUpper()`, return the
+/// method name and its 1-based line. Those methods mutate the receiver and
+/// return `int`, so using the result inside `+` is almost always a bug.
+fn mutating_case_call(expr: &Expression) -> Option<(&str, usize)> {
+    let Expression::Call { callee, span, .. } = expr else {
+        return None;
+    };
+    let Expression::MemberAccess { member, .. } = callee.as_ref() else {
+        return None;
+    };
+    if member == "ToLower" || member == "ToUpper" {
+        Some((member.as_str(), span.start.line))
+    } else {
+        None
+    }
 }
 
 /// Flag a `.` whose next token (member) is on a later line — a real syntax error
@@ -462,5 +499,50 @@ void F()
         let code = r#"void F() { string s = "a" + "b" + "c"; }"#; // 2 '+', under threshold
         let issues = lint_code(code);
         assert!(!issues.iter().any(|i| i.message.contains("Chained '+'")));
+    }
+
+    #[test]
+    fn test_tolower_toupper_in_string_concat_is_warning() {
+        // `ToLower()`/`ToUpper()` return int and mutate the receiver; using
+        // them inside `+` must produce a warning (not an error — it compiles).
+        let code = r#"class T {
+    void F(string objType, string name) {
+        string key = "c:" + objType.ToLower() + "|" + name.ToUpper();
+    }
+}"#;
+        let issues = lint_code(code);
+        let case_warnings: Vec<_> = issues
+            .iter()
+            .filter(|i| i.message.contains("ToLower") || i.message.contains("ToUpper"))
+            .collect();
+        assert_eq!(
+            case_warnings.len(),
+            2,
+            "expected ToLower + ToUpper warnings, got: {:?}",
+            issues
+        );
+        assert!(case_warnings.iter().all(|i| !i.is_error));
+        assert!(case_warnings.iter().any(|i| i.message.contains("ToLower")));
+        assert!(case_warnings.iter().any(|i| i.message.contains("ToUpper")));
+    }
+
+    #[test]
+    fn test_tolower_toupper_outside_concat_not_flagged() {
+        let code = r#"class T {
+    void F(string s) {
+        s.ToLower();
+        s.ToUpper();
+        string copy = s;
+        int n = s.ToLower();
+    }
+}"#;
+        let issues = lint_code(code);
+        assert!(
+            !issues
+                .iter()
+                .any(|i| i.message.contains("ToLower") || i.message.contains("ToUpper")),
+            "unexpected case-method warning: {:?}",
+            issues
+        );
     }
 }

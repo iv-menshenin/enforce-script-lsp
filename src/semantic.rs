@@ -1,7 +1,7 @@
 /// Semantic analyzer for Enforce Script
 /// Performs type checking, scope resolution, and builds symbol table
 use crate::parser::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// C++ engine constants/enums that are available in vanilla scripts without a
 /// script-side declaration. The analyzer flags these as "Undefined identifier"
@@ -934,9 +934,18 @@ impl SemanticAnalyzer {
                         && self.hierarchy_complete(&type_name)
                         && !self.member_exists(&type_name, member)
                     {
+                        let hint = self
+                            .find_derived_member_owner(&type_name, member)
+                            .map(|owner| {
+                                format!(
+                                    " (exists on derived class '{}'; cast first, e.g. {}.Cast(...))",
+                                    owner, owner
+                                )
+                            })
+                            .unwrap_or_default();
                         self.errors.push(format!(
-                            "Undefined member '{}' on type '{}' at line {}",
-                            member, type_name, span.start.line
+                            "Undefined member '{}' on type '{}' at line {}{}",
+                            member, type_name, span.start.line, hint
                         ));
                     }
                 }
@@ -1062,6 +1071,55 @@ impl SemanticAnalyzer {
             }
         }
         false
+    }
+
+    /// If `member` is missing on `class`, find the nearest derived class that
+    /// has it (e.g. `Object.IsSetForDeletion()` → `EntityAI`). Used to append
+    /// an actionable cast hint to the `Undefined member` diagnostic.
+    fn find_derived_member_owner(&self, class: &str, member: &str) -> Option<String> {
+        let mut names = BTreeSet::new();
+        names.extend(self.class_hierarchy.keys().cloned());
+        names.extend(self.global_env.class_parents.keys().cloned());
+        names.extend(self.global_env.types.iter().cloned());
+        names.extend(self.global_env.class_members.keys().cloned());
+
+        let mut best: Option<(usize, String)> = None;
+        for name in names {
+            if name == class || !self.member_exists(&name, member) {
+                continue;
+            }
+            let Some(depth) = self.distance_to_ancestor(&name, class) else {
+                continue;
+            };
+            let replace = match &best {
+                Some((best_depth, best_name)) => {
+                    depth < *best_depth || (depth == *best_depth && name < *best_name)
+                }
+                None => true,
+            };
+            if replace {
+                best = Some((depth, name));
+            }
+        }
+        best.map(|(_, name)| name)
+    }
+
+    /// Number of inheritance steps from `class` up to `ancestor`, if `ancestor`
+    /// is one of its ancestors (not counting `class` itself).
+    fn distance_to_ancestor(&self, class: &str, ancestor: &str) -> Option<usize> {
+        let mut current = self.parent_of(class);
+        let mut depth = 1;
+        while let Some(c) = current {
+            if c == ancestor {
+                return Some(depth);
+            }
+            current = self.parent_of(&c);
+            depth += 1;
+            if depth > 100 {
+                break;
+            }
+        }
+        None
     }
 
     /// Type of a member on `class` or its ancestors (full `TypeRef`).
@@ -1998,6 +2056,51 @@ class Other {
         assert!(errors.iter().any(|e| e.contains("Undefined member 'IsSetForDeletion' on type 'Object'")), "{:?}", errors);
         assert!(errors.iter().any(|e| e.contains("Undefined member 'Hide' on type 'ButtonWidget'")), "{:?}", errors);
         assert!(!errors.iter().any(|e| e.contains("Undefined member 'Show'")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_undefined_member_hints_derived_class() {
+        // `Object.IsSetForDeletion()` is missing on `Object` but exists on the
+        // derived `EntityAI` — the diagnostic should suggest casting.
+        let code = r#"class T {
+    void F(Object obj) {
+        if (obj.IsSetForDeletion()) {}
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        for (name, parent) in [
+            ("Object", Some("Class")),
+            ("EntityAI", Some("Object")),
+            ("Class", None),
+        ] {
+            env.types.insert(name.to_string());
+            env.class_parents.insert(
+                name.to_string(),
+                parent.map(|p| p.to_string()),
+            );
+        }
+        env.class_members
+            .entry("EntityAI".to_string())
+            .or_default()
+            .insert("IsSetForDeletion".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            errors.iter().any(|e| {
+                e.contains("Undefined member 'IsSetForDeletion' on type 'Object'")
+                    && e.contains("exists on derived class 'EntityAI'")
+            }),
+            "{:?}",
+            errors
+        );
     }
 
     #[test]

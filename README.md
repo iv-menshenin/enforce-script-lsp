@@ -53,7 +53,9 @@ cargo run --release
   - Undefined symbol detection
   - Cross-file resolution of global symbols and inherited members
   - Type-aware member validation (`obj.MissingField` / `obj.MissingMethod()`) with
-    conservative skipping of unknown/dynamic/incomplete types
+    conservative skipping of unknown/dynamic/incomplete types; when the member exists on a
+    derived class, the diagnostic suggests casting (e.g. `Object.IsSetForDeletion()` →
+    `exists on derived class 'EntityAI'; cast first, e.g. EntityAI.Cast(...)`)
   - Conservative type checking for assignments/initializers, call arguments
     (`Incompatible parameter`), and return types (`string x = s.ToLower()` → error)
 
@@ -141,7 +143,9 @@ cargo run --release
   `undefined identifier`.
 - **Enforce-specific lint** (`lint.rs`) — long `+`/`||`/`&&` chains, a `&&`/`||` nested inside a
   string `+` expression (a native engine crash), the ternary operator, a line break after `.`,
-  and a field/variable named after a built-in class. Duplicate variable declarations
+  a field/variable named after a built-in class, and `ToLower()`/`ToUpper()` used inside a
+  string `+` concatenation (they mutate the receiver and return `int`; warning only).
+  Duplicate variable declarations
   (including `foreach` loop variables, which are method-scoped in Enforce) are reported by
   the semantic analyzer with the diagnostic placed on the duplicate declaration.
 
