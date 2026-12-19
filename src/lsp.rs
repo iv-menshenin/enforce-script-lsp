@@ -635,7 +635,15 @@ impl Backend {
                 // Body-only edits do not change GlobalEnvironment; keep the env
                 // cache valid (otherwise every debounced reindex would rebuild
                 // it for all open documents).
-                index_generation.fetch_add(1, Ordering::SeqCst);
+                let new_gen = index_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                event(
+                    "env.invalidate",
+                    serde_json::json!({
+                        "reason": "file_env_signature_changed",
+                        "changed_files": changed_count,
+                        "generation": new_gen,
+                    }),
+                );
             }
             let index_ms = ms(t);
             // Re-analyze open documents so their diagnostics reflect the new index.
@@ -669,6 +677,7 @@ impl Backend {
                     "reanalyze_docs": docs_count,
                     "reanalyze_ms": ms(t),
                     "total_ms": ms(total_start),
+                    "env_changed": env_changed,
                     "rss_mb": crate::perf_log::rss_mb(),
                 }),
             );

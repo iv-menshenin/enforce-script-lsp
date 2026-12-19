@@ -4,12 +4,13 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **16 файлов фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **17 файлов фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
-(`vector-mul-scalar-false-positive`, `duplicate-class-across-modules-and-parallel-queries`).
-Все 16 файлов учтены в таблице ниже.
+(`vector-mul-scalar-false-positive`, `duplicate-class-across-modules-and-parallel-queries`),
+затем `method-on-string-literal-not-caught`.
+Все 17 файлов учтены в таблице ниже.
 
 ## Файлы фидбэка
 
@@ -29,6 +30,7 @@
 - [2026-12-19-widget-hide-undefined-not-caught.md](2026-12-19-widget-hide-undefined-not-caught.md)
 - [2026-12-19-vector-mul-scalar-false-positive.md](2026-12-19-vector-mul-scalar-false-positive.md)
 - [2026-12-19-duplicate-class-across-modules-and-parallel-queries.md](2026-12-19-duplicate-class-across-modules-and-parallel-queries.md)
+- [2026-12-19-method-on-string-literal-not-caught.md](2026-12-19-method-on-string-literal-not-caught.md)
 
 ---
 
@@ -74,6 +76,7 @@
 | [widget-hide-undefined-not-caught](2026-12-19-widget-hide-undefined-not-caught.md) | ✅ Исправлено | `Widget`/`ButtonWidget` не имеют `Hide()`; есть `Show(bool)`. | `button.Hide()` → `Undefined member 'Hide' on type 'ButtonWidget'`, `button.Show(false)` — без ошибки. Подсказку `Show(false)` не добавляем (недоработка документации, молчаливой ошибки нет). Клиентская ветка активна в профиле `client` (по умолчанию). |
 | [vector-mul-scalar-false-positive](2026-12-19-vector-mul-scalar-false-positive.md) | ✅ Исправлено | Ложный ERROR: `pos + dir * 1.5` → `cannot assign 'float' to 'vector'`. `expr_type_ref` возвращал `float` при любом `float`-операнде, даже если второй — `vector`. | `src/semantic.rs`: `vector` в `+`/`-`/`*`/`/` даёт `vector`; числовой результат — только если оба операнда numeric; иначе консервативный `None`. Unit-тест `test_vector_scalar_arithmetic_is_not_flagged`; E2E-фикстура `pos = pos + dir * 1.5` → 0 errors в client/server. |
 | [duplicate-class-across-modules-and-parallel-queries](2026-12-19-duplicate-class-across-modules-and-parallel-queries.md) | ✅ Исправлено | В монорепо два мода с `class OSD_QuestInstance` (разные `m_Objectives`). `SymbolIndex` сливал члены одноимённых классов; из-за `HashSet<PathBuf>`/HashMap обхода порядок был случайным → иногда побеждал соседний мод (`array<OSD_Objective_Config>` вместо `array<OSD_ObjectiveData>`). | `Workspace::module_key_for` (ближайший `config.cpp`), `SymbolIndex::environment_for_uri`: при конфликте plain-классов выбирается объявление из модуля текущего файла (fallback — детерминированно по URI), члены чужих plain-дублей отфильтрованы, `modded class` добавляются; сортировка `compiled_dirs`/`read_dir`/occurences. Unit-тест `duplicate_class_prefers_same_module`; real `dayz-devaliada`: 3 последовательных + 4 параллельных запроса `OSD_QuestModule.c` → 0 errors. |
+| [method-on-string-literal-not-caught](2026-12-19-method-on-string-literal-not-caught.md) | ✅ Исправлено | `typename t = "ItemBase".ToType();` — LSP 0 errors (client/server), сервер: `Undefined function 'ItemBase.ToType'`, падение компиляции World-модуля. Вызов метода на строковом литерале (литерал воспринимается как имя типа). | `src/semantic.rs`: `Expression::Call` с `MemberAccess` на `StringLiteral` → `ERROR: Cannot call method 'ToType' on string literal "ItemBase" (undefined function 'ItemBase.ToType'; assign the string to a variable first)`. Вызов на строковой переменной не флагуется; unit-тест `test_method_call_on_string_literal_is_reported`. |
 
 ---
 

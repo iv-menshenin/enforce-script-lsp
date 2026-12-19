@@ -56,6 +56,8 @@ cargo run --release
     conservative skipping of unknown/dynamic/incomplete types; when the member exists on a
     derived class, the diagnostic suggests casting (e.g. `Object.IsSetForDeletion()` →
     `exists on derived class 'EntityAI'; cast first, e.g. EntityAI.Cast(...)`)
+  - Method calls on string literals (`"ItemBase".ToType()`) are reported as errors — Enforce
+    treats the literal as a class name in a member call; assign it to a string variable first
   - Conservative type checking for assignments/initializers, call arguments
     (`Incompatible parameter`), and return types (`string x = s.ToLower()` → error)
 

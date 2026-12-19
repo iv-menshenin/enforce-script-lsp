@@ -175,7 +175,7 @@ impl SymbolIndex {
 
         // Persistent dependency snapshot: cache only the dependency roots
         // (rarely change); project files are always parsed fresh.
-        let cache_lookup = if cache_enabled && dep_file_count > 0 {
+        let mut cache_lookup = if cache_enabled && dep_file_count > 0 {
             Some(cache::lookup_dependency_snapshot(
                 workspaces,
                 &dep_paths,
@@ -285,9 +285,12 @@ impl SymbolIndex {
             }
             stats_for_log.push(stat);
         }
-        if cache_hit && let Some(lookup) = cache_lookup.as_ref() {
-            for data in &lookup.files {
-                index.apply_file_data(data.clone());
+        if cache_hit && let Some(lookup) = cache_lookup.as_mut() {
+            // Consume the decoded dependency data instead of cloning it: on
+            // warm start this avoids duplicating ~96k symbols and cuts merge
+            // time / peak RSS.
+            for data in lookup.files.drain(..) {
+                index.apply_file_data(data);
             }
         }
         let merge_ms = ms(merge_start);
@@ -885,9 +888,11 @@ impl EnvHash {
 
 /// Hash only the parts of a file's data that can affect `GlobalEnvironment`
 /// (declarations, member/parameter types, class parents, module key). Body
-/// edits and line shifts inside methods do not change the environment. Class
-/// declaration positions are included because duplicate-class tie-breaking uses
-/// them.
+/// edits and line shifts do not change the environment. Class declaration
+/// positions are intentionally ignored: different files are separated by URI
+/// and within one file member changes are already part of the signature, so
+/// shifting a class down by adding lines above it must not invalidate the env
+/// cache.
 fn file_env_signature(data: &FileIndexData) -> u64 {
     let mut h = EnvHash::new();
     h.opt_str(&data.module);
@@ -914,10 +919,6 @@ fn file_env_signature(data: &FileIndexData) -> u64 {
             }
             h.str(&p.name);
             h.type_ref(&p.type_ref);
-        }
-        if s.kind == SymbolKind::Class {
-            h.usize(s.span.start.line);
-            h.usize(s.span.start.column);
         }
     }
     h.usize(data.class_parent_ops.len());

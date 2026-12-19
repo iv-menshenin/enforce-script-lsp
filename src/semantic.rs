@@ -922,6 +922,25 @@ impl SemanticAnalyzer {
                     self.analyze_expression(arg)?;
                 }
                 if !self.suppress_undefined {
+                    // Enforce treats `"TypeName".Method()` as a static call on
+                    // the literal (`Undefined function 'TypeName.Method'`):
+                    // the runtime compiler rejects methods on string literals.
+                    if let Expression::MemberAccess {
+                        object,
+                        member,
+                        span: member_span,
+                    } = callee.as_ref()
+                        && let Expression::StringLiteral(literal, _) = object.as_ref()
+                    {
+                        self.errors.push(format!(
+                            "Cannot call method '{}' on string literal \"{}\" (undefined function '{}.{}'; assign the string to a variable first) at line {}",
+                            member,
+                            literal,
+                            literal,
+                            member,
+                            member_span.start.line
+                        ));
+                    }
                     self.check_call_arguments(callee, arguments);
                 }
             }
@@ -2106,6 +2125,51 @@ class Other {
                     && e.contains("exists on derived class 'EntityAI'")
             }),
             "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_method_call_on_string_literal_is_reported() {
+        let code = r#"class string {
+    proto typename ToType();
+}
+class T {
+    void F() {
+        typename a = "ItemBase".ToType();
+        string s = "ItemBase";
+        typename b = s.ToType();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        env.types.insert("string".to_string());
+        env.class_parents.insert("string".to_string(), None);
+        env.class_members
+            .entry("string".to_string())
+            .or_default()
+            .insert("ToType".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            errors.iter().any(|e| {
+                e.contains("Cannot call method 'ToType' on string literal")
+                    && e.contains("ItemBase.ToType")
+            }),
+            "{:?}",
+            errors
+        );
+        assert_eq!(
+            errors.iter().filter(|e| e.contains("string literal")).count(),
+            1,
+            "only the literal call should be flagged: {:?}",
             errors
         );
     }
