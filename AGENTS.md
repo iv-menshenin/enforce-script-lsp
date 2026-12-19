@@ -105,7 +105,12 @@ enforce-script-lsp/
 ### 4. Workspace (`src/workspace.rs`)
 Discovers every `config.cpp` under the project root, parses `dir`/`files[]`/`defines[]`, and
 builds:
-- `prefix_map`: `files[]` prefix (`my_mod`) → directory of the declaring `config.cpp`.
+- `prefix_map`: `files[]` prefix (`my_mod`) → directory of the declaring `config.cpp`
+  (updated to the resolved parent for nested layouts).
+- `compiled_dirs` resolution: each root `files[]` entry is tried as an existing directory
+  relative to `config_dir.parent()` (standard `src/mods/<Mod>/config.cpp` with
+  `"<Mod>/.../4_World"`), then `config_dir`, then `root`, falling back to the legacy
+  `prefix_map[prefix] + "/" + sub` mapping for synthetic layouts.
 - `compiled_dirs`: absolute paths that actually enter compilation.
 - `dependency_roots`: extra roots (e.g. the vanilla engine scripts) indexed "lightly".
 - `defines_for(path)`: walk up to the nearest `config.cpp` (including configs found under

@@ -4,13 +4,23 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **17 файлов фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **20 файлов фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
 (`vector-mul-scalar-false-positive`, `duplicate-class-across-modules-and-parallel-queries`),
-затем `method-on-string-literal-not-caught`.
-Все 17 файлов учтены в таблице ниже.
+затем `method-on-string-literal-not-caught`; затем ещё 3 файла по итогам задачи Target
+damage/AllowedWeapon (`implementation-omits-current-file`,
+`multimod-nested-config-not-indexed`, `modded-class-module-mismatch-not-caught`).
+Все 20 файлов учтены в таблице ниже.
+
+> **Не баги инструмента (учтено в скиллах/доках):** `document-symbols`/`diagnostics` строго по
+> активному профилю (`#ifdef SERVER` без `--profile server` → пустой outline — это неверный
+> профиль); `implementation` от обычного override — реализации ниже по иерархии (все хуки искать
+> от базового объявления; у `modded class` override текущий файл теперь включается); `references`
+> на типе в сигнатуре (`string`/`PlayerBase`) возвращает использования типа (проверять `hover`
+> перед `references`). Подробные правила добавлены в
+> `botorama/.opencode/skills/lsp-{dev,research,review}/SKILL.md` и docs.
 
 ## Файлы фидбэка
 
@@ -31,6 +41,9 @@
 - [2026-12-19-vector-mul-scalar-false-positive.md](2026-12-19-vector-mul-scalar-false-positive.md)
 - [2026-12-19-duplicate-class-across-modules-and-parallel-queries.md](2026-12-19-duplicate-class-across-modules-and-parallel-queries.md)
 - [2026-12-19-method-on-string-literal-not-caught.md](2026-12-19-method-on-string-literal-not-caught.md)
+- [2026-12-19-implementation-omits-current-file.md](2026-12-19-implementation-omits-current-file.md)
+- [2026-12-19-multimod-nested-config-not-indexed.md](2026-12-19-multimod-nested-config-not-indexed.md)
+- [2026-12-19-modded-class-module-mismatch-not-caught.md](2026-12-19-modded-class-module-mismatch-not-caught.md)
 
 ---
 
@@ -57,7 +70,7 @@
 
 ---
 
-## Сводка по фидбэку (16/16 файлов учтены)
+## Сводка по фидбэку (20/20 файлов учтены)
 
 | Фидбэк | Статус | Причина / подтверждение | Что сделано / осталось |
 |---|---|---|---|
@@ -77,6 +90,9 @@
 | [vector-mul-scalar-false-positive](2026-12-19-vector-mul-scalar-false-positive.md) | ✅ Исправлено | Ложный ERROR: `pos + dir * 1.5` → `cannot assign 'float' to 'vector'`. `expr_type_ref` возвращал `float` при любом `float`-операнде, даже если второй — `vector`. | `src/semantic.rs`: `vector` в `+`/`-`/`*`/`/` даёт `vector`; числовой результат — только если оба операнда numeric; иначе консервативный `None`. Unit-тест `test_vector_scalar_arithmetic_is_not_flagged`; E2E-фикстура `pos = pos + dir * 1.5` → 0 errors в client/server. |
 | [duplicate-class-across-modules-and-parallel-queries](2026-12-19-duplicate-class-across-modules-and-parallel-queries.md) | ✅ Исправлено | В монорепо два мода с `class OSD_QuestInstance` (разные `m_Objectives`). `SymbolIndex` сливал члены одноимённых классов; из-за `HashSet<PathBuf>`/HashMap обхода порядок был случайным → иногда побеждал соседний мод (`array<OSD_Objective_Config>` вместо `array<OSD_ObjectiveData>`). | `Workspace::module_key_for` (ближайший `config.cpp`), `SymbolIndex::environment_for_uri`: при конфликте plain-классов выбирается объявление из модуля текущего файла (fallback — детерминированно по URI), члены чужих plain-дублей отфильтрованы, `modded class` добавляются; сортировка `compiled_dirs`/`read_dir`/occurences. Unit-тест `duplicate_class_prefers_same_module`; real `dayz-devaliada`: 3 последовательных + 4 параллельных запроса `OSD_QuestModule.c` → 0 errors. |
 | [method-on-string-literal-not-caught](2026-12-19-method-on-string-literal-not-caught.md) | ✅ Исправлено | `typename t = "ItemBase".ToType();` — LSP 0 errors (client/server), сервер: `Undefined function 'ItemBase.ToType'`, падение компиляции World-модуля. Вызов метода на строковом литерале (литерал воспринимается как имя типа). | `src/semantic.rs`: `Expression::Call` с `MemberAccess` на `StringLiteral` → `ERROR: Cannot call method 'ToType' on string literal "ItemBase" (undefined function 'ItemBase.ToType'; assign the string to a variable first)`. Вызов на строковой переменной не флагуется; unit-тест `test_method_call_on_string_literal_is_reported`. |
+| [implementation-omits-current-file](2026-12-19-implementation-omits-current-file.md) | ✅ Исправлено | `implementation` на `modded class X` override исключал декларацию под курсором (общий `exclude` для базовых declaration) → из своего файла self отсутствовал, а из ванильного — присутствовал. | `src/lsp.rs`: для `modded class` декларация больше не исключается (остальные override'ы как прежде); unit-тест `test_implementation_on_modded_class_override_includes_self`; E2E `OSD_KillHook.c:97` → 5 локаций, включая `OSD_KillHook.c:97`. |
+| [multimod-nested-config-not-indexed](2026-12-19-multimod-nested-config-not-indexed.md) | ✅ Основное исправлено | `Workspace` строил `compiled_dirs` как `prefix_map[prefix] + "/" + sub`, что ломало вложенные `config.cpp` (`src/mods/tR_Custom/config.cpp` + `files[]="tR_Custom/tR_Devaliada/4_World"`). | `src/workspace.rs`: резолв `files[]` сначала как существующего каталога относительно `config_dir.parent()` → `config_dir` → `root`, fallback на legacy prefix-map; unit-тест `test_workspace_nested_mod_config_resolves_relative_to_parent`; E2E `OSD_ObjectiveDispatch_BanditCamp.c` (server) → 0 errors/0 warnings. `references` теперь учитывает `includeDeclaration` (E2E `OnPlayerDied` → 3 locations с декларацией). Остались мелочи из файла: `lsp_query <cmd> --help` не печатает глобальные флаги (обход: `lsp_query.py --help` / флаги до подкоманды), у `symbols` нет фильтра `--scope` (обход: более точный запрос + `--limit`). |
+| [modded-class-module-mismatch-not-caught](2026-12-19-modded-class-module-mismatch-not-caught.md) | ✅ Исправлено | `modded class EntityAI` в `4_World`: LSP не проверял (1) движковые классы нельзя modded, (2) `modded` должен быть в том же script-модуле, что оригинал; компилятор → `Unknown type 'EntityAI'`. | `src/lsp.rs`: `modded_class_diagnostics`: ERROR `Engine class 'X' cannot be modded` для `Object/Entity/EntityAI/Man/Human/DayZPlayer/InventoryItem` + `nonModdableClasses`; ERROR `modded class 'X' is declared in module 'Game' (3_Game), but file belongs to 'World' (4_World)` (модуль по пути `1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`). Опции в extension/lsp_query; unit-тесты; скан 368 project + 768 dependency modded-файлов — 0 ложных срабатываний; фикстура → обе ошибки. |
 
 ---
 
