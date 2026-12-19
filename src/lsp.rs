@@ -323,6 +323,9 @@ pub struct Backend {
     /// Publish diagnostics for files inside dependency roots (default false:
     /// vanilla/Expansion scripts are parsed for navigation but kept quiet).
     diagnose_dependency_roots: Arc<AtomicBool>,
+    /// Engine classes that cannot be extended with `modded class` (defaults
+    /// plus `nonModdableClasses` from initializationOptions).
+    non_moddable_classes: Arc<RwLock<HashSet<String>>>,
     /// Files edited but not yet re-indexed (uri → latest text), drained by the
     /// debounced re-index task.
     dirty: Arc<DashMap<String, String>>,
@@ -359,6 +362,12 @@ impl Backend {
             lint_config: Arc::new(RwLock::new(LintConfig::default())),
             lenient_member_scope: Arc::new(AtomicBool::new(false)),
             diagnose_dependency_roots: Arc::new(AtomicBool::new(false)),
+            non_moddable_classes: Arc::new(RwLock::new(
+                DEFAULT_NON_MODDABLE_CLASSES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            )),
             dirty: Arc::new(DashMap::new()),
             reindex_gen: Arc::new(AtomicU64::new(0)),
             workspace_rebuild_gen: Arc::new(AtomicU64::new(0)),
@@ -457,6 +466,7 @@ impl Backend {
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
         let diagnose_dependency_roots = self.diagnose_dependency_roots.clone();
+        let non_moddable_classes = self.non_moddable_classes.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
@@ -501,6 +511,7 @@ impl Backend {
                     &symbol_index,
                     &lenient_member_scope,
                     &diagnose_dependency_roots,
+                    &non_moddable_classes,
                     &lint_config,
                     &documents,
                     &client,
@@ -530,6 +541,7 @@ impl Backend {
             &self.symbol_index,
             &self.lenient_member_scope,
             &self.diagnose_dependency_roots,
+            &self.non_moddable_classes,
             &self.lint_config,
             &self.documents,
             &self.client,
@@ -594,6 +606,7 @@ impl Backend {
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
         let diagnose_dependency_roots = self.diagnose_dependency_roots.clone();
+        let non_moddable_classes = self.non_moddable_classes.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
@@ -670,6 +683,7 @@ impl Backend {
                     &symbol_index,
                     &lenient_member_scope,
                     &diagnose_dependency_roots,
+                    &non_moddable_classes,
                     &lint_config,
                     &documents,
                     &client,
@@ -701,6 +715,7 @@ impl Backend {
     symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
     lenient_member_scope: &Arc<AtomicBool>,
     diagnose_dependency_roots: &Arc<AtomicBool>,
+    non_moddable_classes: &Arc<RwLock<HashSet<String>>>,
     lint_config: &Arc<RwLock<LintConfig>>,
     documents: &Arc<DashMap<String, DocumentData>>,
     client: &Client,
@@ -879,6 +894,15 @@ impl Backend {
         }
     }
     let lint_ms = ms(t);
+
+    if let Some(ref prog) = program {
+        let modded_diags = {
+            let index_guard = symbol_index.read().unwrap();
+            let non_moddable = non_moddable_classes.read().unwrap();
+            modded_class_diagnostics(prog, index_guard.as_ref(), uri, &non_moddable)
+        };
+        diagnostics.extend(modded_diags);
+    }
 
     documents.insert(
         uri.to_string(),
@@ -3608,6 +3632,15 @@ impl LanguageServer for Backend {
             ),
             Ordering::Relaxed,
         );
+        {
+            let mut set = self.non_moddable_classes.write().unwrap();
+            set.clear();
+            set.extend(DEFAULT_NON_MODDABLE_CLASSES.iter().map(|s| (*s).to_string()));
+            set.extend(extract_named_string_array(
+                &params.initialization_options,
+                "nonModdableClasses",
+            ));
+        }
         *self.lint_config.write().unwrap() =
             extract_lint_config(&params.initialization_options);
 
@@ -4601,6 +4634,132 @@ fn missing_semicolon_edit(text: &str, line: u32) -> Option<TextEdit> {
     })
 }
 
+pub(crate) const DEFAULT_NON_MODDABLE_CLASSES: &[&str] = &[
+    "Object",
+    "Entity",
+    "EntityAI",
+    "Man",
+    "Human",
+    "DayZPlayer",
+    "InventoryItem",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptModule {
+    Core,
+    GameLib,
+    Game,
+    World,
+    Mission,
+}
+
+impl ScriptModule {
+    fn label(self) -> &'static str {
+        match self {
+            ScriptModule::Core => "Core",
+            ScriptModule::GameLib => "GameLib",
+            ScriptModule::Game => "Game",
+            ScriptModule::World => "World",
+            ScriptModule::Mission => "Mission",
+        }
+    }
+
+    fn dir(self) -> &'static str {
+        match self {
+            ScriptModule::Core => "1_Core",
+            ScriptModule::GameLib => "2_GameLib",
+            ScriptModule::Game => "3_Game",
+            ScriptModule::World => "4_World",
+            ScriptModule::Mission => "5_Mission",
+        }
+    }
+}
+
+/// Derive the Enforce script module from a file path segment
+/// (`1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`, case-insensitive).
+/// Uses the deepest matching segment; returns `None` for non-standard paths.
+fn script_module_from_path(path: &std::path::Path) -> Option<ScriptModule> {
+    let mut module = None;
+    for component in path.components() {
+        let Some(text) = component.as_os_str().to_str() else {
+            continue;
+        };
+        module = match text.to_ascii_lowercase().as_str() {
+            "1_core" => Some(ScriptModule::Core),
+            "2_gamelib" => Some(ScriptModule::GameLib),
+            "3_game" => Some(ScriptModule::Game),
+            "4_world" => Some(ScriptModule::World),
+            "5_mission" => Some(ScriptModule::Mission),
+            _ => module,
+        };
+    }
+    module
+}
+
+fn script_module_from_uri(uri: &str) -> Option<ScriptModule> {
+    let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+    script_module_from_path(&path)
+}
+
+/// Validate `modded class` declarations:
+/// 1. Engine classes can never be modded.
+/// 2. The modded class must live in the same script module (Game/World/Mission)
+///    as the original class declaration, otherwise Enfusion reports
+///    `Unknown type 'X'` when compiling that module.
+fn modded_class_diagnostics(
+    program: &Program,
+    index: Option<&SymbolIndex>,
+    uri: &str,
+    non_moddable: &HashSet<String>,
+) -> Vec<Diagnostic> {
+    let current_module = script_module_from_uri(uri);
+    let mut diagnostics = Vec::new();
+    for decl in &program.declarations {
+        let Declaration::Class(class) = decl else {
+            continue;
+        };
+        if !class.modifiers.iter().any(|m| m == "modded") {
+            continue;
+        }
+        let line = class.span.start.line;
+        if non_moddable.contains(&class.name) {
+            diagnostics.push(create_diagnostic(
+                format!(
+                    "Engine class '{}' cannot be modded at line {}",
+                    class.name, line
+                ),
+                DiagnosticSeverity::ERROR,
+            ));
+            continue;
+        }
+        let (Some(index), Some(current)) = (index, current_module) else {
+            continue;
+        };
+        let declaration_modules: Vec<ScriptModule> = index
+            .lookup(&class.name)
+            .iter()
+            .filter(|occ| occ.symbol.kind == SymbolKind::Class && !is_modded(&occ.symbol))
+            .filter_map(|occ| script_module_from_uri(&occ.uri))
+            .collect();
+        if !declaration_modules.is_empty() && !declaration_modules.contains(&current) {
+            let declared = declaration_modules[0];
+            diagnostics.push(create_diagnostic(
+                format!(
+                    "modded class '{}' is declared in module '{}' ({}), but file belongs to '{}' ({}) at line {}",
+                    class.name,
+                    declared.label(),
+                    declared.dir(),
+                    current.label(),
+                    current.dir(),
+                    line
+                ),
+                DiagnosticSeverity::ERROR,
+            ));
+        }
+    }
+    diagnostics
+}
+
 fn lsp_position(start: &crate::parser::Position) -> Position {
     Position::new(
         start.line.saturating_sub(1) as u32,
@@ -5466,6 +5625,64 @@ class Test {
         assert!(err.contains("global scope"), "{err}");
         // Global class Foo -> Baz: allowed.
         assert!(try_rename("Foo", "Baz").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_modded_class_module_mismatch_and_engine_class() {
+        let mut index = SymbolIndex::default();
+        let empty: HashSet<String> = HashSet::new();
+        index.index_text_with_options(
+            "file:///vanilla/3_game/entities/entityai.c",
+            "class EntityAI extends Entity {}",
+            &empty,
+            false,
+            None,
+        );
+        index.index_text_with_options(
+            "file:///vanilla/3_game/dayzgame.c",
+            "class DayZGame {}",
+            &empty,
+            false,
+            None,
+        );
+        index.index_text_with_options(
+            "file:///vanilla/4_world/itembase.c",
+            "class ItemBase {}",
+            &empty,
+            false,
+            None,
+        );
+        let code = "modded class EntityAI {}\nmodded class ItemBase {}\nmodded class DayZGame {}\n";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let non_moddable: HashSet<String> = DEFAULT_NON_MODDABLE_CLASSES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let diags = modded_class_diagnostics(
+            &program,
+            Some(&index),
+            "file:///mod/4_World/A.c",
+            &non_moddable,
+        );
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(diags.len(), 2, "{:?}", messages);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Engine class 'EntityAI' cannot be modded")),
+            "{:?}",
+            messages
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("modded class 'DayZGame' is declared in module 'Game' (3_Game)")
+                && m.contains("file belongs to 'World' (4_World)")),
+            "{:?}",
+            messages
+        );
+        assert!(!messages.iter().any(|m| m.contains("ItemBase")), "{:?}", messages);
     }
 
     #[test]

@@ -90,7 +90,7 @@
         },
         "enforceScriptLsp.lintMaxLogical": {
           "type": "number",
-          "default": 8,
+          "default": 15,
           "description": "Maximum '||'/'&&' operators in one expression."
         },
         "enforceScriptLsp.indexDependencyUsages": {
@@ -102,6 +102,14 @@
           "type": "boolean",
           "default": true,
           "description": "Use the persistent dependency-index snapshot cache (XDG_CACHE_HOME/enforce-script-lsp or ~/.cache/enforce-script-lsp). Disable to always rebuild from scratch."
+        },
+        "enforceScriptLsp.nonModdableClasses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional engine class names that cannot be extended with modded class (merged with the built-in list: Object, Entity, EntityAI, Man, Human, DayZPlayer, InventoryItem)."
         }
       }
     },

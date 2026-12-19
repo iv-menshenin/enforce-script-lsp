@@ -337,6 +337,7 @@ def initialize_session(
     index_dependency_usages=False,
     cache_enabled=True,
     diagnose_dependency_roots=False,
+    non_moddable_classes=None,
 ):
     send(
         p,
@@ -356,6 +357,7 @@ def initialize_session(
                     "indexDependencyUsages": index_dependency_usages,
                     "cacheEnabled": cache_enabled,
                     "diagnoseDependencyRoots": diagnose_dependency_roots,
+                    "nonModdableClasses": list(non_moddable_classes or []),
                     **(lint_config or {}),
                 },
             },
@@ -383,6 +385,7 @@ def open_file(
     index_dependency_usages=False,
     cache_enabled=True,
     diagnose_dependency_roots=False,
+    non_moddable_classes=None,
 ):
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
@@ -400,6 +403,7 @@ def open_file(
         index_dependency_usages,
         cache_enabled,
         diagnose_dependency_roots,
+        non_moddable_classes,
     )
     send(
         p,
@@ -1039,6 +1043,9 @@ def main():
     diagnose_dependency_roots = bool(
         settings.get("enforceScriptLsp.diagnoseDependencyRoots", False)
     ) or getattr(args, "diagnose_dependency_roots", False)
+    non_moddable_classes = _name_list(
+        settings.get("enforceScriptLsp.nonModdableClasses")
+    ) or []
 
     p, q = start()
     if target is None:
@@ -1055,6 +1062,7 @@ def main():
             index_dependency_usages=index_dep_usages,
             cache_enabled=cache_enabled,
             diagnose_dependency_roots=diagnose_dependency_roots,
+            non_moddable_classes=non_moddable_classes,
         )
         cmd_symbols(p, q, args.query, args.limit)
     else:
@@ -1072,6 +1080,7 @@ def main():
             index_dependency_usages=index_dep_usages,
             cache_enabled=cache_enabled,
             diagnose_dependency_roots=diagnose_dependency_roots,
+            non_moddable_classes=non_moddable_classes,
         )
 
         if args.cmd == "diagnostics":

@@ -95,6 +95,11 @@ enforce-script-lsp/
     `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
     plus `this`/`null` accepted by Enforce), and container generic inference substitutes
     `T`/`TKey`/`TValue` for `array<T>`/`set<T>`/`map<K,V>` index/`.Get()` results
+  - `modded class` checks (`modded_class_diagnostics` in `lsp.rs`): engine classes
+    (`DEFAULT_NON_MODDABLE_CLASSES` + `nonModdableClasses`) → ERROR `Engine class 'X' cannot be modded`;
+    script module inferred from path segment (`1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`)
+    and compared with non-modded class declaration module → ERROR `modded class 'X' is declared in module ...`
+    (module mismatch causes compiler `Unknown type 'X'`)
   - Duplicate declaration diagnostics (method-scoped, including `foreach` variables)
 
 ### 4. Workspace (`src/workspace.rs`)
@@ -341,9 +346,10 @@ cargo check
 - Config is read from `initializationOptions` in `initialize` (`dependencyRoots`,
   `defaultDefines`, `serverDefines`, `clientDefines`, `activeProfile`, `lintMaxConcat`,
   `lintMaxLogical`, `lenientMemberScope`, `indexDependencyUsages`, `cacheEnabled`,
-  `diagnoseDependencyRoots`). `diagnoseDependencyRoots` defaults to `false`: dependency-root
-  files are analyzed/indexed for navigation but their diagnostics are cleared before publish
-  unless explicitly enabled.
+  `diagnoseDependencyRoots`, `nonModdableClasses`). `diagnoseDependencyRoots` defaults to
+  `false`: dependency-root files are analyzed/indexed for navigation but their diagnostics are
+  cleared before publish unless explicitly enabled. `nonModdableClasses` extends the built-in
+  engine-class list (`DEFAULT_NON_MODDABLE_CLASSES`).
 - Type checks/member validation are intentionally conservative: skip unknown types, `auto`,
   generic template parameters and overloaded callables to avoid false positives.
 - The parser is validated against real-world DayZ codebases; new syntax must not regress

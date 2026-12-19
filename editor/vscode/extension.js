@@ -25,6 +25,7 @@ async function activate(context) {
     const lintMaxLogical = config.get('lintMaxLogical');
     const indexDependencyUsages = config.get('indexDependencyUsages') || false;
     const cacheEnabled = config.get('cacheEnabled') ?? true;
+    const nonModdableClasses = config.get('nonModdableClasses') || [];
 
     const initializationOptions = {
         dependencyRoots,
@@ -34,6 +35,7 @@ async function activate(context) {
         activeProfile,
         indexDependencyUsages,
         cacheEnabled,
+        nonModdableClasses,
     };
     if (typeof lintMaxConcat === 'number') initializationOptions.lintMaxConcat = lintMaxConcat;
     if (typeof lintMaxLogical === 'number') initializationOptions.lintMaxLogical = lintMaxLogical;

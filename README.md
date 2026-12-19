@@ -60,6 +60,10 @@ cargo run --release
     treats the literal as a class name in a member call; assign it to a string variable first
   - Conservative type checking for assignments/initializers, call arguments
     (`Incompatible parameter`), and return types (`string x = s.ToLower()` → error)
+  - `modded class` rules: engine classes (`Object`, `Entity`, `EntityAI`, `Man`, `Human`,
+    `DayZPlayer`, `InventoryItem`) cannot be modded (ERROR), and a `modded class X` must live in
+    the same script module (`3_Game`/`4_World`/`5_Mission`) as the original `class X` (ERROR);
+    extra engine class names via `nonModdableClasses`
 
 - **Diagnostics** - Real-time error and warning detection with accurate positions
   - Syntax errors from parser with line/column information
@@ -262,6 +266,7 @@ In `opencode.jsonc`:
 | `indexDependencyUsages` | `boolean` | `false` | Collect identifier usages (find-references) inside dependency roots (vanilla/Expansion/COT/CF). Off by default: cuts ~800k usages to ~55k (faster startup, ~35% less memory); project usages and references to vanilla symbols from project files still work. Set `true` for the old behaviour (find-references will also list dependency-file occurrences). |
 | `cacheEnabled` | `boolean` | `true` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache/enforce-script-lsp`). Disable via this option or env `ENFORCE_LSP_CACHE=0`. |
 | `diagnoseDependencyRoots` | `boolean` | `false` | Publish parser/semantic/lint diagnostics for files under `dependencyRoots` (vanilla/Expansion/COT/CF). Off by default: those files are still parsed/indexed for hover/goto/completion, but kept quiet because engine code uses C++-only members and ASI style. Set `true` (or CLI `--diagnose-dependency-roots`) when debugging dependency sources. |
+| `nonModdableClasses` | `string[]` | `[]` | Additional engine class names that cannot be extended with `modded class` (merged with built-in `Object`, `Entity`, `EntityAI`, `Man`, `Human`, `DayZPlayer`, `InventoryItem`). |
 
 The project root is taken from the LSP `rootUri` (the opened folder) or the first
 `workspaceFolders` entry — no configuration needed for a single mod.
