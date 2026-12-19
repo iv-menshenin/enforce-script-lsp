@@ -171,14 +171,19 @@ cargo run --release
 
 ### 🚧 Partially Implemented
 
-- **Member completion after `.`** — resolves `obj.`/`this.`/`super.` and call chains
-  (`GetGame().GetCallQueue().`) to the type's members (including inherited ones), but does
-  not yet resolve primitive members (`vector.Zero`) or template element types (`arr[i].`).
+- **Member completion after `.`** — resolves `obj.`/`this.`/`super.`, call chains
+  (`GetGame().GetCallQueue().`), template element types (`arr[i].`, `map[k].` → value type),
+  literals (`"abc".`), and primitive/static members via indexed engine classes (`vector.Zero`);
+  generic typedef aliases of containers are not unwrapped yet.
 
 Stubs (registered but not implemented yet):
 
 - **Code Actions** - Quick fixes and refactorings
-- **Inlay Hints** - Inline type/parameter hints
+
+Implemented (previously stubs):
+
+- **Inlay Hints** — parameter-name hints at call sites (including `out`/`inout`/`ref`
+  modifiers) and inferred type hints for `auto` local variables.
 
 ## Building
 
@@ -386,7 +391,8 @@ The implementation follows the official Enforce Script syntax as documented in `
   duplicate names; semantic checks such as `scriptclass` class existence, `ScriptParamsClass`
   vs `reference` fields, `layout` template path resolution and `FindAnyWidget`/`CreateWidgets`
   cross-file checks are planned for a later step.
-- **Rename limitations** — no pre-check for a name collision in the target scope; rename is
+- **Rename limitations** — rename is refused for a new name that already exists in the target
+  scope (local method scope, class hierarchy/derived classes, or global scope); rename is
   refused for symbols declared in dependency roots; declarations in the inactive `#ifdef`
   branch are not in the open document AST (switch `activeProfile`/`--profile` first).
 - **Persistent index cache** — dependency roots (vanilla/Expansion/COT/CF, ~5.4k files) are

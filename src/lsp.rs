@@ -15,7 +15,8 @@ use crate::index::{IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole};
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms};
 use crate::parser::{
-    type_ref_base_name, Class, Declaration, Expression, Parser, Program, Span, Statement, TypeRef,
+    type_ref_base_name, type_ref_display, Class, Declaration, Expression, Parameter, Parser,
+    Program, Span, Statement, TypeRef,
 };
 use crate::semantic::{GlobalEnvironment, SemanticAnalyzer, Symbol, SymbolKind, SymbolTable};
 use crate::workspace::Workspace;
@@ -1983,15 +1984,23 @@ fn is_enum_type(name: &str, index: &SymbolIndex) -> bool {
         .any(|occ| occ.symbol.kind == SymbolKind::Enum)
 }
 
-/// Resolve the type name of a member-access object (a local/field/parameter with
-/// a class type, or a class/enum name used for static access).
-fn resolve_type_name(
+fn is_primitive_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "int" | "float" | "bool" | "string" | "vector" | "void" | "typename" | "func"
+    )
+}
+
+/// Resolve the full `TypeRef` of an identifier: a local/field/parameter (with
+/// its declared type, preserving template arguments), a class/enum/enum name,
+/// or an inherited field from an ancestor class.
+fn resolve_identifier_type_ref(
     object: &str,
     doc: &DocumentData,
     index: &SymbolIndex,
     enclosing: Option<&str>,
-) -> Option<String> {
-    // 1. Object is a field/variable/parameter → its declared type.
+) -> Option<TypeRef> {
+    // 1. Local variable / parameter / field declared in this document.
     if let Some(st) = &doc.symbol_table {
         for s in st.get_all_symbols() {
             if s.name == object
@@ -2002,8 +2011,12 @@ fn resolve_type_name(
                 && let Some(t) = &s.type_ref
             {
                 let name = type_ref_base_name(t);
-                if is_class_type(&name, index) {
-                    return Some(name);
+                if is_class_type(&name, index)
+                    || is_enum_type(&name, index)
+                    || is_primitive_type_name(&name)
+                    || matches!(t, TypeRef::Template(..) | TypeRef::Array(..))
+                {
+                    return Some(t.clone());
                 }
             }
         }
@@ -2011,11 +2024,11 @@ fn resolve_type_name(
 
     // 2. Object is a class or enum name (static member access).
     if is_class_type(object, index) || is_enum_type(object, index) {
-        return Some(object.to_string());
+        return Some(TypeRef::Class(object.to_string()));
     }
 
-    // 3. Object is a field/variable/parameter inherited from an ancestor class
-    //    (declared in another file, so absent from this document's symbol table).
+    // 3. Field/variable/parameter inherited from an ancestor class (declared in
+    //    another file, so absent from this document's symbol table).
     if let Some(class) = enclosing {
         for ancestor in ancestry_chain(class, index) {
             if let Some(occ) = index.lookup(object).iter().find(|occ| {
@@ -2026,8 +2039,12 @@ fn resolve_type_name(
             }) && let Some(t) = &occ.symbol.type_ref
             {
                 let name = type_ref_base_name(t);
-                if is_class_type(&name, index) || is_enum_type(&name, index) {
-                    return Some(name);
+                if is_class_type(&name, index)
+                    || is_enum_type(&name, index)
+                    || is_primitive_type_name(&name)
+                    || matches!(t, TypeRef::Template(..) | TypeRef::Array(..))
+                {
+                    return Some(t.clone());
                 }
             }
         }
@@ -2036,15 +2053,15 @@ fn resolve_type_name(
     None
 }
 
-/// Resolve the return type of a callable (`GetGame()` or a method in the
+/// Resolve the return `TypeRef` of a callable (`GetGame()` or a method in the
 /// enclosing class). Used for chained expressions like
 /// `GetGame().GetCallQueue(...).CallLater(...)`.
-fn resolve_callable_return_type(
+fn resolve_callable_return_type_ref(
     name: &str,
     doc: &DocumentData,
     index: &SymbolIndex,
     enclosing: Option<&str>,
-) -> Option<String> {
+) -> Option<TypeRef> {
     if let Some(st) = &doc.symbol_table {
         for s in st.get_all_symbols() {
             if s.name != name || !matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
@@ -2055,7 +2072,7 @@ fn resolve_callable_return_type(
                 && (s.parent.is_none() || s.parent.as_deref() == enclosing);
             if is_global_function || matches_enclosing {
                 if let Some(t) = &s.type_ref {
-                    return Some(type_ref_base_name(t));
+                    return Some(t.clone());
                 }
             }
         }
@@ -2067,7 +2084,7 @@ fn resolve_callable_return_type(
         .find(|m| m.symbol.kind == SymbolKind::Function && m.symbol.parent.is_none())
         && let Some(t) = &occ.symbol.type_ref
     {
-        return Some(type_ref_base_name(t));
+        return Some(t.clone());
     }
     if let Some(enclosing_class) = enclosing {
         for ancestor in ancestry_chain(enclosing_class, index) {
@@ -2076,52 +2093,151 @@ fn resolve_callable_return_type(
                     && m.symbol.parent.as_deref() == Some(ancestor.as_str())
             }) && let Some(t) = &occ.symbol.type_ref
             {
-                return Some(type_ref_base_name(t));
+                return Some(t.clone());
             }
         }
     }
     None
 }
 
-/// Resolve the type name of an arbitrary expression (identifier, member access,
-/// call, cast, `this`/`super`). Powers `obj.method().member` by resolving the
-/// object's type recursively through method calls and member accesses.
+/// Resolve the declared `TypeRef` of a member (field/method return/enum
+/// variant) in the document symbol table or cross-file index.
+fn resolve_member_type_ref(
+    class_name: &str,
+    member: &str,
+    doc: &DocumentData,
+    index: &SymbolIndex,
+) -> Option<TypeRef> {
+    if let Some(st) = &doc.symbol_table {
+        if let Some(sym) = st.lookup_in_class(class_name, member)
+            && let Some(t) = &sym.type_ref
+        {
+            return Some(t.clone());
+        }
+        if let Some(sym) = st.lookup_in_class(class_name, &format!("{}.{}", class_name, member))
+            && let Some(t) = &sym.type_ref
+        {
+            return Some(t.clone());
+        }
+    }
+    find_member_in_hierarchy(class_name, member, index)
+        .and_then(|occ| occ.symbol.type_ref.clone())
+}
+
+/// Element type of one index operation: `array<T>[i]` → `T`, `map<K,V>[k]` →
+/// `V`, `set<T>` → `T`, C-style `T[N]` → `T`.
+fn element_type_ref(ty: &TypeRef) -> Option<TypeRef> {
+    match ty {
+        TypeRef::Template(name, args) if name == "array" || name == "set" => {
+            args.first().cloned()
+        }
+        TypeRef::Template(name, args) if name == "map" => {
+            args.get(1).cloned().or_else(|| args.first().cloned())
+        }
+        TypeRef::Array(inner, _) => Some((**inner).clone()),
+        _ => None,
+    }
+}
+
+/// Resolve the full `TypeRef` of an arbitrary expression (identifier, member
+/// access, call, cast, index, literals, `this`/`super`). Preserves template
+/// arguments so `array<Foo>[i]` resolves to `Foo`.
+fn resolve_expr_type_ref(
+    expr: &Expression,
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    enclosing: Option<&str>,
+) -> Option<TypeRef> {
+    match expr {
+        Expression::Identifier(name, _) => {
+            resolve_identifier_type_ref(name, doc, index, enclosing)
+        }
+        Expression::StringLiteral(_, _) => Some(TypeRef::Primitive("string".to_string())),
+        Expression::IntLiteral(_, _) => Some(TypeRef::Primitive("int".to_string())),
+        Expression::FloatLiteral(_, _) => Some(TypeRef::Primitive("float".to_string())),
+        Expression::BoolLiteral(_, _) => Some(TypeRef::Primitive("bool".to_string())),
+        Expression::VectorLiteral(_, _) => Some(TypeRef::Primitive("vector".to_string())),
+        Expression::This(_) => enclosing.map(|c| TypeRef::Class(c.to_string())),
+        Expression::Super(_) => {
+            // In a `modded class X`, `super` refers to the origin `class X` (which
+            // the modded declaration merges with); in a plain class it's the parent.
+            if enclosing.is_some_and(|c| is_modded_class_doc(c, doc)) {
+                enclosing.map(|c| TypeRef::Class(c.to_string()))
+            } else {
+                enclosing
+                    .and_then(|c| index.class_parents.get(c).cloned().flatten())
+                    .map(TypeRef::Class)
+            }
+        }
+        Expression::MemberAccess { object, member, .. } => {
+            let obj_type = resolve_expr_type_ref(object, doc, index, enclosing)?;
+            let base = type_ref_base_name(&obj_type);
+            resolve_member_type_ref(&base, member, doc, index)
+        }
+        Expression::Call { callee, .. } => match callee.as_ref() {
+            Expression::Identifier(name, _) => {
+                resolve_callable_return_type_ref(name, doc, index, enclosing)
+                    .or_else(|| resolve_expr_type_ref(callee, doc, index, enclosing))
+            }
+            _ => resolve_expr_type_ref(callee, doc, index, enclosing),
+        },
+        Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
+            Some(type_ref.clone())
+        }
+        Expression::TypeRef(t, _) => Some(t.clone()),
+        Expression::Index { object, .. } => {
+            let obj_type = resolve_expr_type_ref(object, doc, index, enclosing)?;
+            element_type_ref(&obj_type)
+        }
+        Expression::Ternary {
+            then_expr, else_expr, ..
+        } => resolve_expr_type_ref(then_expr, doc, index, enclosing)
+            .or_else(|| resolve_expr_type_ref(else_expr, doc, index, enclosing)),
+        Expression::Binary {
+            left,
+            operator,
+            right,
+            ..
+        } => {
+            let l = resolve_expr_type_ref(left, doc, index, enclosing);
+            let r = resolve_expr_type_ref(right, doc, index, enclosing);
+            match operator.as_str() {
+                "+" => {
+                    let ln = l.as_ref().map(type_ref_base_name);
+                    let rn = r.as_ref().map(type_ref_base_name);
+                    if ln.as_deref() == Some("string") || rn.as_deref() == Some("string") {
+                        Some(TypeRef::Primitive("string".to_string()))
+                    } else if ln.as_deref() == Some("vector") || rn.as_deref() == Some("vector") {
+                        Some(TypeRef::Primitive("vector".to_string()))
+                    } else {
+                        l.or(r)
+                    }
+                }
+                "-" | "*" | "/" => {
+                    if l.as_ref().map(type_ref_base_name).as_deref() == Some("vector")
+                        || r.as_ref().map(type_ref_base_name).as_deref() == Some("vector")
+                    {
+                        Some(TypeRef::Primitive("vector".to_string()))
+                    } else {
+                        l.or(r)
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Base-name wrapper around `resolve_expr_type_ref` (kept for hover/goto/
+/// implementation callers that only need a class/enum name).
 fn resolve_expr_type(
     expr: &Expression,
     doc: &DocumentData,
     index: &SymbolIndex,
     enclosing: Option<&str>,
 ) -> Option<String> {
-    match expr {
-        Expression::Identifier(name, _) => resolve_type_name(name, doc, index, enclosing),
-        Expression::This(_) => enclosing.map(str::to_string),
-        Expression::Super(_) => {
-            // In a `modded class X`, `super` refers to the origin `class X` (which
-            // the modded declaration merges with); in a plain class it's the parent.
-            if enclosing.is_some_and(|c| is_modded_class_doc(c, doc)) {
-                enclosing.map(str::to_string)
-            } else {
-                enclosing.and_then(|c| index.class_parents.get(c).cloned().flatten())
-            }
-        }
-        Expression::MemberAccess { object, member, .. } => {
-            let obj_type = resolve_expr_type(object, doc, index, enclosing)?;
-            let occ = find_member_in_hierarchy(&obj_type, member, index)?;
-            occ.symbol.type_ref.as_ref().map(type_ref_base_name)
-        }
-        Expression::Call { callee, .. } => match callee.as_ref() {
-            Expression::Identifier(name, _) => {
-                resolve_callable_return_type(name, doc, index, enclosing)
-                    .or_else(|| resolve_expr_type(callee, doc, index, enclosing))
-            }
-            _ => resolve_expr_type(callee, doc, index, enclosing),
-        },
-        Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
-            Some(type_ref_base_name(type_ref))
-        }
-        Expression::TypeRef(t, _) => Some(type_ref_base_name(t)),
-        _ => None,
-    }
+    resolve_expr_type_ref(expr, doc, index, enclosing).map(|t| type_ref_base_name(&t))
 }
 
 /// Build the inheritance chain `[class, parent, grandparent, …]`, guarding
@@ -3151,6 +3267,92 @@ fn read_document_text(
 /// Build a scope-aware `WorkspaceEdit` for renaming the symbol at `position`.
 /// Returns `Err(message)` for an invalid operation; `Ok(None)` when nothing
 /// renameable is under the cursor.
+/// Refuse a rename that would collide with an existing name in the target
+/// scope (local method scope, class hierarchy, or global scope).
+fn rename_collision_error(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    identity: &str,
+    new_name: &str,
+) -> Option<String> {
+    if let Some(rest) = identity.strip_prefix("l:") {
+        let prefix = rest.rsplit_once(':')?.0;
+        let new_identity = format!("l:{}:{}", prefix, new_name);
+        let in_index = !index.local_declaration_spans(&new_identity).is_empty();
+        let in_ast = doc.program.as_ref().is_some_and(|program| {
+            let mut entries = Vec::new();
+            collect_declaration_entries(program, uri, &mut entries);
+            entries.iter().any(|(ident, _, _)| ident == &new_identity)
+        });
+        if in_index || in_ast {
+            return Some(format!("Name '{}' already exists in this local scope", new_name));
+        }
+        return None;
+    }
+
+    if let Some(rest) = identity.strip_prefix("m:") {
+        let (class_name, _member) = rest.split_once(':')?;
+        let mut classes = ancestry_chain(class_name, index);
+        classes.extend(derived_classes(class_name, index));
+        classes.sort();
+        classes.dedup();
+        let in_index = index.lookup(new_name).iter().any(|occ| {
+            matches!(
+                occ.symbol.kind,
+                SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+            ) && occ
+                .symbol
+                .parent
+                .as_ref()
+                .is_some_and(|parent| classes.contains(parent))
+        }) || classes.iter().any(|class| {
+            index
+                .lookup(&format!("{}.{}", class, new_name))
+                .iter()
+                .any(|occ| occ.symbol.parent.as_deref() == Some(class.as_str()))
+        });
+        let in_doc = doc.symbol_table.as_ref().is_some_and(|table| {
+            table.get_all_symbols().iter().any(|symbol| {
+                matches!(
+                    symbol.kind,
+                    SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+                ) && symbol.name == new_name
+                    && symbol
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| classes.contains(parent))
+            })
+        });
+        if in_index || in_doc {
+            return Some(format!(
+                "Name '{}' already exists in '{}' or its hierarchy",
+                new_name, class_name
+            ));
+        }
+        return None;
+    }
+
+    if identity.starts_with("g:") {
+        let in_index = index.lookup(new_name).iter().any(|occ| {
+            occ.symbol.parent.is_none() && is_definition_kind(&occ.symbol.kind)
+        });
+        let in_ast = doc.program.as_ref().is_some_and(|program| {
+            let mut entries = Vec::new();
+            collect_declaration_entries(program, uri, &mut entries);
+            let new_identity = format!("g:{}", new_name);
+            entries.iter().any(|(ident, _, _)| ident == &new_identity)
+        });
+        if in_index || in_ast {
+            return Some(format!(
+                "Name '{}' is already declared in the global scope",
+                new_name
+            ));
+        }
+    }
+    None
+}
+
 fn build_rename_edit(
     doc: &DocumentData,
     index: &SymbolIndex,
@@ -3176,6 +3378,9 @@ fn build_rename_edit(
     }
     if current_name == new_name {
         return Ok(None);
+    }
+    if let Some(message) = rename_collision_error(doc, index, uri, &identity, new_name) {
+        return Err(message);
     }
 
     let target_module = index.preferred_module_for_uri(uri).or_else(|| {
@@ -4288,10 +4493,349 @@ impl LanguageServer for Backend {
         Ok(Some(ranges))
     }
 
-    async fn inlay_hint(&self, _params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
-        // TODO: Implement inlay hints
-        Ok(None)
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let uri = params.text_document.uri.to_string();
+        let _log = RequestLogGuard::new("inlay_hint", uri.clone());
+        let Some(doc) = self.documents.get(&uri) else {
+            return Ok(None);
+        };
+        let Some(program) = doc.program.as_ref() else {
+            return Ok(None);
+        };
+        let index_guard = self.symbol_index.read().unwrap();
+        let hints = document_inlay_hints(&doc, program, index_guard.as_ref(), params.range);
+        Ok(Some(hints))
     }
+}
+
+fn lsp_position(start: &crate::parser::Position) -> Position {
+    Position::new(
+        start.line.saturating_sub(1) as u32,
+        start.column.saturating_sub(1) as u32,
+    )
+}
+
+fn position_in_range(position: Position, range: Range) -> bool {
+    let after_start = position.line > range.start.line
+        || (position.line == range.start.line && position.character >= range.start.character);
+    let before_end = position.line < range.end.line
+        || (position.line == range.end.line && position.character <= range.end.character);
+    after_start && before_end
+}
+
+/// Resolve parameter list of a call target (identifier function/method or
+/// `object.Member(...)` through the object's static type).
+fn callable_parameters(
+    callee: &Expression,
+    doc: &DocumentData,
+    index: Option<&SymbolIndex>,
+    enclosing: Option<&str>,
+) -> Option<Vec<Parameter>> {
+    match callee {
+        Expression::Identifier(name, _) => {
+            if let Some(st) = &doc.symbol_table {
+                for s in st.get_all_symbols() {
+                    if s.name != *name
+                        || !matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                    {
+                        continue;
+                    }
+                    let is_global = s.kind == SymbolKind::Function && s.parent.is_none();
+                    let matches_enclosing = s.kind == SymbolKind::Method
+                        && (s.parent.is_none() || s.parent.as_deref() == enclosing);
+                    if (is_global || matches_enclosing) && !s.parameters.is_empty() {
+                        return Some(s.parameters.clone());
+                    }
+                }
+            }
+            let index = index?;
+            if let Some(occ) = index
+                .lookup(name)
+                .iter()
+                .find(|m| m.symbol.kind == SymbolKind::Function && m.symbol.parent.is_none())
+                && !occ.symbol.parameters.is_empty()
+            {
+                return Some(occ.symbol.parameters.clone());
+            }
+            if let Some(enclosing_class) = enclosing {
+                for ancestor in ancestry_chain(enclosing_class, index) {
+                    if let Some(occ) = index.lookup(name).iter().find(|m| {
+                        m.symbol.kind == SymbolKind::Method
+                            && m.symbol.parent.as_deref() == Some(ancestor.as_str())
+                    }) && !occ.symbol.parameters.is_empty()
+                    {
+                        return Some(occ.symbol.parameters.clone());
+                    }
+                }
+            }
+            None
+        }
+        Expression::MemberAccess { object, member, .. } => {
+            let index = index?;
+            let obj_type = resolve_expr_type(object, doc, index, enclosing)?;
+            if let Some(st) = &doc.symbol_table
+                && let Some(sym) = st.lookup_in_class(&obj_type, member)
+                && !sym.parameters.is_empty()
+            {
+                return Some(sym.parameters.clone());
+            }
+            let occ = find_member_in_hierarchy(&obj_type, member, index)?;
+            if occ.symbol.parameters.is_empty() {
+                None
+            } else {
+                Some(occ.symbol.parameters.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+struct InlayHintCollector<'a> {
+    doc: &'a DocumentData,
+    index: Option<&'a SymbolIndex>,
+    enclosing: Option<&'a str>,
+    range: Range,
+    hints: Vec<InlayHint>,
+}
+
+impl<'a> InlayHintCollector<'a> {
+    fn add_parameter_hints(&mut self, call: &Expression, callee: &Expression, arguments: &[Expression]) {
+        let _ = call;
+        if arguments.is_empty() {
+            return;
+        }
+        let Some(params) = callable_parameters(callee, self.doc, self.index, self.enclosing) else {
+            return;
+        };
+        for (arg, param) in arguments.iter().zip(params.iter()) {
+            let position = lsp_position(&arg.span().start);
+            if !position_in_range(position, self.range) {
+                continue;
+            }
+            let modifier = param
+                .modifiers
+                .iter()
+                .find(|m| matches!(m.as_str(), "out" | "inout" | "ref"));
+            let label = match modifier {
+                Some(m) => format!("{} {}:", m, param.name),
+                None => format!("{}:", param.name),
+            };
+            self.hints.push(InlayHint {
+                position,
+                label: InlayHintLabel::String(label),
+                kind: Some(InlayHintKind::PARAMETER),
+                text_edits: None,
+                tooltip: None,
+                padding_left: Some(false),
+                padding_right: Some(true),
+                data: None,
+            });
+        }
+    }
+
+    fn walk_statement(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::VariableDeclaration {
+                type_ref,
+                declarators,
+                name_spans,
+                ..
+            } => {
+                let is_auto = matches!(type_ref, TypeRef::Auto);
+                for (idx, (name, init)) in declarators.iter().enumerate() {
+                    if let Some(expr) = init {
+                        self.walk_expression(expr);
+                        if is_auto
+                            && let (Some(index), Some(span)) = (self.index, name_spans.get(idx))
+                            && let Some(ty) = resolve_expr_type_ref(expr, self.doc, index, self.enclosing)
+                        {
+                            let display = type_ref_display(&ty);
+                            if display != "auto" && display != "void" {
+                                let position = lsp_position(&span.end);
+                                if position_in_range(position, self.range) {
+                                    self.hints.push(InlayHint {
+                                        position,
+                                        label: InlayHintLabel::String(format!(": {}", display)),
+                                        kind: Some(InlayHintKind::TYPE),
+                                        text_edits: None,
+                                        tooltip: None,
+                                        padding_left: Some(true),
+                                        padding_right: Some(false),
+                                        data: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let _ = name;
+                }
+            }
+            Statement::Expression { expression, .. } => self.walk_expression(expression),
+            Statement::Block { statements, .. } => {
+                for s in statements {
+                    self.walk_statement(s);
+                }
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.walk_expression(condition);
+                self.walk_statement(then_branch);
+                if let Some(e) = else_branch {
+                    self.walk_statement(e);
+                }
+            }
+            Statement::Switch {
+                expression,
+                pre_case_statements,
+                cases,
+                ..
+            } => {
+                self.walk_expression(expression);
+                for stmt in pre_case_statements {
+                    self.walk_statement(stmt);
+                }
+                for (case_expr, case_stmts) in cases {
+                    if let Some(expr) = case_expr {
+                        self.walk_expression(expr);
+                    }
+                    for stmt in case_stmts {
+                        self.walk_statement(stmt);
+                    }
+                }
+            }
+            Statement::For {
+                initializer,
+                condition,
+                increment,
+                body,
+                ..
+            } => {
+                if let Some(init) = initializer {
+                    self.walk_statement(init);
+                }
+                if let Some(cond) = condition {
+                    self.walk_expression(cond);
+                }
+                if let Some(inc) = increment {
+                    self.walk_expression(inc);
+                }
+                self.walk_statement(body);
+            }
+            Statement::Foreach { iterable, body, .. } => {
+                self.walk_expression(iterable);
+                self.walk_statement(body);
+            }
+            Statement::While { condition, body, .. } => {
+                self.walk_expression(condition);
+                self.walk_statement(body);
+            }
+            Statement::Return { value, .. } => {
+                if let Some(expr) = value {
+                    self.walk_expression(expr);
+                }
+            }
+            Statement::Delete { expression, .. } => self.walk_expression(expression),
+            Statement::Break(_) | Statement::Continue(_) => {}
+        }
+    }
+
+    fn walk_expression(&mut self, expr: &Expression) {
+        match expr {
+            Expression::Call {
+                callee, arguments, ..
+            } => {
+                self.add_parameter_hints(expr, callee, arguments);
+                self.walk_expression(callee);
+                for arg in arguments {
+                    self.walk_expression(arg);
+                }
+            }
+            Expression::MemberAccess { object, .. } => self.walk_expression(object),
+            Expression::Binary { left, right, .. } => {
+                self.walk_expression(left);
+                self.walk_expression(right);
+            }
+            Expression::Unary { operand, .. } => self.walk_expression(operand),
+            Expression::Index { object, index, .. } => {
+                self.walk_expression(object);
+                self.walk_expression(index);
+            }
+            Expression::ArrayLiteral { elements, .. } => {
+                for e in elements {
+                    self.walk_expression(e);
+                }
+            }
+            Expression::New { arguments, .. } => {
+                for arg in arguments {
+                    self.walk_expression(arg);
+                }
+            }
+            Expression::Cast { expression, .. } => self.walk_expression(expression),
+            Expression::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.walk_expression(condition);
+                self.walk_expression(then_expr);
+                self.walk_expression(else_expr);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn document_inlay_hints(
+    doc: &DocumentData,
+    program: &Program,
+    index: Option<&SymbolIndex>,
+    range: Range,
+) -> Vec<InlayHint> {
+    let mut collector = InlayHintCollector {
+        doc,
+        index,
+        enclosing: None,
+        range,
+        hints: Vec::new(),
+    };
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Class(class) => {
+                collector.enclosing = Some(class.name.as_str());
+                for field in &class.fields {
+                    if let Some(init) = &field.initializer {
+                        collector.walk_expression(init);
+                    }
+                }
+                for method in &class.methods {
+                    if let Some(body) = &method.body {
+                        collector.walk_statement(body);
+                    }
+                }
+                collector.enclosing = None;
+            }
+            Declaration::Function(function) => {
+                if let Some(body) = &function.body {
+                    collector.walk_statement(body);
+                }
+            }
+            Declaration::Variable(var) => {
+                if let Some(init) = &var.initializer {
+                    collector.walk_expression(init);
+                }
+            }
+            _ => {}
+        }
+    }
+    collector
+        .hints
+        .sort_by_key(|h| (h.position.line, h.position.character));
+    collector.hints
 }
 
 pub async fn start_server() {
@@ -4776,6 +5320,197 @@ class Test {
             .collect();
         starts.sort();
         assert_eq!(starts, vec![(0, 6), (6, 4)]);
+    }
+
+    #[test]
+    fn test_rename_collision_precheck() {
+        let code = "class Foo\n{\n    int a;\n    int b;\n    void F(int x)\n    {\n        int y = x;\n        y = a;\n        b = y;\n    }\n}\nclass Bar\n{\n}\n";
+        let uri = "file:///test.c";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(uri, code, &HashSet::new(), true, None);
+        index.resolve_identities();
+        let doc = DocumentData {
+            text: code.to_string(),
+            program: Some(program),
+            symbol_table: Some(analyzer.get_symbol_table().clone()),
+            diagnostics: Vec::new(),
+        };
+        let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
+        documents.insert(
+            uri.to_string(),
+            DocumentData {
+                text: code.to_string(),
+                program: None,
+                symbol_table: None,
+                diagnostics: Vec::new(),
+            },
+        );
+        let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
+
+        let try_rename = |marker: &str, new_name: &str| {
+            let pos = position_of(code, marker);
+            build_rename_edit(&doc, &index, uri, pos, new_name, &documents, &workspace)
+        };
+
+        // Field a -> b (already exists in class): refused.
+        let err = try_rename("a;", "b").unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        // Field a -> c: allowed.
+        assert!(try_rename("a;", "c").unwrap().is_some());
+        // Local y -> existing parameter x: refused.
+        let err = try_rename("y = x", "x").unwrap_err();
+        assert!(err.contains("local scope"), "{err}");
+        // Local y -> z: allowed.
+        assert!(try_rename("y = x", "z").unwrap().is_some());
+        // Global class Foo -> existing class Bar: refused.
+        let err = try_rename("Foo", "Bar").unwrap_err();
+        assert!(err.contains("global scope"), "{err}");
+        // Global class Foo -> Baz: allowed.
+        assert!(try_rename("Foo", "Baz").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_inlay_hints_parameters_and_auto_types() {
+        let code = r#"class Item {}
+class Obj {
+    int Add(int a, int b) { return a + b; }
+}
+class Test {
+    void F(Obj o) {
+        int sum = o.Add(1, 2);
+        auto it = new Item;
+        Add2(sum, "x");
+    }
+    void Add2(int count, string name) {}
+}"#;
+        let (doc, index) = test_doc_and_index(code);
+        let program = doc.program.as_ref().unwrap();
+        let range = Range::new(Position::new(0, 0), Position::new(100, 0));
+        let hints = document_inlay_hints(&doc, program, Some(&index), range);
+        let labels: Vec<String> = hints
+            .iter()
+            .map(|h| match &h.label {
+                InlayHintLabel::String(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(labels.contains(&"a:".to_string()), "{:?}", labels);
+        assert!(labels.contains(&"b:".to_string()), "{:?}", labels);
+        assert!(labels.contains(&"count:".to_string()), "{:?}", labels);
+        assert!(labels.contains(&"name:".to_string()), "{:?}", labels);
+        assert!(labels.contains(&": Item".to_string()), "{:?}", labels);
+    }
+
+    #[test]
+    fn test_resolve_index_element_type_for_completion() {
+        let code = r#"class Item {
+    proto void Ping();
+}
+class Test {
+    void F(array<Item> items, map<string, Item> lookup) {
+        items[0].Ping();
+        lookup["k"].Ping();
+    }
+}"#;
+        let (doc, index) = test_doc_and_index(code);
+        let program = doc.program.as_ref().unwrap();
+
+        let pos_items = position_of(code, "items[0].Ping");
+        let pos_items = Position::new(pos_items.line, pos_items.character + "items[0].".len() as u32);
+        let (obj_items, _) = find_member_access_at(program, pos_items).unwrap();
+        assert_eq!(
+            resolve_expr_type(obj_items, &doc, &index, Some("Test")),
+            Some("Item".to_string())
+        );
+        let members = collect_members("Item", &index, &doc, "");
+        assert!(members.iter().any(|m| m.label == "Ping"), "{:?}", members);
+
+        let lookup_line = code
+            .lines()
+            .position(|l| l.contains("lookup[\"k\"].Ping()"))
+            .unwrap() as u32;
+        let lookup_col = code
+            .lines()
+            .nth(lookup_line as usize)
+            .unwrap()
+            .find("Ping")
+            .unwrap() as u32;
+        let pos_lookup = Position::new(lookup_line, lookup_col);
+        let (obj_lookup, _) = find_member_access_at(program, pos_lookup).unwrap();
+        assert_eq!(
+            resolve_expr_type(obj_lookup, &doc, &index, Some("Test")),
+            Some("Item".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolve_literal_and_primitive_static_members() {
+        let code = r#"class string {
+    proto int Length();
+}
+class vector {
+    static const vector Zero;
+}
+class Test {
+    void F() {
+        int n = "abc".Length();
+        vector v = vector.Zero;
+    }
+}"#;
+        let (doc, index) = test_doc_and_index(code);
+        let program = doc.program.as_ref().unwrap();
+
+        let literal_line = code
+            .lines()
+            .position(|l| l.contains("\"abc\".Length"))
+            .unwrap() as u32;
+        let literal_col = code
+            .lines()
+            .nth(literal_line as usize)
+            .unwrap()
+            .find("Length")
+            .unwrap() as u32;
+        let literal_pos = Position::new(literal_line, literal_col);
+        let (literal_obj, _) = find_member_access_at(program, literal_pos).unwrap();
+        assert_eq!(
+            resolve_expr_type(literal_obj, &doc, &index, Some("Test")),
+            Some("string".to_string())
+        );
+        let string_members = collect_members("string", &index, &doc, "");
+        assert!(
+            string_members.iter().any(|m| m.label == "Length"),
+            "{:?}",
+            string_members
+        );
+
+        let zero_line = code
+            .lines()
+            .position(|l| l.contains("vector.Zero"))
+            .unwrap() as u32;
+        let zero_col = code
+            .lines()
+            .nth(zero_line as usize)
+            .unwrap()
+            .find("Zero")
+            .unwrap() as u32;
+        let zero_pos = Position::new(zero_line, zero_col);
+        let (zero_obj, _) = find_member_access_at(program, zero_pos).unwrap();
+        assert_eq!(
+            resolve_expr_type(zero_obj, &doc, &index, Some("Test")),
+            Some("vector".to_string())
+        );
+        let vector_members = collect_members("vector", &index, &doc, "");
+        assert!(
+            vector_members.iter().any(|m| m.label == "Zero"),
+            "{:?}",
+            vector_members
+        );
     }
 
 }

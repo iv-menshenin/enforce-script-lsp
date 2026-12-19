@@ -11,6 +11,8 @@ Usage:
   lsp_query.py document-symbols <file> [--root DIR]
   lsp_query.py symbols <query> [--root DIR] [--limit N]
   lsp_query.py rename <file> <line> <col> <new-name> [--apply] [--root DIR]
+  lsp_query.py completion <file> <line> <col> [--root DIR]
+  lsp_query.py inlay-hints <file> [--root DIR]
 
 `line`/`col` are 1-based. Without `--root`, the workspace root is detected
 automatically from the target file: the nearest enclosing git repository root,
@@ -727,6 +729,52 @@ def cmd_rename(p, q, uri, line, col, new_name, apply=False):
         print(f"--- {total} edits (dry-run; pass --apply to write) ---")
 
 
+def cmd_completion(p, q, uri, line, col):
+    pos = {"line": line - 1, "character": col - 1}
+    res = request(
+        p,
+        q,
+        2,
+        "textDocument/completion",
+        {"textDocument": {"uri": uri}, "position": pos},
+    )
+    items = res.get("items") if isinstance(res, dict) else res
+    if not items:
+        print("(no completions)")
+        return
+    for item in items:
+        label = item.get("label", "")
+        detail = item.get("detail")
+        suffix = f"  {detail}" if detail else ""
+        print(f"{label}{suffix}")
+    print(f"--- {len(items)} completions ---")
+
+
+def cmd_inlay_hints(p, q, uri):
+    res = request(
+        p,
+        q,
+        2,
+        "textDocument/inlayHint",
+        {
+            "textDocument": {"uri": uri},
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 100000, "character": 0},
+            },
+        },
+    )
+    if not res:
+        print("(no inlay hints)")
+        return
+    for hint in res:
+        pos = hint.get("position") or {}
+        label = hint.get("label", "")
+        kind = {1: "type", 2: "param"}.get(hint.get("kind"), "hint")
+        print(f"{pos.get('line', 0) + 1}:{pos.get('character', 0) + 1} [{kind}] {label}")
+    print(f"--- {len(res)} inlay hints ---")
+
+
 def normalize_argv(argv):
     """Allow common options both before and after the subcommand."""
     value_flags = (
@@ -904,6 +952,14 @@ def main():
         help="write rename edits to disk (default: print edits only)",
     )
 
+    cp = sub.add_parser("completion", help="completion items at a position")
+    cp.add_argument("file")
+    cp.add_argument("line", type=int)
+    cp.add_argument("col", type=int)
+
+    ih = sub.add_parser("inlay-hints", help="inlay hints for a file")
+    ih.add_argument("file")
+
     args = parser.parse_args(normalize_argv(sys.argv[1:]))
 
     if args.cmd == "symbols":
@@ -988,6 +1044,10 @@ def main():
             cmd_document_symbols(p, q, uri)
         elif args.cmd == "rename":
             cmd_rename(p, q, uri, args.line, args.col, args.new_name, args.apply)
+        elif args.cmd == "completion":
+            cmd_completion(p, q, uri, args.line, args.col)
+        elif args.cmd == "inlay-hints":
+            cmd_inlay_hints(p, q, uri)
 
     p.terminate()
 

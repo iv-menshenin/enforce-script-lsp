@@ -215,7 +215,8 @@ bitwise lint.
     `enforceScriptLsp.setDefinesProfile` switching active diagnostics in a running session
   - Debounced workspace/index rebuild on `config.cpp` changes (`didChange`/watched files)
   - `workspaceFolders` fallback when `rootUri` is absent
-  - Stub implementations for: workspace-symbols, go-to-implementation, go-to-type-definition, code-actions, rename, inlay-hints
+  - Inlay hints: parameter names/modifiers at call sites and inferred types for `auto`
+  - Stub implementation remaining: code-actions
 
 ## Data flow
 
@@ -239,7 +240,9 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 ### Core Features (Implemented)
 - **Diagnostics** - Real-time error and warning detection with accurate line/column positions
 - **Completion** - IntelliSense for classes, methods, variables, and Enforce Script keywords;
-  `obj.`/`this.`/`super.` resolves the type and offers its members (fields/methods, incl. inherited)
+  `obj.`/`this.`/`super.` resolves the type and offers its members (fields/methods, incl.
+  inherited); resolves template element types (`arr[i].`, `map[k].`) and literal/primitive
+  static members (`vector.Zero`)
 - **Hover Information** - Display symbol types, kinds, and definitions with Markdown formatting
 - **Go to Definition** - Navigate to symbol definitions using symbol table lookups (cross-file)
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file (resolves a
@@ -253,9 +256,10 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Rename** (`prepareRename` + `rename`) - Scope-aware edits from `by_identity` +
   exact declaration name spans; uses parser `name_span`/`member_span`/`type_span`, expands
   method overrides in derived classes, filters duplicate-class modules, refuses
-  keywords/primitives/builtins/dependency-root symbols; edits sorted backwards per file.
-  No collision pre-check; works on declarations/usages in the active profile's AST (inactive
-  `#ifdef` declarations require switching profile).
+  keywords/primitives/builtins/dependency-root symbols and collisions in the target scope
+  (local, class hierarchy/derived, global); edits sorted backwards per file. Works on
+  declarations/usages in the active profile's AST (inactive `#ifdef` declarations require
+  switching profile).
 - **Signature Help** - Basic parameter hints for functions and methods
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes
@@ -264,7 +268,10 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 
 ### Stub Implementations (Ready for Enhancement)
 - **Code Actions** - Quick fixes for common errors and refactoring suggestions
-- **Inlay Hints** - Display inferred types and parameter names inline
+
+### Implemented Extras
+- **Inlay Hints** - Parameter names/modifiers at call sites and inferred types for `auto`
+  locals (`document_inlay_hints`, range-filtered)
 
 ## Dependencies (`Cargo.toml`)
 
