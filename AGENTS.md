@@ -219,7 +219,7 @@ bitwise lint.
   - Debounced workspace/index rebuild on `config.cpp` changes (`didChange`/watched files)
   - `workspaceFolders` fallback when `rootUri` is absent
   - Inlay hints: parameter names/modifiers at call sites and inferred types for `auto`
-  - Stub implementation remaining: code-actions
+  - Code actions: Quick Fix to insert a missing `;` for `Missing ';'` parser warnings
 
 ## Data flow
 
@@ -269,12 +269,11 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Layout diagnostics** - Validation of `.layout` GUI files: structure, widget classes,
   attributes, styles, duplicate names (VS Code associates `.layout` with the server)
 
-### Stub Implementations (Ready for Enhancement)
-- **Code Actions** - Quick fixes for common errors and refactoring suggestions
-
 ### Implemented Extras
 - **Inlay Hints** - Parameter names/modifiers at call sites and inferred types for `auto`
   locals (`document_inlay_hints`, range-filtered)
+- **Code Actions** - Quick Fix `Add missing ';'` for parser `Missing ';'` warnings
+  (`missing_semicolon_edit`; inserts `;` before trailing whitespace/comment)
 
 ## Dependencies (`Cargo.toml`)
 

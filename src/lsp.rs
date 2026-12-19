@@ -4394,9 +4394,47 @@ impl LanguageServer for Backend {
         Ok(location.map(GotoDefinitionResponse::Scalar))
     }
 
-    async fn code_action(&self, _params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
-        // TODO: Implement code actions
-        Ok(None)
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let uri = params.text_document.uri.to_string();
+        let _log = RequestLogGuard::new("code_action", uri.clone());
+        let Some(doc) = self.documents.get(&uri) else {
+            return Ok(None);
+        };
+        let mut actions: Vec<CodeActionOrCommand> = Vec::new();
+        let mut seen_lines: HashSet<u32> = HashSet::new();
+        for diag in &params.context.diagnostics {
+            if !diag.message.contains("Missing ';'") {
+                continue;
+            }
+            let line = diag.range.start.line;
+            if !seen_lines.insert(line) {
+                continue;
+            }
+            let Some(edit) = missing_semicolon_edit(&doc.text, line) else {
+                continue;
+            };
+            let mut changes = HashMap::new();
+            changes.insert(params.text_document.uri.clone(), vec![edit]);
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: "Add missing ';'".to_string(),
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![diag.clone()]),
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    document_changes: None,
+                    change_annotations: None,
+                }),
+                command: None,
+                is_preferred: Some(true),
+                disabled: None,
+                data: None,
+            }));
+        }
+        if actions.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(actions))
+        }
     }
 
     async fn prepare_rename(
@@ -4520,6 +4558,47 @@ impl LanguageServer for Backend {
         let hints = document_inlay_hints(&doc, program, index_guard.as_ref(), params.range);
         Ok(Some(hints))
     }
+}
+
+/// Build a Quick Fix insertion `;` at the end of code on `line` (0-based),
+/// before trailing whitespace/comments. Returns `None` if the line is blank or
+/// already ends with `;`.
+fn missing_semicolon_edit(text: &str, line: u32) -> Option<TextEdit> {
+    let line_text = text.lines().nth(line as usize)?;
+    let chars: Vec<char> = line_text.chars().collect();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut comment_start = None;
+    for (idx, ch) in chars.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *ch == '\\' {
+                escaped = true;
+            } else if *ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if *ch == '"' {
+            in_string = true;
+        } else if *ch == '/' && chars.get(idx + 1) == Some(&'/') {
+            comment_start = Some(idx);
+            break;
+        }
+    }
+    let mut end = comment_start.unwrap_or(chars.len());
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    if end == 0 || matches!(chars[end - 1], ';' | '{' | '}') {
+        return None;
+    }
+    let pos = Position::new(line, end as u32);
+    Some(TextEdit {
+        range: Range::new(pos, pos),
+        new_text: ";".to_string(),
+    })
 }
 
 fn lsp_position(start: &crate::parser::Position) -> Position {
@@ -5387,6 +5466,19 @@ class Test {
         assert!(err.contains("global scope"), "{err}");
         // Global class Foo -> Baz: allowed.
         assert!(try_rename("Foo", "Baz").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_missing_semicolon_quick_fix() {
+        let text = "void F()\n{\n    int x = 1 // note\n    int y = 2;\n    int z = 3   \n}\n";
+        let edit = missing_semicolon_edit(text, 2).expect("edit for line 3");
+        assert_eq!(edit.range.start, Position::new(2, 13));
+        assert_eq!(edit.range.start, edit.range.end);
+        assert_eq!(edit.new_text, ";");
+        let edit2 = missing_semicolon_edit(text, 4).expect("edit for line 5");
+        assert_eq!(edit2.range.start, Position::new(4, 13));
+        assert!(missing_semicolon_edit(text, 3).is_none());
+        assert!(missing_semicolon_edit(text, 1).is_none());
     }
 
     #[test]

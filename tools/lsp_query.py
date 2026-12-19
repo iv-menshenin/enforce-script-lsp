@@ -13,6 +13,7 @@ Usage:
   lsp_query.py rename <file> <line> <col> <new-name> [--apply] [--root DIR]
   lsp_query.py completion <file> <line> <col> [--root DIR]
   lsp_query.py inlay-hints <file> [--root DIR]
+  lsp_query.py code-action <file> <line> [--root DIR]
 
 `line`/`col` are 1-based. Without `--root`, the workspace root is detected
 automatically from the target file: the nearest enclosing git repository root,
@@ -775,6 +776,47 @@ def cmd_inlay_hints(p, q, uri):
     print(f"--- {len(res)} inlay hints ---")
 
 
+def cmd_code_action(p, q, uri, line):
+    diags = wait_diagnostics(q)
+    line_index = line - 1
+    relevant = [
+        d
+        for d in diags
+        if d["range"]["start"]["line"] <= line_index <= d["range"]["end"]["line"]
+    ]
+    res = request(
+        p,
+        q,
+        2,
+        "textDocument/codeAction",
+        {
+            "textDocument": {"uri": uri},
+            "range": {
+                "start": {"line": line_index, "character": 0},
+                "end": {"line": line_index, "character": 10000},
+            },
+            "context": {"diagnostics": relevant},
+        },
+    )
+    actions = res or []
+    if not actions:
+        print("(no code actions)")
+        return
+    for action in actions:
+        title = action.get("title", "")
+        kind = action.get("kind", "")
+        print(f"{title} [{kind}]")
+        changes = (action.get("edit") or {}).get("changes") or {}
+        for uri_key, edits in changes.items():
+            for edit in edits:
+                rng = edit["range"]
+                print(
+                    f"  {uri_key}:{rng['start']['line'] + 1}:{rng['start']['character'] + 1}"
+                    f" -> {edit.get('newText', '')!r}"
+                )
+    print(f"--- {len(actions)} actions ---")
+
+
 def normalize_argv(argv):
     """Allow common options both before and after the subcommand."""
     value_flags = (
@@ -960,6 +1002,10 @@ def main():
     ih = sub.add_parser("inlay-hints", help="inlay hints for a file")
     ih.add_argument("file")
 
+    ca = sub.add_parser("code-action", help="code actions for diagnostics on a line")
+    ca.add_argument("file")
+    ca.add_argument("line", type=int)
+
     args = parser.parse_args(normalize_argv(sys.argv[1:]))
 
     if args.cmd == "symbols":
@@ -1048,6 +1094,8 @@ def main():
             cmd_completion(p, q, uri, args.line, args.col)
         elif args.cmd == "inlay-hints":
             cmd_inlay_hints(p, q, uri)
+        elif args.cmd == "code-action":
+            cmd_code_action(p, q, uri, args.line)
 
     p.terminate()
 

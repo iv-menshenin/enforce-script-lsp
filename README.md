@@ -177,10 +177,8 @@ cargo run --release
   (`GetGame().GetCallQueue().`), template element types (`arr[i].`, `map[k].` → value type),
   literals (`"abc".`), and primitive/static members via indexed engine classes (`vector.Zero`);
   generic typedef aliases of containers are not unwrapped yet.
-
-Stubs (registered but not implemented yet):
-
-- **Code Actions** - Quick fixes and refactorings
+- **Code Actions** — Quick Fix: insert missing `;` for parser `Missing ';'` warnings
+  (`textDocument/codeAction`, kind `quickfix`); other quick fixes/refactorings are planned.
 
 Implemented (previously stubs):
 
