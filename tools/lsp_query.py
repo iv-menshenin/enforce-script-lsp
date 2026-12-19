@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Query the Enforce Script LSP for diagnostics, navigation, or references.
+"""Query the Enforce Script LSP for diagnostics, navigation, symbols, or rename.
 
 Usage:
   lsp_query.py diagnostics <file> [--root DIR]
   lsp_query.py goto <file> <line> <col> [--root DIR]
   lsp_query.py hover <file> <line> <col> [--root DIR]
   lsp_query.py references <file> <line> <col> [--root DIR]
+  lsp_query.py implementation <file> <line> <col> [--root DIR]
+  lsp_query.py type-definition <file> <line> <col> [--root DIR]
+  lsp_query.py document-symbols <file> [--root DIR]
+  lsp_query.py symbols <query> [--root DIR] [--limit N]
+  lsp_query.py rename <file> <line> <col> <new-name> [--apply] [--root DIR]
 
 `line`/`col` are 1-based. Without `--root`, the workspace root is detected
 automatically from the target file: the nearest enclosing git repository root,
 otherwise the nearest directory containing `config.cpp`, otherwise the current
-directory. Goto/hover/diagnostics therefore work for any Enforce Script project
+directory. For `symbols` (no target file) the root is detected from cwd the same
+way. Goto/hover/diagnostics therefore work for any Enforce Script project
 without a hard-coded workspace path.
 
 Workspace settings are read from `<root>/.vscode/settings.json`
@@ -30,6 +36,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 BIN = os.environ.get("ENF_LSP_BIN", "/opt/enf-lsp/enforce-script-lsp")
 VANILLA_ROOT = (
@@ -41,6 +48,34 @@ DEFAULT_DEPS = [VANILLA_ROOT, EXPANSION_ROOT]
 DEFAULT_DEFINES = ["FEATURE_NETWORK_RECONCILIATION"]
 
 SEVERITY = {1: "ERROR", 2: "WARN", 3: "INFO", 4: "HINT"}
+SYMBOL_KIND = {
+    1: "File",
+    2: "Module",
+    3: "Namespace",
+    4: "Package",
+    5: "Class",
+    6: "Method",
+    7: "Property",
+    8: "Field",
+    9: "Constructor",
+    10: "Enum",
+    11: "Interface",
+    12: "Function",
+    13: "Variable",
+    14: "Constant",
+    15: "String",
+    16: "Number",
+    17: "Boolean",
+    18: "Array",
+    19: "Object",
+    20: "Key",
+    21: "Null",
+    22: "EnumMember",
+    23: "Struct",
+    24: "Event",
+    25: "Operator",
+    26: "TypeParameter",
+}
 
 
 def strip_jsonc(text):
@@ -112,6 +147,29 @@ def resolve_root(file_path, root_arg, verbose=False):
     if verbose:
         print(f"lsp_query: root={root} (current directory fallback)", file=sys.stderr)
     return root
+
+
+def resolve_root_dir(root_arg, verbose=False):
+    """Pick the workspace root for queries without a target file (e.g. symbols)."""
+    if root_arg:
+        root = Path(root_arg).expanduser().resolve()
+        if not root.is_dir():
+            sys.exit(f"lsp_query: --root is not a directory: {root}")
+        return root
+    cwd = Path.cwd().resolve()
+    for directory in (cwd, *cwd.parents):
+        if (directory / ".git").exists():
+            if verbose:
+                print(f"lsp_query: root={directory} (git repository)", file=sys.stderr)
+            return directory
+    for directory in (cwd, *cwd.parents):
+        if (directory / "config.cpp").is_file():
+            if verbose:
+                print(f"lsp_query: root={directory} (nearest config.cpp)", file=sys.stderr)
+            return directory
+    if verbose:
+        print(f"lsp_query: root={cwd} (current directory fallback)", file=sys.stderr)
+    return cwd
 
 
 def load_settings(root):
@@ -263,11 +321,10 @@ def next_msg(q, timeout):
         return None
 
 
-def open_file(
+def initialize_session(
     p,
     q,
     root,
-    path,
     deps,
     defines,
     profile,
@@ -276,10 +333,8 @@ def open_file(
     lint_config=None,
     index_dependency_usages=False,
     cache_enabled=True,
+    diagnose_dependency_roots=False,
 ):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
-    uri = Path(path).resolve().as_uri()
     send(
         p,
         {
@@ -297,6 +352,7 @@ def open_file(
                     "clientDefines": client_defines,
                     "indexDependencyUsages": index_dependency_usages,
                     "cacheEnabled": cache_enabled,
+                    "diagnoseDependencyRoots": diagnose_dependency_roots,
                     **(lint_config or {}),
                 },
             },
@@ -305,9 +361,43 @@ def open_file(
     # Initialize response.
     next_msg(q, 10.0)
     send(p, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
-    # Wait for the (async) index build to finish, so didOpen analysis runs with
-    # the cross-file index and doesn't emit false "undefined" diagnostics.
+    # Wait for the (async) index build to finish, so analysis/requests run with
+    # the cross-file index and don't emit false "undefined" diagnostics.
     wait_index(q)
+
+
+def open_file(
+    p,
+    q,
+    root,
+    path,
+    deps,
+    defines,
+    profile,
+    server_defines,
+    client_defines,
+    lint_config=None,
+    index_dependency_usages=False,
+    cache_enabled=True,
+    diagnose_dependency_roots=False,
+):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    uri = Path(path).resolve().as_uri()
+    initialize_session(
+        p,
+        q,
+        root,
+        deps,
+        defines,
+        profile,
+        server_defines,
+        client_defines,
+        lint_config,
+        index_dependency_usages,
+        cache_enabled,
+        diagnose_dependency_roots,
+    )
     send(
         p,
         {
@@ -341,7 +431,7 @@ def wait_index(q, timeout=90.0):
     return False
 
 
-def request(p, q, msg_id, method, params, timeout=60.0):
+def request_raw(p, q, msg_id, method, params, timeout=60.0):
     send(p, {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -352,8 +442,15 @@ def request(p, q, msg_id, method, params, timeout=60.0):
             # deadline instead of giving up on the first quiet second.
             continue
         if m.get("id") == msg_id:
-            return m.get("result")
+            return m
     return None
+
+
+def request(p, q, msg_id, method, params, timeout=60.0):
+    m = request_raw(p, q, msg_id, method, params, timeout)
+    if not m:
+        return None
+    return m.get("result")
 
 
 def wait_diagnostics(q, timeout=60.0):
@@ -422,6 +519,214 @@ def cmd_references(p, q, uri, line, col):
         print("(no references found)")
 
 
+def locations_from_result(res):
+    if not res:
+        return []
+    if isinstance(res, dict):
+        if "uri" in res:
+            return [res]
+        if "targetUri" in res:
+            rng = res.get("targetSelectionRange") or res.get("targetRange")
+            return [{"uri": res["targetUri"], "range": rng}] if rng else []
+        return []
+    if isinstance(res, list):
+        out = []
+        for item in res:
+            out.extend(locations_from_result(item))
+        return out
+    return []
+
+
+def print_locations(res, empty_msg):
+    locs = locations_from_result(res)
+    if not locs:
+        print(empty_msg)
+        return
+    for loc in locs:
+        r = loc["range"]["start"]
+        print(f"{loc['uri']}:{r['line'] + 1}:{r['character'] + 1}")
+    print(f"--- {len(locs)} locations ---")
+
+
+def cmd_implementation(p, q, uri, line, col):
+    pos = {"line": line - 1, "character": col - 1}
+    res = request(p, q, 2, "textDocument/implementation",
+                  {"textDocument": {"uri": uri}, "position": pos})
+    print_locations(res, "(no implementations found)")
+
+
+def cmd_type_definition(p, q, uri, line, col):
+    pos = {"line": line - 1, "character": col - 1}
+    res = request(p, q, 3, "textDocument/typeDefinition",
+                  {"textDocument": {"uri": uri}, "position": pos})
+    print_locations(res, "(no type definition found)")
+
+
+def _print_document_symbol(sym, depth):
+    name = sym.get("name", "")
+    kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind")))
+    rng = sym.get("selectionRange") or sym.get("range")
+    where = ""
+    if rng:
+        start = rng["start"]
+        where = f"  {start['line'] + 1}:{start['character'] + 1}"
+    container = sym.get("containerName")
+    container_part = f" ({container})" if container else ""
+    print(f"{'  ' * depth}{kind} {name}{container_part}{where}")
+    for child in sym.get("children") or []:
+        _print_document_symbol(child, depth + 1)
+
+
+def cmd_document_symbols(p, q, uri):
+    res = request(p, q, 4, "textDocument/documentSymbol",
+                  {"textDocument": {"uri": uri}})
+    if not res:
+        print("(no symbols found)")
+        return
+    for sym in res:
+        _print_document_symbol(sym, 0)
+
+
+def cmd_symbols(p, q, query, limit=None):
+    res = request(p, q, 2, "workspace/symbol", {"query": query}, timeout=120.0)
+    if not res:
+        print("(no symbols found)")
+        return
+    if limit is not None and limit >= 0:
+        res = res[:limit]
+    for sym in res:
+        name = sym.get("name", "")
+        kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind")))
+        loc = sym.get("location") or {}
+        uri = loc.get("uri", "")
+        rng = loc.get("range") or {}
+        start = rng.get("start") or {}
+        line = start.get("line", -1) + 1
+        col = start.get("character", -1) + 1
+        container = sym.get("containerName")
+        container_part = f" ({container})" if container else ""
+        print(f"{kind:10} {name}{container_part}  {uri}:{line}:{col}")
+    print(f"--- {len(res)} symbols ---")
+
+
+def uri_to_path(uri):
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+    return Path(unquote(parsed.path))
+
+
+def utf16_col_to_index(line_text, col):
+    units = 0
+    for idx, ch in enumerate(line_text):
+        if units >= col:
+            return idx
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(line_text)
+
+
+def line_starts(text):
+    """Byte-independent line start offsets (keeps CRLF/LF intact)."""
+    starts = [0]
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            starts.append(idx + 1)
+    return starts
+
+
+def position_to_offset(text, pos, starts=None):
+    line = pos.get("line", 0)
+    char = pos.get("character", 0)
+    if starts is None:
+        starts = line_starts(text)
+    if line < 0 or line >= len(starts):
+        return len(text)
+    start = starts[line]
+    end = starts[line + 1] - 1 if line + 1 < len(starts) else len(text)
+    return start + utf16_col_to_index(text[start:end], char)
+
+
+def apply_workspace_edits(changes):
+    applied = 0
+    for uri, edits in changes.items():
+        path = uri_to_path(uri)
+        if not path or not path.is_file():
+            print(f"lsp_query: warning: cannot apply edits to {uri}", file=sys.stderr)
+            continue
+        # Read/write bytes so CRLF files (common in DayZ projects) keep their
+        # line endings (text-mode read_text would normalize them to LF).
+        text = path.read_bytes().decode("utf-8")
+        starts = line_starts(text)
+        ordered = sorted(
+            edits,
+            key=lambda e: (
+                e["range"]["start"]["line"],
+                e["range"]["start"]["character"],
+            ),
+            reverse=True,
+        )
+        for edit in ordered:
+            start = position_to_offset(text, edit["range"]["start"], starts)
+            end = position_to_offset(text, edit["range"]["end"], starts)
+            if end < start:
+                start, end = end, start
+            text = text[:start] + edit.get("newText", "") + text[end:]
+            applied += 1
+        path.write_bytes(text.encode("utf-8"))
+    return applied
+
+
+def cmd_rename(p, q, uri, line, col, new_name, apply=False):
+    pos = {"line": line - 1, "character": col - 1}
+    raw = request_raw(
+        p,
+        q,
+        4,
+        "textDocument/rename",
+        {
+            "textDocument": {"uri": uri},
+            "position": pos,
+            "newName": new_name,
+        },
+    )
+    if not raw:
+        print("(no rename edits)")
+        return
+    if raw.get("error"):
+        err = raw["error"]
+        if isinstance(err, dict):
+            print(f"rename error: {err.get('message', err)}")
+        else:
+            print(f"rename error: {err}")
+        return
+    res = raw.get("result")
+    if not res:
+        print("(no rename edits)")
+        return
+    changes = res.get("changes") or {}
+    if res.get("documentChanges"):
+        for change in res["documentChanges"]:
+            edit_doc = change.get("textDocument") or {}
+            uri_key = edit_doc.get("uri")
+            if uri_key:
+                changes.setdefault(uri_key, []).extend(change.get("edits") or [])
+    total = 0
+    for uri_key, edits in sorted(changes.items()):
+        for edit in edits:
+            s = edit["range"]["start"]
+            e = edit["range"]["end"]
+            total += 1
+            print(
+                f"{uri_key}:{s['line'] + 1}:{s['character'] + 1}-"
+                f"{e['line'] + 1}:{e['character'] + 1} -> {edit.get('newText', '')}"
+            )
+    if apply:
+        applied = apply_workspace_edits(changes)
+        print(f"--- {total} edits, applied {applied} ---")
+    else:
+        print(f"--- {total} edits (dry-run; pass --apply to write) ---")
+
+
 def normalize_argv(argv):
     """Allow common options both before and after the subcommand."""
     value_flags = (
@@ -438,7 +743,12 @@ def normalize_argv(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg in ("--verbose", "--index-dependency-usages", "--no-cache"):
+        if arg in (
+            "--verbose",
+            "--index-dependency-usages",
+            "--diagnose-dependency-roots",
+            "--no-cache",
+        ):
             front.append(arg)
             i += 1
         elif arg in value_flags:
@@ -523,6 +833,11 @@ def main():
         action="store_true",
         help="disable the persistent dependency-index snapshot cache",
     )
+    parser.add_argument(
+        "--diagnose-dependency-roots",
+        action="store_true",
+        help="publish diagnostics for files under dependencyRoots (vanilla/Expansion)",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("diagnostics", help="print diagnostics for a file")
@@ -543,13 +858,63 @@ def main():
     r.add_argument("line", type=int)
     r.add_argument("col", type=int)
 
+    imp = sub.add_parser(
+        "implementation", help="find overrides/implementations at a position"
+    )
+    imp.add_argument("file")
+    imp.add_argument("line", type=int)
+    imp.add_argument("col", type=int)
+
+    td = sub.add_parser(
+        "type-definition",
+        aliases=("typedefinition", "type_definition"),
+        help="go-to type definition at a position",
+    )
+    td.add_argument("file")
+    td.add_argument("line", type=int)
+    td.add_argument("col", type=int)
+
+    ds = sub.add_parser(
+        "document-symbols", aliases=("outline",), help="print document symbols (outline)"
+    )
+    ds.add_argument("file")
+
+    sy = sub.add_parser(
+        "symbols", help="search symbols across workspace+dependencies"
+    )
+    sy.add_argument("query")
+    sy.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="limit number of printed symbols (server caps at 200)",
+    )
+
+    rn = sub.add_parser(
+        "rename", help="rename symbol at a position (dry-run by default)"
+    )
+    rn.add_argument("file")
+    rn.add_argument("line", type=int)
+    rn.add_argument("col", type=int)
+    rn.add_argument("new_name")
+    rn.add_argument(
+        "--apply",
+        action="store_true",
+        help="write rename edits to disk (default: print edits only)",
+    )
+
     args = parser.parse_args(normalize_argv(sys.argv[1:]))
 
-    target = Path(args.file).expanduser().resolve()
-    if not target.is_file():
-        sys.exit(f"lsp_query: file not found: {target}")
+    if args.cmd == "symbols":
+        root = resolve_root_dir(args.root, verbose=args.verbose)
+        target = None
+    else:
+        target = Path(args.file).expanduser().resolve()
+        if not target.is_file():
+            sys.exit(f"lsp_query: file not found: {target}")
+        root = resolve_root(target, args.root, verbose=args.verbose)
 
-    root = resolve_root(target, args.root, verbose=args.verbose)
     settings = load_settings(root)
     server_defines_arg = list(args.server_define) + list(args.server_defines)
     deps, defines, profile, server_defines, client_defines, lint_config = query_config(
@@ -569,31 +934,60 @@ def main():
     cache_enabled = bool(
         settings.get("enforceScriptLsp.cacheEnabled", True)
     ) and not getattr(args, "no_cache", False)
+    diagnose_dependency_roots = bool(
+        settings.get("enforceScriptLsp.diagnoseDependencyRoots", False)
+    ) or getattr(args, "diagnose_dependency_roots", False)
 
     p, q = start()
-    uri = open_file(
-        p,
-        q,
-        root,
-        target,
-        deps,
-        defines,
-        profile,
-        server_defines,
-        client_defines,
-        lint_config,
-        index_dependency_usages=index_dep_usages,
-        cache_enabled=cache_enabled,
-    )
+    if target is None:
+        initialize_session(
+            p,
+            q,
+            root,
+            deps,
+            defines,
+            profile,
+            server_defines,
+            client_defines,
+            lint_config,
+            index_dependency_usages=index_dep_usages,
+            cache_enabled=cache_enabled,
+            diagnose_dependency_roots=diagnose_dependency_roots,
+        )
+        cmd_symbols(p, q, args.query, args.limit)
+    else:
+        uri = open_file(
+            p,
+            q,
+            root,
+            target,
+            deps,
+            defines,
+            profile,
+            server_defines,
+            client_defines,
+            lint_config,
+            index_dependency_usages=index_dep_usages,
+            cache_enabled=cache_enabled,
+            diagnose_dependency_roots=diagnose_dependency_roots,
+        )
 
-    if args.cmd == "diagnostics":
-        cmd_diagnostics(q)
-    elif args.cmd == "goto":
-        cmd_goto(p, q, uri, args.line, args.col)
-    elif args.cmd == "hover":
-        cmd_hover(p, q, uri, args.line, args.col)
-    elif args.cmd == "references":
-        cmd_references(p, q, uri, args.line, args.col)
+        if args.cmd == "diagnostics":
+            cmd_diagnostics(q)
+        elif args.cmd == "goto":
+            cmd_goto(p, q, uri, args.line, args.col)
+        elif args.cmd == "hover":
+            cmd_hover(p, q, uri, args.line, args.col)
+        elif args.cmd == "references":
+            cmd_references(p, q, uri, args.line, args.col)
+        elif args.cmd == "implementation":
+            cmd_implementation(p, q, uri, args.line, args.col)
+        elif args.cmd in ("type-definition", "typedefinition", "type_definition"):
+            cmd_type_definition(p, q, uri, args.line, args.col)
+        elif args.cmd in ("document-symbols", "outline"):
+            cmd_document_symbols(p, q, uri)
+        elif args.cmd == "rename":
+            cmd_rename(p, q, uri, args.line, args.col, args.new_name, args.apply)
 
     p.terminate()
 
