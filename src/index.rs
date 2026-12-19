@@ -705,12 +705,16 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
                 // A `typedef ClassName Alias` is a class alias — register the
                 // target in class_parents so the inheritance chain resolves
                 // through the alias (e.g. `typedef ItemBase InventoryItemSuper`,
-                // where `Weapon extends InventoryItemSuper`).
-                if let TypeRef::Class(target) = &typedef.type_ref {
+                // where `Weapon extends InventoryItemSuper`). The same applies
+                // to template aliases like
+                // `typedef Param4<int, string, string, string> ChatMessageEventParams`
+                // (members live on `Param4`, so alias → base template class).
+                let target = type_ref_base_name(&typedef.type_ref);
+                if !is_primitive_type(&target) {
                     index
                         .class_parents
                         .entry(typedef.name.clone())
-                        .or_insert(Some(target.clone()));
+                        .or_insert(Some(target));
                 }
                 index.insert(
                     uri,
@@ -1555,6 +1559,29 @@ mod module_resolution_tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn typedef_of_template_maps_to_template_class() {
+        use std::collections::HashSet;
+        let code = r#"
+class Param4<Class T1, Class T2, Class T3, Class T4> {
+    T1 param1;
+    T2 param2;
+    T3 param3;
+    T4 param4;
+}
+typedef Param4<int, string, string, string> ChatMessageEventParams;
+"#;
+        let program = parse_program(code, &HashSet::new()).expect("should parse");
+        let mut index = SymbolIndex::default();
+        index_program(&program, "file:///test.c", &mut index);
+        let env = index.environment();
+        assert_eq!(
+            env.class_parents.get("ChatMessageEventParams"),
+            Some(&Some("Param4".to_string()))
+        );
+        assert!(env.has_member("ChatMessageEventParams", "param3"));
     }
 
     #[test]

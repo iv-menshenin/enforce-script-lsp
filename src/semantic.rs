@@ -506,6 +506,16 @@ impl SemanticAnalyzer {
             self.errors.push(e);
         }
 
+        let target = type_ref_base_name(&typedef.type_ref);
+        if !matches!(
+            target.as_str(),
+            "int" | "float" | "bool" | "string" | "vector" | "void"
+        ) {
+            self.class_hierarchy
+                .entry(typedef.name.clone())
+                .or_insert(Some(target));
+        }
+
         Ok(())
     }
 
@@ -1211,6 +1221,21 @@ impl SemanticAnalyzer {
     }
 
     /// Static type of an expression (full `TypeRef`), or `None` when unknown.
+    /// Type of the receiver of a member access / `TargetClass.Cast` call:
+    /// a class/enum identifier is a type qualifier here (`MyEnum.VALUE`,
+    /// `Widget.Cast(x)`), not a `typename` value.
+    fn expr_object_type_ref(&self, expr: &Expression) -> Option<TypeRef> {
+        if let Expression::Identifier(name, _) = expr {
+            let is_type_symbol = self.symbol_table.lookup(name).is_some_and(|s| {
+                matches!(s.kind, SymbolKind::Class | SymbolKind::Enum)
+            }) || (self.symbol_table.lookup(name).is_none() && self.is_known_type(name));
+            if is_type_symbol {
+                return Some(TypeRef::Class(name.clone()));
+            }
+        }
+        self.expr_type_ref(expr)
+    }
+
     fn expr_type_ref(&self, expr: &Expression) -> Option<TypeRef> {
         match expr {
             Expression::IntLiteral(_, _) => Some(TypeRef::Primitive("int".to_string())),
@@ -1225,14 +1250,17 @@ impl SemanticAnalyzer {
                         SymbolKind::Variable | SymbolKind::Field | SymbolKind::Parameter => {
                             symbol.type_ref.clone()
                         }
+                        // A class/enum identifier used as a value is a `typename`
+                        // (e.g. `IsInherited(ZombieBase)`, `typename t = MyEnum`).
+                        // For static member access / casts see `expr_object_type_ref`.
                         SymbolKind::Class | SymbolKind::Enum => {
-                            Some(TypeRef::Class(name.clone()))
+                            Some(TypeRef::Primitive("typename".to_string()))
                         }
                         _ => None,
                     };
                 }
                 if self.is_known_type(name) {
-                    Some(TypeRef::Class(name.clone()))
+                    Some(TypeRef::Primitive("typename".to_string()))
                 } else {
                     None
                 }
@@ -1254,13 +1282,13 @@ impl SemanticAnalyzer {
                 }
             }
             Expression::MemberAccess { object, member, .. } => {
-                let object_type = self.expr_type_ref(object)?;
+                let object_type = self.expr_object_type_ref(object)?;
                 self.member_type_ref_in_hierarchy(&type_ref_base_name(&object_type), member)
             }
             Expression::Call { callee, .. } => match callee.as_ref() {
                 // `TargetClass.Cast(x)` returns the target class, not `Class`.
                 Expression::MemberAccess { object, member, .. } if member == "Cast" => {
-                    self.expr_type_ref(object)
+                    self.expr_object_type_ref(object)
                 }
                 _ => self
                     .callable_info(callee)
@@ -1353,8 +1381,14 @@ impl SemanticAnalyzer {
         let exp = type_ref_base_name(expected);
         let act = type_ref_base_name(actual);
         // `void` parameters in native APIs (`Serializer.Read(void value_in)`)
-        // act as a generic "any value" placeholder.
-        if exp == "auto" || exp == "void" || act == "auto" || act == "null" {
+        // act as a generic "any value" placeholder. Likewise a `typename`
+        // parameter accepts any class/type identifier (`IsInherited(ZombieBase)`).
+        if exp == "auto"
+            || exp == "void"
+            || exp == "typename"
+            || act == "auto"
+            || act == "null"
+        {
             return true;
         }
         if exp == act {
@@ -2085,6 +2119,71 @@ class T {
             errors.iter().any(|e| e.contains("Incompatible return type")),
             "{:?}",
             errors
+        );
+    }
+
+    #[test]
+    fn test_typename_parameter_accepts_class_names() {
+        let code = r#"class ZombieBase {}
+class Car {}
+class Item {}
+class T {
+    void F(Item item) {
+        if (item.IsInherited(ZombieBase) || item.IsInherited(Car)) {}
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let mut env = GlobalEnvironment::default();
+        env.types.extend([
+            "Item".to_string(),
+            "ZombieBase".to_string(),
+            "Car".to_string(),
+            "typename".to_string(),
+        ]);
+        env.class_parents.insert("Item".to_string(), None);
+        env.class_parents.insert("ZombieBase".to_string(), None);
+        env.class_parents.insert("Car".to_string(), None);
+        env.class_parents.insert("typename".to_string(), None);
+        env.class_members
+            .entry("Item".to_string())
+            .or_default()
+            .insert("IsInherited".to_string());
+        env.class_member_params
+            .entry("Item".to_string())
+            .or_default()
+            .insert(
+                "IsInherited".to_string(),
+                vec![crate::parser::Parameter {
+                    modifiers: Vec::new(),
+                    type_ref: crate::parser::TypeRef::Primitive("typename".to_string()),
+                    name: "type".to_string(),
+                    default_value: None,
+                    span: Span::new(Position::new(1, 0, 0), Position::new(1, 1, 1)),
+                }],
+            );
+        env.class_member_types
+            .entry("Item".to_string())
+            .or_default()
+            .insert(
+                "IsInherited".to_string(),
+                crate::parser::TypeRef::Primitive("bool".to_string()),
+            );
+        env.globals.insert("Item".to_string());
+
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_global_environment(env);
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer
+                .get_errors()
+                .iter()
+                .any(|e| e.contains("Incompatible parameter")),
+            "{:?}",
+            analyzer.get_errors()
         );
     }
 
