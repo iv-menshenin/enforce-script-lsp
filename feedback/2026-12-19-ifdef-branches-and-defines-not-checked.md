@@ -58,6 +58,6 @@ Expansion (`0_DayZExpansion_*_Preload/Common/*_Defines.c`).
   `#ifdef`-ветке они найдены.
 
 ## Статус после ответа LSP-разработчика (index.md)
-- Root-проблема исправлена (`lsp_query.py` автоопределяет root; `.vscode/settings.json` обновлён: COT root + Expansion defines).
-- Проверено с корректным root: `diagnostics` всё ещё 0 errors — это остаётся реальным пробелом type-checking / проверки существования членов (P0 в index.md), не артефактом root.
-- Для серверных веток в `dayz-devaliada` `SERVER` не задан в defaultDefines — запускать `--define SERVER` (и без него для клиентских `#ifndef SERVER`).
+- **Исправлено (основное):** `#define`/`#undef` в лексере; `defines[]` из `config.cpp` (включая dependency-моды) и preload `#define` (`*_Defines.c`/`*Preload*`) собираются в `Workspace::defines_for`; профили `client`/`server` (`serverDefines` по умолчанию `["SERVER"]`), `lsp_query.py --profile client|server`; диагностика активного профиля; lenient-индекс по обоим профилям; live-переключение `enforceScriptLsp.setDefinesProfile`; hot reload `config.cpp`.
+- Root-проблема тоже закрыта: `lsp_query.py` автоопределяет root и читает `.vscode/settings.json`; `.vscode/settings.json` `dayz-devaliada` обновлён (COT root + Expansion defines).
+- **Остаётся (следующий этап):** проверка альтернативных `#ifdef`-веток (например, без `JM_COT`/`EXPANSIONMOD*`) и произвольных наборов define'ов; автосбор defines из `script_*.log`/автосканирования `DayZServer` — сейчас defines берутся только из config/preload/settings.

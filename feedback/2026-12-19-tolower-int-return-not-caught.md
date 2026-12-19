@@ -48,6 +48,5 @@ classKey.ToLower();
   индексируются), но здесь важнее именно возвращаемый тип/мутация, а не отсутствие hover.
 
 ## Статус после ответа LSP-разработчика (index.md)
-- Root-проблема исправлена (`lsp_query.py` автоопределяет root; `.vscode/settings.json` обновлён: COT root + Expansion defines).
-- Проверено с корректным root: `diagnostics` всё ещё 0 errors — это остаётся реальным пробелом type-checking / проверки существования членов (P0 в index.md), не артефактом root.
-- Для серверных веток в `dayz-devaliada` `SERVER` не задан в defaultDefines — запускать `--define SERVER` (и без него для клиентских `#ifndef SERVER`).
+- **Исправлено (основное):** `string.ToLower()` резолвится из `1_core/proto/enstring.c` как `proto int ToLower()`. Hover показывает `ToLower(): int`; `string x = s.ToLower()` даёт `Incompatible type`, передача `s.ToLower()` в `string`-параметр — `Incompatible parameter`. Root-проблема тоже закрыта (автоопределение root + настройки `dayz-devaliada`).
+- **Остаётся:** предупреждение при использовании `ToLower()`/`ToUpper()` внутри строковой конкатенации (`"c:" + objType.ToLower()`) — компилируется молча, но даёт неверный ключ и мутирует строку. Это линтер-правило (обсуждается отдельно); отдельной подсказки «мутирует строку, возвращает int» пока нет.

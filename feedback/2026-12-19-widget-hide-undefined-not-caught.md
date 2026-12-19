@@ -49,6 +49,5 @@ diagnostic `undefined function` с подсказкой `Show(false)`.
   `2026-12-16-undefined-method-not-caught.md` (методы stdlib/нативных классов не проверяются).
 
 ## Статус после ответа LSP-разработчика (index.md)
-- Root-проблема исправлена (`lsp_query.py` автоопределяет root; `.vscode/settings.json` обновлён: COT root + Expansion defines).
-- Проверено с корректным root: `diagnostics` всё ещё 0 errors — это остаётся реальным пробелом type-checking / проверки существования членов (P0 в index.md), не артефактом root.
-- Для серверных веток в `dayz-devaliada` `SERVER` не задан в defaultDefines — запускать `--define SERVER` (и без него для клиентских `#ifndef SERVER`).
+- **Исправлено:** `Widget`/`ButtonWidget` не имеют `Hide()` (есть `Show(bool)`). `button.Hide()` → `ERROR: Undefined member 'Hide' on type 'ButtonWidget'`; `button.Show(false)` — без ошибки. Клиентская ветка (`#ifndef SERVER`) активна в профиле `client` (по умолчанию).
+- **Остаётся (мелкое, из ожидания):** в тексте диагностики нет подсказки `Show(false)` — только `Undefined member`.
