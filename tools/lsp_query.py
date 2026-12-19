@@ -263,7 +263,20 @@ def next_msg(q, timeout):
         return None
 
 
-def open_file(p, q, root, path, deps, defines, profile, server_defines, client_defines, lint_config=None):
+def open_file(
+    p,
+    q,
+    root,
+    path,
+    deps,
+    defines,
+    profile,
+    server_defines,
+    client_defines,
+    lint_config=None,
+    index_dependency_usages=False,
+    cache_enabled=True,
+):
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
     uri = Path(path).resolve().as_uri()
@@ -282,6 +295,8 @@ def open_file(p, q, root, path, deps, defines, profile, server_defines, client_d
                     "activeProfile": profile,
                     "serverDefines": server_defines,
                     "clientDefines": client_defines,
+                    "indexDependencyUsages": index_dependency_usages,
+                    "cacheEnabled": cache_enabled,
                     **(lint_config or {}),
                 },
             },
@@ -423,7 +438,7 @@ def normalize_argv(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "--verbose":
+        if arg in ("--verbose", "--index-dependency-usages", "--no-cache"):
             front.append(arg)
             i += 1
         elif arg in value_flags:
@@ -498,6 +513,16 @@ def main():
         action="store_true",
         help="print resolved root/settings/profiles to stderr",
     )
+    parser.add_argument(
+        "--index-dependency-usages",
+        action="store_true",
+        help="collect find-references usages inside dependency roots (slower, more memory)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="disable the persistent dependency-index snapshot cache",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("diagnostics", help="print diagnostics for a file")
@@ -538,6 +563,13 @@ def main():
         verbose=args.verbose,
     )
 
+    index_dep_usages = bool(
+        settings.get("enforceScriptLsp.indexDependencyUsages", False)
+    ) or getattr(args, "index_dependency_usages", False)
+    cache_enabled = bool(
+        settings.get("enforceScriptLsp.cacheEnabled", True)
+    ) and not getattr(args, "no_cache", False)
+
     p, q = start()
     uri = open_file(
         p,
@@ -550,6 +582,8 @@ def main():
         server_defines,
         client_defines,
         lint_config,
+        index_dependency_usages=index_dep_usages,
+        cache_enabled=cache_enabled,
     )
 
     if args.cmd == "diagnostics":

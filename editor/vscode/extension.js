@@ -23,6 +23,8 @@ async function activate(context) {
     const activeProfile = config.get('activeProfile') || 'client';
     const lintMaxConcat = config.get('lintMaxConcat');
     const lintMaxLogical = config.get('lintMaxLogical');
+    const indexDependencyUsages = config.get('indexDependencyUsages') || false;
+    const cacheEnabled = config.get('cacheEnabled') ?? true;
 
     const initializationOptions = {
         dependencyRoots,
@@ -30,6 +32,8 @@ async function activate(context) {
         serverDefines,
         clientDefines,
         activeProfile,
+        indexDependencyUsages,
+        cacheEnabled,
     };
     if (typeof lintMaxConcat === 'number') initializationOptions.lintMaxConcat = lintMaxConcat;
     if (typeof lintMaxLogical === 'number') initializationOptions.lintMaxLogical = lintMaxLogical;

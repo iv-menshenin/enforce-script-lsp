@@ -20,6 +20,7 @@ enforce-script-lsp/
     ├── semantic.rs        # Per-file symbol tables + GlobalEnvironment (cross-file)
     ├── workspace.rs       # config.cpp discovery, prefix map, compiled dirs
     ├── index.rs           # cross-file SymbolIndex + class hierarchy
+    ├── cache.rs           # persistent dependency-index snapshot cache
     ├── lint.rs            # Enforce-specific lint checks
     ├── layout.rs          # DayZ .layout GUI parser + validator
     ├── perf_log.rs        # JSONL performance logger (/var/logs/enforce-script-lsp)
@@ -110,20 +111,52 @@ the AST** (no `SemanticAnalyzer` pass) — fast and error-tolerant on engine cod
 identifier *usages* (`by_usage`) and, in a second pass after the whole index is built, resolves
 each usage to a scope-aware identity (`g:`/`m:`/`l:`) into `by_identity` (powers find-references).
 `environment()` derives a `GlobalEnvironment` used to resolve cross-file identifiers (including
-member/return types and parameter lists for type checking). `build_lenient(&[Workspace])`
+member/return types and parameter lists for type checking). `build_lenient_with_options(&[Workspace], index_dependency_usages, cache_enabled)`
 builds an index union over the client and server define profiles: each file is parsed once per
 distinct defines set, so navigation sees symbols from both `#ifdef SERVER` branches while every
-parse remains syntactically valid. Files without preprocessor directives are parsed only once;
-per-file parse/collect runs in parallel (scoped threads) and is deduplicated before a
-deterministic sorted merge. `Workspace::derive_with_default_defines` reuses the discovered
-configs/styles for the second profile (only preload defines are re-collected).
+parse remains syntactically valid. Files whose preprocessor directives do not mention defines
+from the client/server symmetric difference are parsed once (conservative text scan); per-file
+parse/collect runs in parallel (scoped threads) and is deduplicated before a deterministic
+sorted merge. `Workspace::derive_with_default_defines` reuses the discovered configs/styles for
+the second profile (only preload defines are re-collected). Usages (`by_usage`) are collected
+for project files always, for dependency roots only when `indexDependencyUsages=true` (default
+false; find-references then lists project usages only). Open files are reindexed with
+`index_text_multi` across **both** profile define sets; `index_text_with_options` preserves the
+owning module key (needed for duplicate-class env selection). `file_env_signatures` hashes only
+environment-relevant declarations per file so body-only edits keep the env cache valid.
+
+### 5.1 Persistent dependency cache (`src/cache.rs`)
+Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params; no
+AST `Parameter.default_value`, signature is already preformatted). Fingerprint (FNV-1a 64)
+covers format version, `indexDependencyUsages`, workspace root/dependency roots, both profiles'
+`defaultDefines`/`preloadDefines`, all parsed `config.cpp` fields and `(path, size, mtime_ns)`
+of every dependency file. Content-addressed file
+`$XDG_CACHE_HOME/enforce-script-lsp/<workspace-hash>/dep-<fingerprint>.bin`; binary format
+(MAGIC, format version, FNV checksum over body); atomic `.tmp-<pid>-<ts>` → rename; evicts old
+snapshots beyond 5 per workspace; corrupt/version mismatch/fingerprint mismatch/IO error logs
+`cache.miss` reason and silently falls back to a full dependency rebuild. Project files are
+always parsed fresh. Deterministic edit-during-load order in `initialized`: build/load index →
+drain pending dirty edits → install index → reanalyze open documents.
+
+**Environment cache** (`Backend::env_cache` / `cached_global_environment`): `GlobalEnvironment`
+is immutable, cached as `Arc` per index generation; key is normalized (`None` unless the index
+has duplicate plain classes and the module owns one; only then module key), LRU limit 16,
+synchronous single-flight under the cache mutex (lock order env_cache → symbol_index read;
+index mutations only bump `index_generation` after releasing the write lock). Invalidation via
+`index_generation`, bumped on new index/workspace rebuild or when `file_env_signature` changes
+(declaration/class-parent/module changes); body-only edits keep the cache. `SemanticAnalyzer`
+holds `Arc<GlobalEnvironment>` (`set_global_environment_shared`).
 
 **Performance logging** (`src/perf_log.rs`): enabled from `lsp::start_server()` only. Writes
 JSONL per run to `/var/logs/enforce-script-lsp/` (env `ENFORCE_LSP_LOG_DIR` overrides; fallback
 `/tmp/enforce-script-lsp/logs/`): workspace build/derive, index parse stats (files, attempts,
-duplicate/skipped parses, wall/sum ms, slowest 5 files), identity resolution, per-document
-analysis (`env_ms`/`semantic_ms`/`lint_ms`/…), debounced re-index, profile switch and
-`config.cpp` rebuild. Unit tests do not initialize the logger, so they write nothing.
+duplicate/skipped parses, directive-scan skips, wall/sum ms, slowest 5 files), identity
+resolution, per-document analysis (`env_ms`/`env_cache_hit`/`semantic_ms`/`lint_ms`/…),
+`env.build`, debounced re-index, profile switch, `config.cpp` rebuild, `cache.lookup`/`hit`/
+`miss`(reason)/`save`/`evict`/`disabled`, `request` latency (hover/goto/references/completion/
+document_symbol/semantic_tokens/folding_range/signature_help), `startup.ready` (env_builds/
+env_hits/pending_edits/rss_mb). Unit tests do not initialize the logger, so they write nothing.
+`tools/perf_report.py` aggregates the JSONL files.
 
 ### 6. Lint (`src/lint.rs`)
 Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine limits): long

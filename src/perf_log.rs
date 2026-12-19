@@ -39,6 +39,25 @@ pub fn ms(start: Instant) -> f64 {
     elapsed_ms(start)
 }
 
+/// Resident set size of this process in MiB (Linux `/proc/self/status`).
+/// Returns 0.0 on platforms without `/proc` or if reading fails.
+pub fn rss_mb() -> f64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0.0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: f64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            return (kb / 1024.0 * 10.0).round() / 10.0;
+        }
+    }
+    0.0
+}
+
 fn open_log_file() -> Option<(PathBuf, File)> {
     let candidates: Vec<PathBuf> = std::env::var_os("ENFORCE_LSP_LOG_DIR")
         .map(PathBuf::from)

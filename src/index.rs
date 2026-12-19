@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::cache;
 use crate::perf_log::{event, ms};
 use crate::lexer::Lexer;
 use crate::parser::{
@@ -72,6 +74,11 @@ pub struct SymbolIndex {
     /// Indexed file URI → owning module key (`config.cpp` path). Used to
     /// prefer same-module declarations when classes are duplicated across mods.
     module_by_uri: HashMap<String, String>,
+    /// Per-file hash of declarations relevant to `GlobalEnvironment` (types,
+    /// members, parameters, class parents, module key — not body/spans except
+    /// class declaration positions). Used to keep the env cache valid across
+    /// body-only edits/reindex.
+    file_env_signatures: HashMap<String, u64>,
     /// class name → (declaring file URI, parent class) per class declaration.
     /// Keeps the extends relation of conflicting duplicate class declarations
     /// resolvable per module (class_parents stores only one value per name).
@@ -123,6 +130,19 @@ impl SymbolIndex {
     /// - files are read/parsed/collected in parallel (scoped threads), then
     ///   merged sequentially in deterministic path order.
     pub fn build_lenient(workspaces: &[Workspace]) -> SymbolIndex {
+        Self::build_lenient_with_options(workspaces, true, false)
+    }
+
+    /// Like `build_lenient`, with control over whether identifier usages are
+    /// collected for dependency roots (vanilla/Expansion/COT/CF). Usages are
+    /// only needed by find-references; skipping them for the ~5k dependency
+    /// files cuts `by_usage`/`by_identity` and `resolve_identities` by an order
+    /// of magnitude.
+    pub fn build_lenient_with_options(
+        workspaces: &[Workspace],
+        index_dependency_usages: bool,
+        cache_enabled: bool,
+    ) -> SymbolIndex {
         let total_start = Instant::now();
         let mut index = SymbolIndex::default();
         let Some(first) = workspaces.first() else {
@@ -134,41 +154,90 @@ impl SymbolIndex {
         let walk_start = Instant::now();
         let mut compiled_dirs: Vec<&PathBuf> = first.compiled_dirs.iter().collect();
         compiled_dirs.sort();
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut project_files: Vec<PathBuf> = Vec::new();
         for dir in compiled_dirs {
-            collect_c_files(dir, &mut files);
+            collect_c_files(dir, &mut project_files);
         }
-        let compiled_files = files.len();
+        let mut seen = HashSet::new();
+        project_files.retain(|path| seen.insert(path.clone()));
+        let compiled_files = project_files.len();
+
         let mut dependency_roots: Vec<&PathBuf> = first.dependency_roots.iter().collect();
         dependency_roots.sort();
+        let mut dep_paths: Vec<PathBuf> = Vec::new();
         for root in dependency_roots {
-            collect_c_files(root, &mut files);
+            collect_c_files(root, &mut dep_paths);
         }
-        // Deduplicate overlapping roots while preserving first-seen order.
-        let mut seen = HashSet::new();
-        files.retain(|path| seen.insert(path.clone()));
-        let total_files = files.len();
-        let dep_files = total_files.saturating_sub(compiled_files);
+        dep_paths.retain(|path| seen.insert(path.clone()));
+        let dep_file_count = dep_paths.len();
+        let total_files = compiled_files + dep_file_count;
         let walk_ms = ms(walk_start);
+
+        // Persistent dependency snapshot: cache only the dependency roots
+        // (rarely change); project files are always parsed fresh.
+        let cache_lookup = if cache_enabled && dep_file_count > 0 {
+            Some(cache::lookup_dependency_snapshot(
+                workspaces,
+                &dep_paths,
+                index_dependency_usages,
+            ))
+        } else {
+            if !cache_enabled {
+                event(
+                    "cache.disabled",
+                    serde_json::json!({"reason": "cacheEnabled=false"}),
+                );
+            }
+            None
+        };
+        let cache_hit = cache_lookup.as_ref().is_some_and(|l| l.hit);
+
+        // Project files always collect usages (open-file references); dependency
+        // roots only when explicitly requested (and not loaded from cache).
+        let files: Vec<(PathBuf, bool, bool)> = if cache_hit {
+            project_files
+                .into_iter()
+                .map(|p| (p, true, false))
+                .collect()
+        } else {
+            project_files
+                .into_iter()
+                .map(|p| (p, true, false))
+                .chain(
+                    dep_paths
+                        .iter()
+                        .cloned()
+                        .map(|p| (p, index_dependency_usages, true)),
+                )
+                .collect()
+        };
+        let parse_file_count = files.len();
 
         let parallel_start = Instant::now();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .clamp(1, 16)
-            .min(total_files.max(1));
-        let chunk_size = total_files.div_ceil(threads).max(1);
+            .min(parse_file_count.max(1));
+        let chunk_size = parse_file_count.div_ceil(threads).max(1);
         let results: Vec<ParsedFile> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in files.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|path| index_file_lenient(path, workspaces))
+                        .map(|(path, collect_usages, is_dependency)| {
+                            index_file_lenient(
+                                path,
+                                workspaces,
+                                *collect_usages,
+                                *is_dependency,
+                            )
+                        })
                         .collect::<Vec<_>>()
                 }));
             }
-            let mut all = Vec::with_capacity(total_files);
+            let mut all = Vec::with_capacity(parse_file_count);
             for handle in handles {
                 match handle.join() {
                     Ok(mut part) => all.append(&mut part),
@@ -188,8 +257,10 @@ impl SymbolIndex {
         let mut collect_ms_sum = 0.0f64;
         let mut no_directive_files = 0usize;
         let mut skipped_profile_parses = 0usize;
+        let mut directive_scan_skipped_parses = 0usize;
         let mut read_errors = 0usize;
         let mut stats_for_log: Vec<FileStat> = Vec::with_capacity(results.len());
+        let mut dep_data_for_cache: Vec<FileIndexData> = Vec::new();
         for parsed in results {
             let stat = parsed.stat;
             parse_attempts += stat.parse_attempts;
@@ -202,15 +273,36 @@ impl SymbolIndex {
                 no_directive_files += 1;
             }
             skipped_profile_parses += stat.skipped_parses;
+            directive_scan_skipped_parses += stat.directive_scan_skipped;
             if stat.read_error {
                 read_errors += 1;
             }
             if let Some(data) = parsed.data {
+                if stat.is_dependency && !cache_hit {
+                    dep_data_for_cache.push(data.clone());
+                }
                 index.apply_file_data(data);
             }
             stats_for_log.push(stat);
         }
+        if cache_hit && let Some(lookup) = cache_lookup.as_ref() {
+            for data in &lookup.files {
+                index.apply_file_data(data.clone());
+            }
+        }
         let merge_ms = ms(merge_start);
+
+        // Save the freshly parsed dependency data (after merge, still on the
+        // background build thread). Skipped when cache was hit/disabled or any
+        // dependency file failed to read.
+        if let Some(lookup) = cache_lookup.as_ref()
+            && !lookup.hit
+            && cache_enabled
+            && read_errors == 0
+            && !dep_data_for_cache.is_empty()
+        {
+            cache::save_dependency_snapshot(lookup, &dep_data_for_cache);
+        }
 
         let identities_start = Instant::now();
         index.resolve_identities();
@@ -249,14 +341,21 @@ impl SymbolIndex {
                 "walk_ms": walk_ms,
                 "total_files": total_files,
                 "compiled_files": compiled_files,
-                "dep_files": dep_files,
+                "dep_files": dep_file_count,
+                "dependency_usages": index_dependency_usages,
+                "cache_hit": cache_hit,
+                "cache_load_ms": cache_lookup.as_ref().map(|l| l.load_ms).unwrap_or(0.0),
+                "cache_bytes": cache_lookup.as_ref().map(|l| l.bytes).unwrap_or(0),
+                "cache_fingerprint_ms": cache_lookup.as_ref().map(|l| l.fingerprint_ms).unwrap_or(0.0),
+                "parse_file_count": parse_file_count,
                 "threads": threads,
                 "parse_attempts": parse_attempts,
                 "parse_ok": parse_ok,
                 "parse_fail": parse_fail,
-                "duplicate_parses": parse_attempts.saturating_sub(total_files),
+                "duplicate_parses": parse_attempts.saturating_sub(parse_file_count),
                 "no_directive_files": no_directive_files,
                 "skipped_profile_parses": skipped_profile_parses,
+                "directive_scan_skipped_parses": directive_scan_skipped_parses,
                 "read_errors": read_errors,
                 "lex_ms_sum": lex_ms_sum,
                 "parse_ms_sum": parse_ms_sum,
@@ -281,6 +380,7 @@ impl SymbolIndex {
             serde_json::json!({
                 "ms": ms(total_start),
                 "indexed_symbols": index.by_name.len(),
+                "rss_mb": crate::perf_log::rss_mb(),
             }),
         );
         index
@@ -311,19 +411,68 @@ impl SymbolIndex {
         self.environment_with_preferred_module(None)
     }
 
-    /// Cross-file environment for a specific document URI, preferring
-    /// declarations from the same module (`config.cpp`) as that document when
-    /// two mods define a class with the same name.
-    pub fn environment_for_uri(&self, uri: &str) -> GlobalEnvironment {
+    /// Hash of the file's environment-relevant declarations (see
+    /// `file_env_signatures`); `None` when the index has no file with that URI.
+    pub fn file_env_signature(&self, uri: &str) -> Option<u64> {
+        self.file_env_signatures.get(uri).copied()
+    }
+
+    /// Module key (`config.cpp` path) that owns the document, if known.
+    pub fn preferred_module_for_uri(&self, uri: &str) -> Option<String> {
         let canonical = uri_to_path(uri)
             .and_then(|path| url::Url::from_file_path(path).ok())
             .map(|url| url.to_string());
-        let preferred = self
-            .module_by_uri
+        self.module_by_uri
             .get(uri)
             .or_else(|| canonical.as_deref().and_then(|u| self.module_by_uri.get(u)))
-            .map(String::as_str);
-        self.environment_with_preferred_module(preferred)
+            .cloned()
+    }
+
+    /// Modules that own a duplicate plain class declaration. When this set is
+    /// empty, the preferred module never affects the environment, so all
+    /// documents can share one cached `GlobalEnvironment`.
+    pub fn conflicting_class_modules(&self) -> HashSet<String> {
+        let mut modules = HashSet::new();
+        for occs in self.by_name.values() {
+            let plain_count = occs
+                .iter()
+                .filter(|o| {
+                    o.symbol.kind == SymbolKind::Class
+                        && o.symbol.parent.is_none()
+                        && !o.symbol.modifiers.iter().any(|m| m == "modded")
+                })
+                .count();
+            if plain_count > 1 {
+                for occ in occs.iter().filter(|o| {
+                    o.symbol.kind == SymbolKind::Class
+                        && o.symbol.parent.is_none()
+                        && !o.symbol.modifiers.iter().any(|m| m == "modded")
+                }) {
+                    if let Some(module) = self.module_by_uri.get(&occ.uri) {
+                        modules.insert(module.clone());
+                    }
+                }
+            }
+        }
+        modules
+    }
+
+    /// Cross-file environment for a specific document URI, preferring
+    /// declarations from the same module (`config.cpp`) as that document when
+    /// two mods define a class with the same name.
+    #[allow(dead_code)] // test/tooling API; the LSP uses `environment_for_preferred_module`
+    pub fn environment_for_uri(&self, uri: &str) -> GlobalEnvironment {
+        let preferred = self.preferred_module_for_uri(uri);
+        self.environment_with_preferred_module(preferred.as_deref())
+    }
+
+    /// Shared, immutable environment for the given preferred module (used by
+    /// the LSP environment cache; `Arc` avoids cloning ~100k symbols per doc).
+    pub fn environment_for_preferred_module(
+        &self,
+        preferred: Option<&str>,
+    ) -> Arc<GlobalEnvironment> {
+        Arc::new(self.environment_with_preferred_module(preferred))
     }
 
     fn environment_with_preferred_module(
@@ -668,21 +817,153 @@ impl SymbolIndex {
     }
 }
 
-/// Per-file parsed/indexed data, collected in a worker thread and merged into
-/// the final `SymbolIndex` in deterministic path order.
-#[derive(Default)]
-struct FileIndexData {
-    uri: String,
-    module: Option<String>,
-    symbols: Vec<Symbol>,
-    class_parent_ops: Vec<ClassParentOp>,
-    /// `(class name, extends)` declarations in source order.
-    class_decl_parents: Vec<(String, Option<String>)>,
-    usages: Vec<IndexedUsage>,
-    local_types: HashMap<String, String>,
+/// Small FNV-1a hash used for per-file environment signatures.
+struct EnvHash(u64);
+
+impl EnvHash {
+    fn new() -> Self {
+        EnvHash(0xcbf29ce484222325)
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= *b as u64;
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+    fn u8(&mut self, v: u8) {
+        self.bytes(&[v]);
+    }
+    fn usize(&mut self, v: usize) {
+        self.bytes(&(v as u64).to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        self.usize(s.len());
+        self.bytes(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(v) => {
+                self.u8(1);
+                self.str(v);
+            }
+            None => self.u8(0),
+        }
+    }
+    fn type_ref(&mut self, t: &TypeRef) {
+        match t {
+            TypeRef::Primitive(n) => {
+                self.u8(0);
+                self.str(n);
+            }
+            TypeRef::Class(n) => {
+                self.u8(1);
+                self.str(n);
+            }
+            TypeRef::Template(n, args) => {
+                self.u8(2);
+                self.str(n);
+                self.usize(args.len());
+                for a in args {
+                    self.type_ref(a);
+                }
+            }
+            TypeRef::Array(inner, size) => {
+                self.u8(3);
+                self.type_ref(inner);
+                match size {
+                    Some(n) => {
+                        self.u8(1);
+                        self.usize(*n);
+                    }
+                    None => self.u8(0),
+                }
+            }
+            TypeRef::Auto => self.u8(4),
+        }
+    }
 }
 
-enum ClassParentOp {
+/// Hash only the parts of a file's data that can affect `GlobalEnvironment`
+/// (declarations, member/parameter types, class parents, module key). Body
+/// edits and line shifts inside methods do not change the environment. Class
+/// declaration positions are included because duplicate-class tie-breaking uses
+/// them.
+fn file_env_signature(data: &FileIndexData) -> u64 {
+    let mut h = EnvHash::new();
+    h.opt_str(&data.module);
+    for s in &data.symbols {
+        h.str(&s.name);
+        h.u8(symbol_kind_rank(&s.kind));
+        h.opt_str(&s.parent);
+        h.u8(s.modifiers.len() as u8);
+        for m in &s.modifiers {
+            h.str(m);
+        }
+        match &s.type_ref {
+            Some(t) => {
+                h.u8(1);
+                h.type_ref(t);
+            }
+            None => h.u8(0),
+        }
+        h.usize(s.parameters.len());
+        for p in &s.parameters {
+            h.usize(p.modifiers.len());
+            for m in &p.modifiers {
+                h.str(m);
+            }
+            h.str(&p.name);
+            h.type_ref(&p.type_ref);
+        }
+        if s.kind == SymbolKind::Class {
+            h.usize(s.span.start.line);
+            h.usize(s.span.start.column);
+        }
+    }
+    h.usize(data.class_parent_ops.len());
+    for op in &data.class_parent_ops {
+        match op {
+            ClassParentOp::Class {
+                name,
+                extends,
+                is_modded,
+            } => {
+                h.u8(0);
+                h.str(name);
+                h.opt_str(extends);
+                h.u8(*is_modded as u8);
+            }
+            ClassParentOp::Alias { name, target } => {
+                h.u8(1);
+                h.str(name);
+                h.str(target);
+            }
+        }
+    }
+    h.usize(data.class_decl_parents.len());
+    for (name, extends) in &data.class_decl_parents {
+        h.str(name);
+        h.opt_str(extends);
+    }
+    h.0
+}
+
+/// Per-file parsed/indexed data, collected in a worker thread and merged into
+/// the final `SymbolIndex` in deterministic path order.
+#[derive(Default, Clone)]
+pub(crate) struct FileIndexData {
+    pub(crate) uri: String,
+    pub(crate) module: Option<String>,
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) class_parent_ops: Vec<ClassParentOp>,
+    /// `(class name, extends)` declarations in source order.
+    pub(crate) class_decl_parents: Vec<(String, Option<String>)>,
+    pub(crate) usages: Vec<IndexedUsage>,
+    pub(crate) local_types: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum ClassParentOp {
     /// `class X : Parent` / `modded class X ...`.
     Class {
         name: String,
@@ -706,7 +987,9 @@ struct FileStat {
     collect_ms: f64,
     no_directives: bool,
     skipped_parses: usize,
+    directive_scan_skipped: usize,
     read_error: bool,
+    is_dependency: bool,
 }
 
 struct ParsedFile {
@@ -790,9 +1073,47 @@ fn has_preprocessor_directives(text: &str) -> bool {
         .any(|line| line.trim_start_matches('\u{feff}').trim_start().starts_with('#'))
 }
 
+/// Conservative check: does the file text mention any define from the
+/// symmetric difference of two define profiles? If not, preprocessor
+/// conditions evaluate the same under both profiles and one parse is enough.
+/// Mentions inside comments/strings are harmless false positives (just parses
+/// twice, preserving correctness).
+fn mentions_any_define(text: &str, defines: &HashSet<String>) -> bool {
+    if defines.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for name in defines {
+        if name.is_empty() {
+            continue;
+        }
+        let needle = name.as_bytes();
+        let mut search_from = 0usize;
+        while search_from < text.len() {
+            let Some(rel) = text[search_from..].find(name.as_str()) else {
+                break;
+            };
+            let abs = search_from + rel;
+            let before = abs.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+            let after = bytes.get(abs + needle.len()).copied();
+            if !before.is_some_and(is_ident) && !after.is_some_and(is_ident) {
+                return true;
+            }
+            search_from = abs + needle.len();
+        }
+    }
+    false
+}
+
 /// Read, parse (for each distinct active-defines set) and collect index data
 /// for one file. Runs inside a worker thread of `SymbolIndex::build_lenient`.
-fn index_file_lenient(path: &Path, workspaces: &[Workspace]) -> ParsedFile {
+fn index_file_lenient(
+    path: &Path,
+    workspaces: &[Workspace],
+    collect_usages: bool,
+    is_dependency: bool,
+) -> ParsedFile {
     let path_str = path.display().to_string();
     let Ok(bytes) = std::fs::read(path) else {
         return ParsedFile {
@@ -800,6 +1121,7 @@ fn index_file_lenient(path: &Path, workspaces: &[Workspace]) -> ParsedFile {
             stat: FileStat {
                 path: path_str,
                 read_error: true,
+                is_dependency,
                 ..Default::default()
             },
         };
@@ -815,6 +1137,7 @@ fn index_file_lenient(path: &Path, workspaces: &[Workspace]) -> ParsedFile {
         bytes: bytes.len(),
         lines: text.lines().count(),
         no_directives,
+        is_dependency,
         ..Default::default()
     };
 
@@ -827,9 +1150,24 @@ fn index_file_lenient(path: &Path, workspaces: &[Workspace]) -> ParsedFile {
             defines_sets.push(defines);
         }
     }
-    if no_directives {
-        stat.skipped_parses = defines_sets.len().saturating_sub(1);
-        defines_sets.truncate(1);
+    if defines_sets.len() > 1 {
+        let mut sym_diff: HashSet<String> = HashSet::new();
+        if !no_directives {
+            for other in defines_sets.iter().skip(1) {
+                for name in defines_sets[0].symmetric_difference(other) {
+                    sym_diff.insert(name.clone());
+                }
+            }
+        }
+        let depends_on_profile = !no_directives && mentions_any_define(&text, &sym_diff);
+        if !depends_on_profile {
+            let skipped = defines_sets.len().saturating_sub(1);
+            stat.skipped_parses += skipped;
+            if !no_directives {
+                stat.directive_scan_skipped += skipped;
+            }
+            defines_sets.truncate(1);
+        }
     }
 
     let mut data = FileIndexData {
@@ -845,7 +1183,7 @@ fn index_file_lenient(path: &Path, workspaces: &[Workspace]) -> ParsedFile {
         if let Some(program) = program {
             stat.parse_ok += 1;
             let t = Instant::now();
-            index_program_into(&program, &mut data);
+            index_program_into(&program, &mut data, collect_usages);
             stat.collect_ms += ms(t);
         } else {
             stat.parse_fail += 1;
@@ -884,7 +1222,7 @@ fn parse_program(text: &str, defines: &HashSet<String>) -> Option<Program> {
 /// Index one parsed file: register definitions (`by_name`, `class_parents`),
 /// collect identifier usages (`by_usage`), and resolve each usage's canonical
 /// scope-aware identity (`by_identity`).
-fn index_program_into(program: &Program, out: &mut FileIndexData) {
+fn index_program_into(program: &Program, out: &mut FileIndexData, collect_usages_flag: bool) {
     for decl in &program.declarations {
         match decl {
             Declaration::Class(class) => {
@@ -1057,7 +1395,9 @@ fn index_program_into(program: &Program, out: &mut FileIndexData) {
     // alongside the definitions above. Identity resolution is deferred to a
     // second pass (after the whole project is indexed), so cross-file member
     // references resolve regardless of index order.
-    collect_usages(program, None, None, &mut out.local_types, &mut out.usages);
+    if collect_usages_flag {
+        collect_usages(program, None, None, &mut out.local_types, &mut out.usages);
+    }
 }
 
 #[cfg(test)]
@@ -1066,7 +1406,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
         uri: uri.to_string(),
         ..Default::default()
     };
-    index_program_into(program, &mut data);
+    index_program_into(program, &mut data, true);
     data.dedup();
     index.apply_file_data(data);
 }
@@ -1129,6 +1469,7 @@ impl SymbolIndex {
 
         self.by_local_types.remove(uri);
         self.module_by_uri.remove(uri);
+        self.file_env_signatures.remove(uri);
         for decls in self.class_decl_parents.values_mut() {
             decls.retain(|(u, _)| u != uri);
         }
@@ -1139,8 +1480,10 @@ impl SymbolIndex {
     }
 
     /// Merge per-file data into the final index (deterministic file order).
-    fn apply_file_data(&mut self, data: FileIndexData) {
+    pub(crate) fn apply_file_data(&mut self, data: FileIndexData) {
+        let env_signature = file_env_signature(&data);
         let uri = data.uri;
+        self.file_env_signatures.insert(uri.clone(), env_signature);
         if let Some(module) = data.module {
             self.module_by_uri.insert(uri.clone(), module);
         }
@@ -1188,15 +1531,74 @@ impl SymbolIndex {
     }
 
     /// Parse and index a single file's text (for `didOpen`/`didChange`).
+    #[allow(dead_code)] // convenience wrapper used by tests; LSP uses index_text_with_options
     pub fn index_text(&mut self, uri: &str, text: &str, defines: &HashSet<String>) {
-        let Some(program) = parse_program(text, defines) else {
+        self.index_text_with_options(uri, text, defines, true, None);
+    }
+
+    /// Parse and index a single file's text, optionally collecting identifier
+    /// usages. Open dependency files collect usages while open; the on-disk
+    /// dependency index skips them by default.
+    #[allow(dead_code)]
+    pub fn index_text_with_usages(
+        &mut self,
+        uri: &str,
+        text: &str,
+        defines: &HashSet<String>,
+        collect_usages: bool,
+    ) {
+        self.index_text_with_options(uri, text, defines, collect_usages, None);
+    }
+
+    /// Parse and index a single file's text, preserving its owning module key
+    /// (`config.cpp` path) across remove/reindex cycles.
+    pub fn index_text_with_options(
+        &mut self,
+        uri: &str,
+        text: &str,
+        defines: &HashSet<String>,
+        collect_usages: bool,
+        module: Option<String>,
+    ) {
+        self.index_text_multi(
+            uri,
+            text,
+            std::slice::from_ref(defines),
+            collect_usages,
+            module,
+        );
+    }
+
+    /// Parse and index a single file across several define profiles (e.g. the
+    /// lenient client+server union), deduplicating identical spans. Used by the
+    /// reindex path so opening/editing a file does not drop symbols from the
+    /// other `#ifdef` branch.
+    pub fn index_text_multi(
+        &mut self,
+        uri: &str,
+        text: &str,
+        defines_sets: &[HashSet<String>],
+        collect_usages: bool,
+        module: Option<String>,
+    ) {
+        if defines_sets.is_empty() {
             return;
-        };
+        }
         let mut data = FileIndexData {
             uri: uri.to_string(),
+            module,
             ..Default::default()
         };
-        index_program_into(&program, &mut data);
+        let mut parsed_sets: Vec<HashSet<String>> = Vec::new();
+        for defines in defines_sets {
+            if parsed_sets.iter().any(|s| s == defines) {
+                continue;
+            }
+            parsed_sets.push(defines.clone());
+            if let Some(program) = parse_program(text, defines) {
+                index_program_into(&program, &mut data, collect_usages);
+            }
+        }
         data.dedup();
         self.apply_file_data(data);
     }
@@ -1589,6 +1991,17 @@ mod lenient_scan_tests {
         assert!(has_preprocessor_directives("  #define FOO 1\n"));
         assert!(has_preprocessor_directives("\u{feff}#ifndef SERVER\n"));
     }
+
+    #[test]
+    fn mentions_only_whole_define_names() {
+        use std::collections::HashSet;
+        let defines: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        assert!(super::mentions_any_define("#ifdef SERVER\n", &defines));
+        assert!(super::mentions_any_define("#if defined(SERVER) && X\n", &defines));
+        assert!(!super::mentions_any_define("#ifdef SERVER_EXTRA\n", &defines));
+        assert!(!super::mentions_any_define("#ifdef CLIENT\n", &defines));
+        assert!(!super::mentions_any_define("class X {}", &HashSet::new()));
+    }
 }
 
 #[cfg(test)]
@@ -1927,6 +2340,85 @@ typedef Param4<int, string, string, string> ChatMessageEventParams;
             Some(&Some("Param4".to_string()))
         );
         assert!(env.has_member("ChatMessageEventParams", "param3"));
+    }
+
+    #[test]
+    fn dependency_usages_are_skipped_by_default() {
+        let tmp = TestTempDir::new("dep-usages");
+        let root = tmp.path.to_path_buf();
+        let proj = root.join("src/Proj/4_World");
+        let dep = root.join("dep/scripts");
+        write_file(
+            &proj.join("Proj.c"),
+            "class ProjClass { void F() { int projLocal = 1; projLocal = 2; } }",
+        );
+        write_file(
+            &dep.join("Dep.c"),
+            "class DepClass { void G() { int depLocal = 1; depLocal = 2; } }",
+        );
+        let mut ws = Workspace::default();
+        ws.root = root;
+        ws.compiled_dirs.insert(proj);
+        ws.dependency_roots = vec![dep];
+
+        let idx_no = SymbolIndex::build_lenient_with_options(&[ws.clone()], false, false);
+        assert!(idx_no.by_usage.contains_key("projLocal"));
+        assert!(!idx_no.by_usage.contains_key("depLocal"));
+        assert!(idx_no.lookup("DepClass").iter().any(|o| o.symbol.parent.is_none()));
+
+        let idx_all = SymbolIndex::build_lenient_with_options(&[ws], true, false);
+        assert!(idx_all.by_usage.contains_key("depLocal"));
+    }
+
+    #[test]
+    fn index_text_multi_keeps_both_ifdef_branches_and_module() {
+        let code = r#"
+class X
+{
+    #ifdef SERVER
+    void ServerMethod() {}
+    #else
+    void ClientMethod() {}
+    #endif
+}
+"#;
+        let d1: HashSet<String> = HashSet::new();
+        let d2: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let mut index = SymbolIndex::default();
+        index.index_text_multi(
+            "file:///mod/X.c",
+            code,
+            &[d1, d2],
+            true,
+            Some("/mod/config.cpp".to_string()),
+        );
+        assert!(index.lookup("ServerMethod").iter().any(|o| o.symbol.parent.as_deref() == Some("X")));
+        assert!(index.lookup("ClientMethod").iter().any(|o| o.symbol.parent.as_deref() == Some("X")));
+        assert_eq!(
+            index.preferred_module_for_uri("file:///mod/X.c").as_deref(),
+            Some("/mod/config.cpp")
+        );
+        assert!(index.file_env_signature("file:///mod/X.c").is_some());
+    }
+
+    #[test]
+    fn env_signature_ignores_body_edits_but_not_declaration_changes() {
+        let d: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        let uri = "file:///mod/A.c";
+        let code1 = "class A { void F() { int x = 1; } }";
+        let code2 = "class A { void F() { int x = 2; } }";
+        let code3 = "class A { void F(int y) { int x = 2; } }";
+        index.index_text_with_options(uri, code1, &d, true, None);
+        let sig1 = index.file_env_signature(uri).unwrap();
+        index.remove_file(uri);
+        index.index_text_with_options(uri, code2, &d, true, None);
+        let sig2 = index.file_env_signature(uri).unwrap();
+        assert_eq!(sig1, sig2, "body-only edit must keep env signature");
+        index.remove_file(uri);
+        index.index_text_with_options(uri, code3, &d, true, None);
+        let sig3 = index.file_env_signature(uri).unwrap();
+        assert_ne!(sig1, sig3, "declaration change must change env signature");
     }
 
     #[test]

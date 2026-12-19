@@ -251,9 +251,12 @@
 3. **Defines/`#ifdef`:** если понадобятся профили помимо `client`/`server` (произвольные
    наборы define'ов) — расширить профили/CLI; парсинг `script_*.log` для автосбора defines
    не реализован (используются config/preload/settings).
-4. **Производительность:** `build_lenient` парсит файл дважды только если client/server
-   defines различаются и `defines_for(path)` отличается; для больших проектов можно
-   кэшировать индекс/парсинг (persistent index cache).
+4. **Производительность:** реализовано (2026-12-19): in-memory `GlobalEnvironment` cache
+   (Arc, инвалидация по `index_generation`/`file_env_signature`), usages только для
+   project-файлов по умолчанию (`indexDependencyUsages`), параллельный парсинг + directive-scan,
+   persistent dependency snapshot cache (`src/cache.rs`, `$XDG_CACHE_HOME/enforce-script-lsp`),
+   perf-логи и `tools/perf_report.py`. Startup на `dayz-devaliada`: cold ~1.5–1.8 с, warm ~0.6 с
+   (было ~2.66 с; до оптимизаций ~8.84 с). Полный per-file cache для зависимостей не делали.
 5. **Мелкое:** `workspaceFolders` поддерживает только первый folder (не multi-root);
    пост-обработка `config.cpp` watcher'ом зависит от клиента (VS Code поддержан в extension).
 6. **Закрыто 2026-12-19:** `vector * float` false-positive type-checking и

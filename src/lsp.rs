@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 /// LSP Server implementation for Enforce Script
 use tower_lsp::jsonrpc::Result;
@@ -17,7 +17,7 @@ use crate::perf_log::{event, ms};
 use crate::parser::{
     type_ref_base_name, Class, Declaration, Expression, Parser, Program, Span, Statement,
 };
-use crate::semantic::{SemanticAnalyzer, Symbol, SymbolKind, SymbolTable};
+use crate::semantic::{GlobalEnvironment, SemanticAnalyzer, Symbol, SymbolKind, SymbolTable};
 use crate::workspace::Workspace;
 
 /// Options needed to rebuild the workspace when the defines profile or a
@@ -30,6 +30,12 @@ struct LaunchConfig {
     server_defines: Vec<String>,
     client_defines: Vec<String>,
     active_profile: String,
+    /// Collect identifier usages (find-references) inside dependency roots.
+    /// Default false: usages there are ~80-90% of all usages and are only
+    /// needed for find-references, not hover/goto/diagnostics.
+    index_dependency_usages: bool,
+    /// Persistent dependency-index snapshot cache.
+    cache_enabled: bool,
 }
 
 impl LaunchConfig {
@@ -69,7 +75,7 @@ fn build_workspace_and_index(
     launch: &LaunchConfig,
     overrides: &HashMap<PathBuf, String>,
     seed: Option<Workspace>,
-) -> (Workspace, SymbolIndex) {
+) -> (Workspace, Vec<Workspace>, SymbolIndex) {
     let total_start = Instant::now();
     let client_defaults = launch.effective_defaults_for("client");
     let server_defaults = launch.effective_defaults_for("server");
@@ -155,16 +161,160 @@ fn build_workspace_and_index(
             "total_ms": ms(total_start),
         }),
     );
-    let index = SymbolIndex::build_lenient(&workspaces);
-    (active_workspace, index)
+    let index = SymbolIndex::build_lenient_with_options(
+        &workspaces,
+        launch.index_dependency_usages,
+        launch.cache_enabled,
+    );
+    (active_workspace, workspaces, index)
 }
 
 const PROFILE_COMMAND: &str = "enforceScriptLsp.setDefinesProfile";
+
+/// RAII timer for interactive LSP requests (`request` event on drop).
+struct RequestLogGuard {
+    method: &'static str,
+    uri: String,
+    start: Instant,
+}
+
+impl RequestLogGuard {
+    fn new(method: &'static str, uri: String) -> Self {
+        RequestLogGuard {
+            method,
+            uri,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for RequestLogGuard {
+    fn drop(&mut self) {
+        event(
+            "request",
+            serde_json::json!({
+                "method": self.method,
+                "uri": self.uri,
+                "ms": ms(self.start),
+            }),
+        );
+    }
+}
+
+const ENV_CACHE_LIMIT: usize = 16;
+
+struct EnvCacheState {
+    generation: u64,
+    entries: HashMap<Option<String>, (Arc<GlobalEnvironment>, u64)>,
+    conflicting_modules: Option<HashSet<String>>,
+    tick: u64,
+    builds: u64,
+    hits: u64,
+}
+
+impl Default for EnvCacheState {
+    fn default() -> Self {
+        EnvCacheState {
+            generation: u64::MAX,
+            entries: HashMap::new(),
+            conflicting_modules: None,
+            tick: 0,
+            builds: 0,
+            hits: 0,
+        }
+    }
+}
+
+/// Return the cached `GlobalEnvironment` for the document (preferred-module
+/// variant only when the index actually has duplicate plain classes). Blocking
+/// single-flight: the first miss for a generation builds the environment while
+/// holding the cache mutex, so concurrent analyses wait instead of building
+/// several copies. Lock order is always env_cache -> symbol_index read; index
+/// mutations only bump `index_generation` (never lock env_cache while holding
+/// the symbol index write lock), so this cannot deadlock.
+fn cached_global_environment(
+    uri: &str,
+    symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
+    env_cache: &Arc<Mutex<EnvCacheState>>,
+    index_generation: &Arc<AtomicU64>,
+) -> (Option<Arc<GlobalEnvironment>>, bool, f64) {
+    let start = Instant::now();
+    let generation = index_generation.load(Ordering::SeqCst);
+    let mut state = env_cache.lock().unwrap();
+    if state.generation != generation {
+        state.generation = generation;
+        state.entries.clear();
+        state.conflicting_modules = None;
+    }
+    let index_guard = symbol_index.read().unwrap();
+    let Some(index) = index_guard.as_ref() else {
+        return (None, false, ms(start));
+    };
+    if state.conflicting_modules.is_none() {
+        state.conflicting_modules = Some(index.conflicting_class_modules());
+    }
+    let preferred = index.preferred_module_for_uri(uri);
+    let key = match preferred {
+        Some(module)
+            if state
+                .conflicting_modules
+                .as_ref()
+                .is_some_and(|modules| modules.contains(&module)) =>
+        {
+            Some(module)
+        }
+        _ => None,
+    };
+    state.tick += 1;
+    let tick = state.tick;
+    let hit_env = state.entries.get_mut(&key).map(|(env, last_used)| {
+        *last_used = tick;
+        env.clone()
+    });
+    if let Some(env) = hit_env {
+        state.hits += 1;
+        return (Some(env), true, ms(start));
+    }
+    let build_start = Instant::now();
+    let env = index.environment_for_preferred_module(key.as_deref());
+    let build_ms = ms(build_start);
+    state.builds += 1;
+    if state.entries.len() >= ENV_CACHE_LIMIT
+        && let Some(evict_key) = state
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(k, _)| k.clone())
+    {
+        state.entries.remove(&evict_key);
+    }
+    state.entries.insert(key.clone(), (env.clone(), tick));
+    event(
+        "env.build",
+        serde_json::json!({
+            "ms": build_ms,
+            "key": key.as_deref().unwrap_or("shared"),
+            "entries": state.entries.len(),
+            "builds": state.builds,
+            "hits": state.hits,
+            "conflicting_modules": state
+                .conflicting_modules
+                .as_ref()
+                .map(|modules| modules.len())
+                .unwrap_or(0),
+            "rss_mb": crate::perf_log::rss_mb(),
+        }),
+    );
+    (Some(env), false, ms(start))
+}
 
 pub struct Backend {
     client: Client,
     documents: Arc<DashMap<String, DocumentData>>,
     workspace: Arc<RwLock<Option<Workspace>>>,
+    /// Both define-profile workspaces (client + server), kept to parse open
+    /// files leniently across both `#ifdef` branches during reindex.
+    all_workspaces: Arc<RwLock<Vec<Workspace>>>,
     symbol_index: Arc<RwLock<Option<SymbolIndex>>>,
     launch: Arc<RwLock<Option<LaunchConfig>>>,
     lint_config: Arc<RwLock<LintConfig>>,
@@ -177,6 +327,12 @@ pub struct Backend {
     /// Separate debounce generation for workspace/index rebuilds (config.cpp
     /// changes can invalidate compiled dirs and defines for every file).
     workspace_rebuild_gen: Arc<AtomicU64>,
+    /// Monotonic generation of the symbol index; bumped on every index mutation
+    /// (new index, reindex, workspace rebuild). Env cache invalidates lazily
+    /// when it sees a different generation.
+    index_generation: Arc<AtomicU64>,
+    /// Cached immutable `GlobalEnvironment` variants (see cached_global_environment).
+    env_cache: Arc<Mutex<EnvCacheState>>,
 }
 
 struct DocumentData {
@@ -193,6 +349,7 @@ impl Backend {
             client,
             documents: Arc::new(DashMap::new()),
             workspace: Arc::new(RwLock::new(None)),
+            all_workspaces: Arc::new(RwLock::new(Vec::new())),
             symbol_index: Arc::new(RwLock::new(None)),
             launch: Arc::new(RwLock::new(None)),
             lint_config: Arc::new(RwLock::new(LintConfig::default())),
@@ -200,6 +357,8 @@ impl Backend {
             dirty: Arc::new(DashMap::new()),
             reindex_gen: Arc::new(AtomicU64::new(0)),
             workspace_rebuild_gen: Arc::new(AtomicU64::new(0)),
+            index_generation: Arc::new(AtomicU64::new(0)),
+            env_cache: Arc::new(Mutex::new(EnvCacheState::default())),
         }
     }
 
@@ -289,11 +448,14 @@ impl Backend {
         let gen_counter = self.workspace_rebuild_gen.clone();
         let launch = self.launch.clone();
         let workspace = self.workspace.clone();
+        let all_workspaces = self.all_workspaces.clone();
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
+        let index_generation = self.index_generation.clone();
+        let env_cache = self.env_cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
             if generation != gen_counter.load(Ordering::SeqCst) {
@@ -312,11 +474,13 @@ impl Backend {
             .await
             .ok();
             let build_ms = ms(t);
-            let Some((new_ws, new_index)) = built else {
+            let Some((new_ws, new_workspaces, new_index)) = built else {
                 return;
             };
             *workspace.write().unwrap() = Some(new_ws);
+            *all_workspaces.write().unwrap() = new_workspaces;
             *symbol_index.write().unwrap() = Some(new_index);
+            index_generation.fetch_add(1, Ordering::SeqCst);
             let open: Vec<(String, String)> = documents
                 .iter()
                 .map(|d| (d.key().clone(), d.value().text.clone()))
@@ -333,6 +497,8 @@ impl Backend {
                     &lint_config,
                     &documents,
                     &client,
+                    &env_cache,
+                    &index_generation,
                 )
                 .await;
             }
@@ -343,6 +509,7 @@ impl Backend {
                     "reanalyze_ms": ms(t),
                     "docs": docs_count,
                     "total_ms": ms(total_start),
+                    "rss_mb": crate::perf_log::rss_mb(),
                 }),
             );
         });
@@ -358,6 +525,8 @@ impl Backend {
             &self.lint_config,
             &self.documents,
             &self.client,
+            &self.env_cache,
+            &self.index_generation,
         )
         .await;
     }
@@ -377,6 +546,35 @@ impl Backend {
             .unwrap_or_default()
     }
 
+    /// Active defines sets across all profiles for a document uri (deduplicated).
+    fn defines_sets_for_uri(
+        uri: &str,
+        workspaces: &Arc<RwLock<Vec<Workspace>>>,
+    ) -> Vec<HashSet<String>> {
+        let Some(path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else {
+            return Vec::new();
+        };
+        let guard = workspaces.read().unwrap();
+        let mut sets: Vec<HashSet<String>> = Vec::new();
+        for ws in guard.iter() {
+            let defines = ws.defines_for(&path);
+            if !sets.contains(&defines) {
+                sets.push(defines);
+            }
+        }
+        sets
+    }
+
+    /// Determine the owning module (`config.cpp` path) for a document uri.
+    fn module_for_uri(
+        uri: &str,
+        workspace: &Arc<RwLock<Option<Workspace>>>,
+    ) -> Option<String> {
+        let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+        let guard = workspace.read().unwrap();
+        guard.as_ref().and_then(|ws| ws.module_key_for(&path))
+    }
+
     /// Debounce the re-index: after the last change, re-index the dirty files and
     /// re-analyze open documents so cross-file symbols (and diagnostics) settle.
     fn schedule_reindex(&self) {
@@ -384,11 +582,14 @@ impl Backend {
         let dirty = self.dirty.clone();
         let gen_counter = self.reindex_gen.clone();
         let workspace = self.workspace.clone();
+        let all_workspaces = self.all_workspaces.clone();
         let symbol_index = self.symbol_index.clone();
         let lenient_member_scope = self.lenient_member_scope.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
+        let index_generation = self.index_generation.clone();
+        let env_cache = self.env_cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
             if generation != gen_counter.load(Ordering::SeqCst) {
@@ -399,21 +600,42 @@ impl Backend {
                 .iter()
                 .map(|d| (d.key().clone(), d.value().clone()))
                 .collect();
-            dirty.clear();
             let changed_count = changed.len();
             let t = Instant::now();
             let mut defines_ms = 0.0f64;
+            let mut env_changed = false;
             {
                 let mut guard = symbol_index.write().unwrap();
-                if let Some(index) = guard.as_mut() {
-                    for (uri, text) in &changed {
-                        let td = Instant::now();
-                        let defines = Backend::defines_for_uri(uri, &workspace);
-                        defines_ms += ms(td);
-                        index.remove_file(uri);
-                        index.index_text(uri, text, &defines);
+                let Some(index) = guard.as_mut() else {
+                    // Index is still loading/building: keep `dirty` entries for
+                    // initialized() to drain and apply on top of the new index
+                    // (deterministic ordering: load/build -> pending edits ->
+                    // install -> reanalyze open documents).
+                    return;
+                };
+                dirty.clear();
+                for (uri, text) in &changed {
+                    let td = Instant::now();
+                    let defines_sets = Backend::defines_sets_for_uri(uri, &all_workspaces);
+                    let module = Backend::module_for_uri(uri, &workspace);
+                    defines_ms += ms(td);
+                    let old_sig = index.file_env_signature(uri);
+                    index.remove_file(uri);
+                    // Dirty files come from didOpen/didChange: collect
+                    // usages while they are open (even dependency files),
+                    // and parse both client/server branches leniently.
+                    index.index_text_multi(uri, text, &defines_sets, true, module);
+                    let new_sig = index.file_env_signature(uri);
+                    if old_sig != new_sig {
+                        env_changed = true;
                     }
                 }
+            }
+            if env_changed {
+                // Body-only edits do not change GlobalEnvironment; keep the env
+                // cache valid (otherwise every debounced reindex would rebuild
+                // it for all open documents).
+                index_generation.fetch_add(1, Ordering::SeqCst);
             }
             let index_ms = ms(t);
             // Re-analyze open documents so their diagnostics reflect the new index.
@@ -433,6 +655,8 @@ impl Backend {
                     &lint_config,
                     &documents,
                     &client,
+                    &env_cache,
+                    &index_generation,
                 )
                 .await;
             }
@@ -445,6 +669,7 @@ impl Backend {
                     "reanalyze_docs": docs_count,
                     "reanalyze_ms": ms(t),
                     "total_ms": ms(total_start),
+                    "rss_mb": crate::perf_log::rss_mb(),
                 }),
             );
         });
@@ -459,6 +684,8 @@ impl Backend {
     lint_config: &Arc<RwLock<LintConfig>>,
     documents: &Arc<DashMap<String, DocumentData>>,
     client: &Client,
+    env_cache: &Arc<Mutex<EnvCacheState>>,
+    index_generation: &Arc<AtomicU64>,
 ) {
     let analyze_start = Instant::now();
     if is_layout_uri(uri) {
@@ -555,21 +782,27 @@ impl Backend {
     let parse_ms = ms(t);
 
     let mut env_ms = 0.0f64;
+    let mut env_cache_hit = false;
     let mut semantic_ms = 0.0f64;
     let symbol_table = if let Some(ref prog) = program {
         let mut analyzer = SemanticAnalyzer::new();
-        // Resolve cross-file identifiers (globals, inherited members). While
-        // the index is still building, suppress "undefined identifier"
-        // warnings — cross-file symbols would otherwise read as undefined.
-        let t = Instant::now();
-        let index_ready = {
-            let index = symbol_index.read().unwrap();
-            if let Some(index) = index.as_ref() {
-                analyzer.set_global_environment(index.environment_for_uri(uri));
-            }
-            index.is_some()
-        };
-        env_ms = ms(t);
+        // Resolve cross-file identifiers (globals, inherited members). The
+        // environment is immutable and cached across documents (keyed by the
+        // index generation and, only when duplicate plain classes exist, the
+        // preferred module). While the index is still building, suppress
+        // "undefined identifier" warnings.
+        let (env, hit, ems) = cached_global_environment(
+            uri,
+            symbol_index,
+            env_cache,
+            index_generation,
+        );
+        env_cache_hit = hit;
+        env_ms = ems;
+        let index_ready = env.is_some();
+        if let Some(env) = env {
+            analyzer.set_global_environment_shared(env);
+        }
         analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
         analyzer.set_suppress_undefined(!index_ready);
         let t = Instant::now();
@@ -667,6 +900,7 @@ impl Backend {
             "lex_ms": lex_ms,
             "parse_ms": parse_ms,
             "env_ms": env_ms,
+            "env_cache_hit": env_cache_hit,
             "semantic_ms": semantic_ms,
             "lint_ms": lint_ms,
             "publish_ms": publish_ms,
@@ -1195,6 +1429,14 @@ fn extract_named_string_array(opts: &Option<serde_json::Value>, key: &str) -> Ve
 /// initialization options (default empty).
 fn extract_default_defines(opts: &Option<serde_json::Value>) -> Vec<String> {
     extract_named_string_array(opts, "defaultDefines")
+}
+
+/// Extract a boolean initializationOption (`key`, fallback `default`).
+fn extract_bool_option(opts: &Option<serde_json::Value>, key: &str, default: bool) -> bool {
+    opts.as_ref()
+        .and_then(|value| value.get(key))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(default)
 }
 
 /// Extract `activeProfile` (`client` or `server`; default `client`).
@@ -2064,6 +2306,20 @@ impl LanguageServer for Backend {
                     "clientDefines",
                 );
                 let active_profile = extract_active_profile(&params.initialization_options);
+                let index_dependency_usages = extract_bool_option(
+                    &params.initialization_options,
+                    "indexDependencyUsages",
+                    false,
+                );
+                let cache_env_enabled = !matches!(
+                    std::env::var("ENFORCE_LSP_CACHE").ok().as_deref(),
+                    Some("0" | "false" | "off" | "FALSE" | "OFF")
+                );
+                let cache_enabled = extract_bool_option(
+                    &params.initialization_options,
+                    "cacheEnabled",
+                    true,
+                ) && cache_env_enabled;
                 let launch = LaunchConfig {
                     root: root.clone(),
                     dependency_roots,
@@ -2071,6 +2327,8 @@ impl LanguageServer for Backend {
                     server_defines,
                     client_defines,
                     active_profile,
+                    index_dependency_usages,
+                    cache_enabled,
                 };
                 let effective = launch.effective_defaults();
                 let workspace = Workspace::build(
@@ -2092,6 +2350,7 @@ impl LanguageServer for Backend {
                         "compiled_dirs": workspace.compiled_dirs.len(),
                     }),
                 );
+                *self.all_workspaces.write().unwrap() = vec![workspace.clone()];
                 *self.workspace.write().unwrap() = Some(workspace);
                 *self.launch.write().unwrap() = Some(launch);
             }
@@ -2184,25 +2443,69 @@ impl LanguageServer for Backend {
                 return Some(build_workspace_and_index(&launch, &overrides, seed));
             }
             let ws = ws.read().unwrap();
-            ws.as_ref().map(|workspace| (workspace.clone(), SymbolIndex::build(workspace)))
+            ws.as_ref().map(|workspace| {
+                (
+                    workspace.clone(),
+                    vec![workspace.clone()],
+                    SymbolIndex::build(workspace),
+                )
+            })
         })
         .await
         .ok()
         .flatten();
 
-        let Some((active_workspace, index)) = built else {
+        let Some((active_workspace, built_workspaces, mut index)) = built else {
             return;
         };
         let build_ms = ms(start);
+        // Deterministic ordering when files were opened/edited while the index
+        // was loading/building: apply pending edits on top of the loaded/built
+        // index BEFORE installing it, then re-analyze open documents.
+        let pending: Vec<(String, String)> = {
+            let keys: Vec<String> = self.dirty.iter().map(|d| d.key().clone()).collect();
+            let mut edits = Vec::new();
+            for key in keys {
+                if let Some((_, text)) = self.dirty.remove(&key) {
+                    edits.push((key, text));
+                }
+            }
+            edits
+        };
+        let mut pending_applied = 0usize;
+        for (uri, text) in &pending {
+            if is_layout_uri(uri) {
+                continue;
+            }
+            let Ok(url) = Url::parse(uri) else { continue };
+            let Ok(path) = url.to_file_path() else { continue };
+            let mut defines_sets: Vec<HashSet<String>> = Vec::new();
+            for ws in &built_workspaces {
+                let defines = ws.defines_for(&path);
+                if !defines_sets.contains(&defines) {
+                    defines_sets.push(defines);
+                }
+            }
+            let module = active_workspace.module_key_for(&path);
+            index.remove_file(uri);
+            index.index_text_multi(uri, text, &defines_sets, true, module);
+            pending_applied += 1;
+        }
         let n = index.by_name.len();
         *self.workspace.write().unwrap() = Some(active_workspace);
+        *self.all_workspaces.write().unwrap() = built_workspaces;
         *self.symbol_index.write().unwrap() = Some(index);
+        self.index_generation.fetch_add(1, Ordering::SeqCst);
 
         // Re-analyze documents opened while the index was building, so their
         // diagnostics get cross-file resolution (they were analyzed without it).
         let t = Instant::now();
         self.reanalyze_open_documents().await;
         let reanalyze_ms = ms(t);
+        let (env_builds, env_hits) = {
+            let state = self.env_cache.lock().unwrap();
+            (state.builds, state.hits)
+        };
         event(
             "startup.ready",
             serde_json::json!({
@@ -2210,6 +2513,10 @@ impl LanguageServer for Backend {
                 "build_ms": build_ms,
                 "reanalyze_ms": reanalyze_ms,
                 "open_docs": self.documents.len(),
+                "pending_edits": pending_applied,
+                "env_builds": env_builds,
+                "env_hits": env_hits,
+                "rss_mb": crate::perf_log::rss_mb(),
                 "total_ms": crate::perf_log::uptime_ms(),
             }),
         );
@@ -2259,6 +2566,62 @@ impl LanguageServer for Backend {
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri.to_string();
         self.documents.remove(&uri);
+        if is_layout_uri(&uri) || is_config_cpp_uri(&uri) {
+            return;
+        }
+        let Ok(url) = Url::parse(&uri) else { return };
+        let Ok(path) = url.to_file_path() else { return };
+        // While a dependency-root file is open, its edits/usages are tracked in
+        // the index. On close, re-index it from disk with the dependency policy
+        // (symbols kept, usages dropped) so it returns to the baseline state.
+        let info = {
+            let guard = self.workspace.read().unwrap();
+            let Some(ws) = guard.as_ref() else { return };
+            if ws.is_compiled(&path) {
+                return;
+            }
+            if !ws.dependency_roots.iter().any(|root| path.starts_with(root)) {
+                return;
+            }
+            Some(ws.module_key_for(&path))
+        };
+        let Some(module) = info else { return };
+        let defines_sets = {
+            let guard = self.all_workspaces.read().unwrap();
+            let mut sets: Vec<HashSet<String>> = Vec::new();
+            for ws in guard.iter() {
+                let defines = ws.defines_for(&path);
+                if !sets.contains(&defines) {
+                    sets.push(defines);
+                }
+            }
+            sets
+        };
+        let changed = {
+            let mut guard = self.symbol_index.write().unwrap();
+            let Some(index) = guard.as_mut() else { return };
+            let old_sig = index.file_env_signature(&uri);
+            index.remove_file(&uri);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    index.index_text_multi(&uri, &text, &defines_sets, false, module);
+                    let new_sig = index.file_env_signature(&uri);
+                    old_sig != new_sig
+                }
+                Err(_) => true,
+            }
+        };
+        if changed {
+            self.index_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        event(
+            "dep_close_reindex",
+            serde_json::json!({
+                "uri": uri,
+                "usages": false,
+                "env_changed": changed,
+            }),
+        );
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
@@ -2296,6 +2659,7 @@ impl LanguageServer for Backend {
     }
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri.to_string();
+        let _log = RequestLogGuard::new("completion", uri.clone());
         let position = params.text_document_position.position;
 
         let items = self.get_completions(&uri, position);
@@ -2307,6 +2671,7 @@ impl LanguageServer for Backend {
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri.to_string();
+        let _log = RequestLogGuard::new("semantic_tokens", uri.clone());
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
@@ -2364,6 +2729,7 @@ impl LanguageServer for Backend {
             .text_document
             .uri
             .to_string();
+        let _log = RequestLogGuard::new("hover", uri.clone());
         let position = params.text_document_position_params.position;
 
         Ok(self.get_hover(&uri, position))
@@ -2375,6 +2741,7 @@ impl LanguageServer for Backend {
             .text_document
             .uri
             .to_string();
+        let _log = RequestLogGuard::new("signature_help", uri.clone());
         let position = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -2416,6 +2783,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let uri_str = uri.to_string();
+        let _log = RequestLogGuard::new("goto_definition", uri_str.clone());
 
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
@@ -2558,6 +2926,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
         let uri_str = uri.to_string();
+        let _log = RequestLogGuard::new("references", uri_str.clone());
 
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
@@ -2647,6 +3016,7 @@ impl LanguageServer for Backend {
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
         let uri = params.text_document.uri.to_string();
+        let _log = RequestLogGuard::new("document_symbol", uri.clone());
         let symbols = self.get_document_symbols(&uri);
 
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
@@ -2689,6 +3059,7 @@ impl LanguageServer for Backend {
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
         // TODO: Implement folding ranges
         let uri = params.text_document.uri.to_string();
+        let _log = RequestLogGuard::new("folding_range", uri.clone());
         let mut ranges = Vec::new();
 
         if let Some(doc) = self.documents.get(&uri)
@@ -3039,6 +3410,8 @@ class Test {
             server_defines: Vec::new(),
             client_defines: Vec::new(),
             active_profile: "server".to_string(),
+            index_dependency_usages: false,
+            cache_enabled: false,
         };
         let server = launch.effective_defaults();
         assert!(server.contains(&"SERVER".to_string()));

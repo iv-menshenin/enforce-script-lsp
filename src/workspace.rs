@@ -1,10 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use regex::Regex;
 
 use crate::perf_log::{event, ms};
+
+static DIR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"dir\s*=\s*"([^"]*)""#).expect("valid dir regex"));
+static FILES_ARRAY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"files\[\]\s*=\s*\{([^}]*)\}"#).expect("valid files regex"));
+static DEFINES_ARRAY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"defines\[\]\s*=\s*\{([^}]*)\}"#).expect("valid defines regex"));
+static STRING_LIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]*)""#).expect("valid string regex"));
 
 /// One module's `config.cpp` (a `CfgMods` entry).
 #[derive(Debug, Clone)]
@@ -32,34 +42,24 @@ impl ModuleConfig {
 pub fn parse_config(path: &Path, text: &str) -> ModuleConfig {
     ModuleConfig {
         path: path.to_path_buf(),
-        dir: extract_string(text, "dir"),
-        files: extract_string_array(text, "files"),
-        defines: extract_string_array(text, "defines"),
+        dir: extract_string(text),
+        files: extract_string_array(text, &FILES_ARRAY_RE),
+        defines: extract_string_array(text, &DEFINES_ARRAY_RE),
     }
 }
 
-/// Extract a single `key = "value"` string assignment.
-fn extract_string(text: &str, key: &str) -> Option<String> {
-    let re = Regex::new(&format!(r#"{}\s*=\s*"([^"]*)""#, key)).ok()?;
-    re.captures(text).map(|c| c[1].to_string())
+/// Extract a single `dir = "value"` string assignment.
+fn extract_string(text: &str) -> Option<String> {
+    DIR_RE.captures(text).map(|c| c[1].to_string())
 }
 
 /// Extract all string literals from every `key[] = { "a", "b" }` array in the text.
 /// `files[]` appears once per script module (game/world/mission), so we gather all.
-fn extract_string_array(text: &str, key: &str) -> Vec<String> {
+fn extract_string_array(text: &str, array_re: &Regex) -> Vec<String> {
     let mut result = Vec::new();
-    let array_re = match Regex::new(&format!(r#"{}\[\]\s*=\s*\{{([^}}]*)\}}"#, key)) {
-        Ok(re) => re,
-        Err(_) => return result,
-    };
-    let str_re = match Regex::new(r#""([^"]*)""#) {
-        Ok(re) => re,
-        Err(_) => return result,
-    };
-
     for caps in array_re.captures_iter(text) {
         let inner = &caps[1];
-        for s in str_re.captures_iter(inner) {
+        for s in STRING_LIT_RE.captures_iter(inner) {
             result.push(s[1].to_string());
         }
     }

@@ -2,6 +2,7 @@
 /// Performs type checking, scope resolution, and builds symbol table
 use crate::parser::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// C++ engine constants/enums that are available in vanilla scripts without a
 /// script-side declaration. The analyzer flags these as "Undefined identifier"
@@ -261,7 +262,7 @@ pub struct SemanticAnalyzer {
     errors: Vec<String>,
     warnings: Vec<String>,
     class_hierarchy: HashMap<String, Option<String>>, // class -> parent class
-    global_env: GlobalEnvironment,
+    global_env: Arc<GlobalEnvironment>,
     current_return_type: Option<TypeRef>,
     /// Lenient member scoping: treat a bare name as defined if it's a member of
     /// *any* class (default false — strict namespace model).
@@ -337,14 +338,20 @@ impl SemanticAnalyzer {
             errors: Vec::new(),
             warnings: Vec::new(),
             class_hierarchy: HashMap::new(),
-            global_env: GlobalEnvironment::default(),
+            global_env: Arc::new(GlobalEnvironment::default()),
             current_return_type: None,
             lenient_member_scope: false,
             suppress_undefined: false,
         }
     }
 
+    #[allow(dead_code)] // test/convenience wrapper; the LSP uses the shared Arc setter
     pub fn set_global_environment(&mut self, env: GlobalEnvironment) {
+        self.global_env = Arc::new(env);
+    }
+
+    /// Share an immutable, cached `GlobalEnvironment` instead of cloning it.
+    pub fn set_global_environment_shared(&mut self, env: Arc<GlobalEnvironment>) {
         self.global_env = env;
     }
 

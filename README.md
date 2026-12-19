@@ -238,6 +238,8 @@ In `opencode.jsonc`:
 | `lintMaxConcat` | `number` | `15` | Max `+` operators in one expression before the `Formula too complex` lint error. |
 | `lintMaxLogical` | `number` | `8` | Max `||`/`&&` operators in one expression. |
 | `lenientMemberScope` | `boolean` | `false` | Treat a bare name as defined if it's a member of *any* class. Affects diagnostics and navigation only — completion always stays strict. |
+| `indexDependencyUsages` | `boolean` | `false` | Collect identifier usages (find-references) inside dependency roots (vanilla/Expansion/COT/CF). Off by default: cuts ~800k usages to ~55k (faster startup, ~35% less memory); project usages and references to vanilla symbols from project files still work. Set `true` for the old behaviour (find-references will also list dependency-file occurrences). |
+| `cacheEnabled` | `boolean` | `true` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache/enforce-script-lsp`). Disable via this option or env `ENFORCE_LSP_CACHE=0`. |
 
 The project root is taken from the LSP `rootUri` (the opened folder) or the first
 `workspaceFolders` entry — no configuration needed for a single mod.
@@ -276,11 +278,15 @@ ls -li /proc/$(pgrep -f 'enforce-script-lsp --stdio')/exe   # "(deleted)" = stal
   module keys and `.styles` style names
 - **`layout.rs`** - `.layout` GUI parser/validator (diagnostics for brace/attribute/style/widget errors)
 - **`index.rs`** - cross-file `SymbolIndex` (name → occurrences) + class hierarchy; builds
-  leniently across client/server profiles with parallel parsing (files without preprocessor
-  directives are parsed once)
+  leniently across client/server profiles with parallel parsing (files whose directives do not
+  depend on differing defines are parsed once); project files collect find-references usages,
+  dependency roots only when `indexDependencyUsages` is enabled
+- **`cache.rs`** - persistent dependency-index snapshot cache (content-addressed binary
+  snapshot validated by format version, checksum and dependency/config/defines fingerprint;
+  ~11 MB / ~75 ms load on `dayz-devaliada`)
 - **`lint.rs`** - Enforce-specific lint checks
-- **`perf_log.rs`** - JSONL performance logger (startup/request phases; enabled by the LSP
-  entry point only, so tests do not write logs)
+- **`perf_log.rs`** - JSONL performance logger (startup/request/cache/env phases; enabled by
+  the LSP entry point only, so tests do not write logs)
 - **`lsp.rs`** - LSP server implementation using tower-lsp
 - **`main.rs`** - Entry point that starts the LSP server
 
@@ -290,9 +296,14 @@ The LSP writes one JSONL log per server run to `/var/logs/enforce-script-lsp/`
 (override with `ENFORCE_LSP_LOG_DIR`; falls back to `/tmp/enforce-script-lsp/logs/`
 when the directory is not writable). Events cover workspace build/derivation,
 parallel index parse (file/attempt counts, slowest files), identity resolution,
-per-document analysis (`env_ms`, `semantic_ms`, `lint_ms`), debounced re-index,
-profile switch and `config.cpp` rebuilds. Each line carries `ts_ms`, `uptime_ms`,
-`pid`, `event`.
+per-document analysis (`env_ms`, `env_cache_hit`, `semantic_ms`, `lint_ms`), debounced
+re-index, profile switch and `config.cpp` rebuilds. Cache events: `cache.lookup`,
+`cache.hit`, `cache.miss` (with reason), `cache.save`, `cache.evict`, `cache.disabled`;
+env cache: `env.build`; interactive `request` latency (`hover`, `goto_definition`,
+`references`, `completion`, …); `startup.ready` includes `env_builds`, `env_hits`,
+`pending_edits`, `rss_mb`. Each line carries `ts_ms`, `uptime_ms`, `pid`, `event`.
+Summarize logs with `tools/perf_report.py` (startup phases, cache hit/miss, env medians,
+request p50/p95).
 
 ### Key Data Structures
 
@@ -358,8 +369,12 @@ The implementation follows the official Enforce Script syntax as documented in `
   duplicate names; semantic checks such as `scriptclass` class existence, `ScriptParamsClass`
   vs `reference` fields, `layout` template path resolution and `FindAnyWidget`/`CreateWidgets`
   cross-file checks are planned for a later step.
-- **Persistent index cache** — the index is rebuilt from source on every start; a disk cache
-  with per-file `mtime`/`size` fingerprints would skip re-parsing unchanged files on cold starts.
+- **Persistent index cache** — dependency roots (vanilla/Expansion/COT/CF, ~5.4k files) are
+  cached as one content-addressed binary snapshot (fingerprint includes dependency file
+  metadata, both profile define sets and `config.cpp`/preload state; format version + checksum;
+  atomic write; corrupt/stale cache silently falls back to a full rebuild). Project files
+  (~300) are always parsed fresh. Full per-file incremental cache for arbitrary dependency
+  edits is not implemented (a fingerprint change rebuilds the whole dependency snapshot).
 
 ## 🤝 Contributing
 

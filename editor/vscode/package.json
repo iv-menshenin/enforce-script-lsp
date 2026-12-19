@@ -92,6 +92,16 @@
           "type": "number",
           "default": 8,
           "description": "Maximum '||'/'&&' operators in one expression."
+        },
+        "enforceScriptLsp.indexDependencyUsages": {
+          "type": "boolean",
+          "default": false,
+          "description": "Collect identifier usages (find-references) inside dependency roots (vanilla/Expansion). Off by default: faster startup and much lower memory; find-references still finds project usages."
+        },
+        "enforceScriptLsp.cacheEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the persistent dependency-index snapshot cache (XDG_CACHE_HOME/enforce-script-lsp or ~/.cache/enforce-script-lsp). Disable to always rebuild from scratch."
         }
       }
     },
