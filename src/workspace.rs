@@ -180,7 +180,12 @@ impl Workspace {
             }
         }
 
-        // compiled dirs: map[prefix] + "/" + sub, for each root files[] entry.
+        // compiled dirs: resolve each root config's `files[]` entry to an
+        // existing directory first (`config_dir.parent()/entry` -> standard
+        // `src/mods/<Mod>/config.cpp` with `"<Mod>/.../4_World"`; then
+        // `config_dir/entry`; then `root/entry`), falling back to the legacy
+        // prefix-map mapping (`prefix_map[prefix] + "/" + sub`) for synthetic
+        // layouts where the directory does not exist yet.
         let mut compiled_dirs = HashSet::new();
         for cfg in &configs {
             if !cfg.path.starts_with(root) {
@@ -189,6 +194,27 @@ impl Workspace {
             let dir = cfg.directory();
             for entry in &cfg.files {
                 let (prefix, sub) = split_prefix(entry);
+                let mut resolved = None;
+                if let Some(dir) = dir {
+                    let mut candidates = Vec::new();
+                    if let Some(parent) = dir.parent() {
+                        candidates.push(parent.join(entry));
+                    }
+                    candidates.push(dir.join(entry));
+                    candidates.push(root.join(entry));
+                    resolved = candidates.into_iter().find(|p| p.is_dir());
+                }
+                if let Some(actual) = resolved {
+                    compiled_dirs.insert(actual.clone());
+                    if !prefix.is_empty()
+                        && let Some(parent) = actual.parent()
+                    {
+                        // Keep prefix_map consistent with the resolved layout
+                        // (prefix + "/" + sub == actual).
+                        prefix_map.insert(prefix.to_string(), parent.to_path_buf());
+                    }
+                    continue;
+                }
                 let base = match (dir, prefix_map.get(prefix)) {
                     (_, Some(d)) => Some(d.clone()),
                     (Some(d), None) => Some(d.to_path_buf()),
@@ -625,6 +651,32 @@ class CfgMods
         assert!(ws.is_compiled(&root.join("src/cons/3_Game/foo.c")));
         assert!(ws.is_compiled(&root.join("src/cons/4_World/bar.c")));
         assert!(!ws.is_compiled(&root.join("src/cons/unlisted.c")));
+    }
+
+    #[test]
+    fn test_workspace_nested_mod_config_resolves_relative_to_parent() {
+        let tmp = TestTempDir::new("ws-nested");
+        let root = tmp.path().to_path_buf();
+        let dir = root.join("src/mods/tR_Custom/tR_Devaliada/4_World");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            root.join("src/mods/tR_Custom/config.cpp"),
+            r#"
+class CfgMods
+{
+	class tR_Devaliada { class defs {
+		class worldScriptModule { files[] = { "tR_Custom/tR_Devaliada/4_World" }; };
+	}; };
+};
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::build(&root, Vec::new(), Vec::new());
+        assert!(ws.is_compiled(&dir.join("BanditCamp/OSD_ObjectiveDispatch_BanditCamp.c")));
+        assert_eq!(
+            ws.prefix_map.get("tR_Custom/tR_Devaliada").map(|p| p.as_path()),
+            Some(dir.parent().unwrap())
+        );
     }
 
     #[test]
