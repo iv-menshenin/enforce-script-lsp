@@ -2655,7 +2655,16 @@ fn implementation_locations(
         && def.symbol.kind == SymbolKind::Method
         && let Some(parent) = def.symbol.parent.as_deref()
     {
-        let exclude = if same_file(&def.uri, uri) && position_inside_span(&def.symbol.span, position) {
+        // For a regular class declaration, exclude the declaration under the
+        // cursor (it is the base, not an implementation). In `modded class X`
+        // the declaration is a merge/override of `X` itself, so include it —
+        // otherwise the result depends on whether `implementation` was invoked
+        // from the modded override or from the vanilla base declaration.
+        let is_modded_decl = is_modded_class_doc(class, doc);
+        let exclude = if !is_modded_decl
+            && same_file(&def.uri, uri)
+            && position_inside_span(&def.symbol.span, position)
+        {
             Some((def.uri.as_str(), &def.symbol.span))
         } else {
             None
@@ -4279,20 +4288,50 @@ impl LanguageServer for Backend {
         let Some(identity) = index.resolve_usage_identity(&usage, &local_types) else {
             return Ok(None);
         };
-        let Some(occurrences) = index.by_identity.get(&identity) else {
-            return Ok(None);
-        };
-
-        let locations: Vec<Location> = occurrences
-            .iter()
-            .filter_map(|(u, span)| {
-                Some(Location {
-                    uri: Url::parse(u).ok()?,
-                    range: span_to_range(span),
-                })
+        let mut locations: Vec<Location> = index
+            .by_identity
+            .get(&identity)
+            .map(|occurrences| {
+                occurrences
+                    .iter()
+                    .filter_map(|(u, span)| {
+                        Some(Location {
+                            uri: Url::parse(u).ok()?,
+                            range: span_to_range(span),
+                        })
+                    })
+                    .collect()
             })
-            .collect();
-
+            .unwrap_or_default();
+        if params.context.include_declaration {
+            let target_module = index.preferred_module_for_uri(&uri_str).or_else(|| {
+                let path = Url::parse(&uri_str).ok()?.to_file_path().ok()?;
+                self.workspace
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|ws| ws.module_key_for(&path))
+            });
+            for (decl_uri, span) in collect_identity_declaration_spans(
+                index,
+                &doc,
+                &uri_str,
+                &identity,
+                target_module.as_deref(),
+            ) {
+                if let Ok(url) = Url::parse(&decl_uri) {
+                    locations.push(Location {
+                        uri: url,
+                        range: span_to_range(&span),
+                    });
+                }
+            }
+        }
+        if locations.is_empty() {
+            return Ok(None);
+        }
+        locations.sort_by_key(location_sort_key);
+        locations.dedup_by_key(|loc| location_sort_key(loc));
         Ok(Some(locations))
     }
 
@@ -5625,6 +5664,45 @@ class Test {
         assert!(err.contains("global scope"), "{err}");
         // Global class Foo -> Baz: allowed.
         assert!(try_rename("Foo", "Baz").unwrap().is_some());
+    }
+
+    #[test]
+    fn test_implementation_on_modded_class_override_includes_self() {
+        let mod_uri = "file:///mod/4_World/Mod.c";
+        let base_uri = "file:///vanilla/4_World/Base.c";
+        let code = r#"modded class X {
+    override void Hit() {}
+}
+"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let doc = DocumentData {
+            text: code.to_string(),
+            program: Some(program),
+            symbol_table: Some(analyzer.get_symbol_table().clone()),
+            diagnostics: Vec::new(),
+        };
+        let mut index = SymbolIndex::default();
+        let empty: HashSet<String> = HashSet::new();
+        index.index_text_with_options(base_uri, "class X { void Hit() {} }", &empty, true, None);
+        index.index_text_with_options(mod_uri, code, &empty, true, None);
+        index.resolve_identities();
+        let pos = position_of(code, "Hit() {}");
+        let locs = implementation_locations(
+            &doc,
+            &index,
+            mod_uri,
+            Position::new(pos.line, pos.character),
+        );
+        assert!(
+            locs.iter().any(|l| l.uri.as_str() == mod_uri),
+            "modded override should include itself: {:?}",
+            locs
+        );
     }
 
     #[test]
