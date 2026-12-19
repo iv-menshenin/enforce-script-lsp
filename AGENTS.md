@@ -133,7 +133,8 @@ environment-relevant declarations per file so body-only edits keep the env cache
 
 ### 5.1 Persistent dependency cache (`src/cache.rs`)
 Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params; no
-AST `Parameter.default_value`, signature is already preformatted). Fingerprint (FNV-1a 64)
+AST `Parameter.default_value`, signature is already preformatted; rename-only declaration
+name spans/local defs are skipped for dependencies because rename refuses them). Fingerprint (FNV-1a 64)
 covers format version, `indexDependencyUsages`, workspace root/dependency roots, both profiles'
 `defaultDefines`/`preloadDefines`, all parsed `config.cpp` fields and `(path, size, mtime_ns)`
 of every dependency file. Content-addressed file
@@ -158,10 +159,11 @@ JSONL per run to `/var/logs/enforce-script-lsp/` (env `ENFORCE_LSP_LOG_DIR` over
 `/tmp/enforce-script-lsp/logs/`): workspace build/derive, index parse stats (files, attempts,
 duplicate/skipped parses, directive-scan skips, wall/sum ms, slowest 5 files), identity
 resolution, per-document analysis (`env_ms`/`env_cache_hit`/`semantic_ms`/`lint_ms`/…),
-`env.build`, debounced re-index, profile switch, `config.cpp` rebuild, `cache.lookup`/`hit`/
-`miss`(reason)/`save`/`evict`/`disabled`, `request` latency (hover/goto/references/completion/
-document_symbol/semantic_tokens/folding_range/signature_help), `startup.ready` (env_builds/
-env_hits/pending_edits/rss_mb). Unit tests do not initialize the logger, so they write nothing.
+`env.build`/`env.invalidate`, `dep_close_reindex`, debounced re-index, profile switch,
+`config.cpp` rebuild, `cache.lookup`/`hit`/`miss`(reason)/`save`/`evict`/`disabled`, `request`
+latency (hover/goto/references/completion/workspace_symbol/goto_implementation/
+goto_type_definition/prepare_rename/rename/document_symbol/semantic_tokens/folding_range/
+signature_help), `startup.ready` (env_builds/env_hits/pending_edits/rss_mb). Unit tests do not initialize the logger, so they write nothing.
 `tools/perf_report.py` aggregates the JSONL files.
 
 ### 6. Lint (`src/lint.rs`)
@@ -249,7 +251,9 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Rename** (`prepareRename` + `rename`) - Scope-aware edits from `by_identity` +
   exact declaration name spans; uses parser `name_span`/`member_span`/`type_span`, expands
   method overrides in derived classes, filters duplicate-class modules, refuses
-  keywords/primitives/builtins/dependency-root symbols; edits sorted backwards per file
+  keywords/primitives/builtins/dependency-root symbols; edits sorted backwards per file.
+  No collision pre-check; works on declarations/usages in the active profile's AST (inactive
+  `#ifdef` declarations require switching profile).
 - **Signature Help** - Basic parameter hints for functions and methods
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes

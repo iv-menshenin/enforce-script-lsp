@@ -100,11 +100,14 @@ cargo run --release
 - **Workspace Symbols** - Search symbols across the indexed project/dependencies
   (`workspace/symbol`; case-insensitive substring, prefix/exact ranking, capped)
 
-- **Rename** (with `prepareRename`) - Scope-aware rename based on the identity tree
-  (`g:`/`m:`/`l:`), not textual replacement: renames declarations and usages of the same
-  symbol across files, keeps same-named fields/locals in other scopes untouched, expands
-  method overrides in derived classes, respects duplicate-class module priority, and
-  refuses keywords/primitives/builtins and dependency-root symbols
+- **Rename** (with `prepareRename` + `RenameOptions.prepareProvider`) - Scope-aware rename
+  based on the identity tree (`g:`/`m:`/`l:`), not textual replacement: renames declarations
+  and usages of the same symbol across files, keeps same-named fields/locals in other scopes
+  untouched, expands method overrides in derived classes, respects duplicate-class module
+  priority, and refuses keywords/primitives/builtins and dependency-root symbols. New-name
+  collisions are not pre-checked (run diagnostics after applying); only the active profile's
+  AST is used for declarations under the cursor (switch the defines profile for the other
+  `#ifdef` branch)
 
 - **Signature Help** - Function/method parameter hints
   - Basic signature information
@@ -296,7 +299,7 @@ ls -li /proc/$(pgrep -f 'enforce-script-lsp --stdio')/exe   # "(deleted)" = stal
   dependency roots only when `indexDependencyUsages` is enabled
 - **`cache.rs`** - persistent dependency-index snapshot cache (content-addressed binary
   snapshot validated by format version, checksum and dependency/config/defines fingerprint;
-  ~11 MB / ~75 ms load on `dayz-devaliada`)
+  ~12 MB / ~70 ms load on `dayz-devaliada`; dependency roots skip rename-only name/local spans)
 - **`lint.rs`** - Enforce-specific lint checks
 - **`perf_log.rs`** - JSONL performance logger (startup/request/cache/env phases; enabled by
   the LSP entry point only, so tests do not write logs)
@@ -382,6 +385,9 @@ The implementation follows the official Enforce Script syntax as documented in `
   duplicate names; semantic checks such as `scriptclass` class existence, `ScriptParamsClass`
   vs `reference` fields, `layout` template path resolution and `FindAnyWidget`/`CreateWidgets`
   cross-file checks are planned for a later step.
+- **Rename limitations** — no pre-check for a name collision in the target scope; rename is
+  refused for symbols declared in dependency roots; declarations in the inactive `#ifdef`
+  branch are not in the open document AST (switch `activeProfile`/`--profile` first).
 - **Persistent index cache** — dependency roots (vanilla/Expansion/COT/CF, ~5.4k files) are
   cached as one content-addressed binary snapshot (fingerprint includes dependency file
   metadata, both profile define sets and `config.cpp`/preload state; format version + checksum;
