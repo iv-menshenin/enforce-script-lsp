@@ -30,6 +30,7 @@ profile, and `--server-define NAME` / `--server-defines A,B` provide the server
 define set for this query.
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -42,6 +43,29 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 BIN = os.environ.get("ENF_LSP_BIN", "/opt/enf-lsp/enforce-script-lsp")
+VERBOSE = False
+
+
+def log_verbose(message):
+    if VERBOSE:
+        print(f"lsp_query: {message}", file=sys.stderr)
+
+
+def bin_fingerprint(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        st = os.stat(path)
+        return f"sha256={hashlib.sha256(data).hexdigest()} bytes={st.st_size} mtime={int(st.st_mtime)}"
+    except OSError as exc:
+        return f"unavailable ({exc})"
+
+
+def log_dir_hint():
+    return os.environ.get(
+        "ENFORCE_LSP_LOG_DIR",
+        "/var/logs/enforce-script-lsp",
+    )
 VANILLA_ROOT = (
     "/mnt/deep-space/Steam/steamapps/compatdata/830640/pfx/drive_c/users/"
     "steamuser/Documents/DayZ Projects/scripts"
@@ -281,6 +305,8 @@ def start():
     p = subprocess.Popen(
         [BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     )
+    if VERBOSE:
+        log_verbose(f"server pid={p.pid} bin={BIN} {bin_fingerprint(BIN)} logs={log_dir_hint()}")
     q = queue.Queue()
 
     def reader():
@@ -339,6 +365,20 @@ def initialize_session(
     diagnose_dependency_roots=False,
     non_moddable_classes=None,
 ):
+    initialization_options = {
+        "dependencyRoots": deps,
+        "defaultDefines": defines,
+        "activeProfile": profile,
+        "serverDefines": server_defines,
+        "clientDefines": client_defines,
+        "indexDependencyUsages": index_dependency_usages,
+        "cacheEnabled": cache_enabled,
+        "diagnoseDependencyRoots": diagnose_dependency_roots,
+        "nonModdableClasses": list(non_moddable_classes or []),
+        **(lint_config or {}),
+    }
+    if VERBOSE:
+        log_verbose(f"initialize options: {json.dumps(initialization_options, ensure_ascii=False)}")
     send(
         p,
         {
@@ -348,18 +388,7 @@ def initialize_session(
             "params": {
                 "rootUri": root.as_uri(),
                 "capabilities": {},
-                "initializationOptions": {
-                    "dependencyRoots": deps,
-                    "defaultDefines": defines,
-                    "activeProfile": profile,
-                    "serverDefines": server_defines,
-                    "clientDefines": client_defines,
-                    "indexDependencyUsages": index_dependency_usages,
-                    "cacheEnabled": cache_enabled,
-                    "diagnoseDependencyRoots": diagnose_dependency_roots,
-                    "nonModdableClasses": list(non_moddable_classes or []),
-                    **(lint_config or {}),
-                },
+                "initializationOptions": initialization_options,
             },
         },
     )
@@ -390,6 +419,12 @@ def open_file(
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
     uri = Path(path).resolve().as_uri()
+    if VERBOSE:
+        data = Path(path).read_bytes()
+        log_verbose(
+            f"open file={path} uri={uri} bytes={len(data)} "
+            f"sha256={hashlib.sha256(data).hexdigest()}"
+        )
     initialize_session(
         p,
         q,
@@ -425,7 +460,8 @@ def open_file(
 
 def wait_index(q, timeout=90.0):
     """Wait until the server logs 'indexed symbols' (the index build finished)."""
-    deadline = time.time() + timeout
+    started = time.time()
+    deadline = started + timeout
     while time.time() < deadline:
         m = next_msg(q, 1.0)
         if m is None:
@@ -434,13 +470,23 @@ def wait_index(q, timeout=90.0):
             m.get("method") == "window/logMessage"
             and "indexed symbols" in m["params"]["message"]
         ):
+            if VERBOSE:
+                log_verbose(
+                    f"index ready in {(time.time() - started) * 1000:.1f} ms: "
+                    f"{m['params']['message']}"
+                )
             return True
+    if VERBOSE:
+        log_verbose(f"index NOT ready after {timeout}s (wait_index timeout)")
     return False
 
 
 def request_raw(p, q, msg_id, method, params, timeout=60.0):
+    if VERBOSE:
+        log_verbose(f"request id={msg_id} method={method} params={json.dumps(params, ensure_ascii=False)}")
+    started = time.time()
     send(p, {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
-    deadline = time.time() + timeout
+    deadline = started + timeout
     while time.time() < deadline:
         m = next_msg(q, 1.0)
         if m is None:
@@ -449,7 +495,18 @@ def request_raw(p, q, msg_id, method, params, timeout=60.0):
             # deadline instead of giving up on the first quiet second.
             continue
         if m.get("id") == msg_id:
+            if VERBOSE:
+                elapsed_ms = (time.time() - started) * 1000.0
+                result = m.get("result")
+                err = m.get("error")
+                log_verbose(
+                    f"response id={msg_id} method={method} ms={elapsed_ms:.1f} "
+                    f"error={json.dumps(err, ensure_ascii=False) if err else 'null'} "
+                    f"result={json.dumps(result, ensure_ascii=False)[:2000]}"
+                )
             return m
+    if VERBOSE:
+        log_verbose(f"request timeout id={msg_id} method={method} after {timeout}s")
     return None
 
 
@@ -1011,6 +1068,8 @@ def main():
     ca.add_argument("line", type=int)
 
     args = parser.parse_args(normalize_argv(sys.argv[1:]))
+    global VERBOSE
+    VERBOSE = bool(args.verbose)
 
     if args.cmd == "symbols":
         root = resolve_root_dir(args.root, verbose=args.verbose)

@@ -328,12 +328,17 @@ when the directory is not writable). Events cover workspace build/derivation,
 parallel index parse (file/attempt counts, slowest files), identity resolution,
 per-document analysis (`env_ms`, `env_cache_hit`, `semantic_ms`, `lint_ms`), debounced
 re-index, profile switch and `config.cpp` rebuilds. Cache events: `cache.lookup`,
-`cache.hit`, `cache.miss` (with reason), `cache.save`, `cache.evict`, `cache.disabled`;
-env cache: `env.build`; interactive `request` latency (`hover`, `goto_definition`,
-`references`, `completion`, …); `startup.ready` includes `env_builds`, `env_hits`,
-`pending_edits`, `rss_mb`. Each line carries `ts_ms`, `uptime_ms`, `pid`, `event`.
-Summarize logs with `tools/perf_report.py` (startup phases, cache hit/miss, env medians,
-request p50/p95).
+`cache.hit`, `cache.miss` (with reason), `cache.save`, `cache.evict`, `cache.disabled`
+(with `format_version`/fingerprint); env cache: `env.build`, `env.hit`, `env.cache_clear`,
+`env.invalidate`; `did.open`/`did.change`; `generation.bump` (old/new generation + reason for
+workspace/index); interactive `request` latency (`hover`, `goto_definition`, `references`,
+`completion`, …) with index/doc state snapshot and hover trace (`line`/`character`/`result`/
+`branch`/`reason`/`symbol`/`resolved_type`, `line_text` on miss); `startup.ready` includes
+`index_generation`, workspace generation, `env_builds`, `env_hits`, `pending_edits`, `rss_mb`;
+`process.start` includes exe path/size/mtime. `lsp_query --verbose` prints binary sha256/mtime,
+server pid/log dir, open-file bytes/sha256, index-ready time and raw request/response.
+Each line carries `ts_ms`, `uptime_ms`, `pid`, `event`. Summarize logs with
+`tools/perf_report.py` (startup phases, cache hit/miss, env medians, request p50/p95).
 
 ### Key Data Structures
 

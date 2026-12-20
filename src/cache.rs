@@ -723,6 +723,7 @@ fn log_miss(path: &Path, fingerprint: &str, reason: &str, fingerprint_ms: f64, e
     let mut fields = serde_json::json!({
         "path": path.display().to_string(),
         "fingerprint": fingerprint,
+        "format_version": FORMAT_VERSION,
         "reason": reason,
         "fingerprint_ms": fingerprint_ms,
     });
@@ -752,6 +753,7 @@ pub fn lookup_dependency_snapshot(
         serde_json::json!({
             "path": path.display().to_string(),
             "fingerprint": fingerprint,
+            "format_version": FORMAT_VERSION,
             "dep_files": dep_files.len(),
             "fingerprint_ms": fingerprint_ms,
         }),
@@ -812,6 +814,7 @@ pub fn lookup_dependency_snapshot(
                 serde_json::json!({
                     "path": path.display().to_string(),
                     "fingerprint": fingerprint,
+                    "format_version": FORMAT_VERSION,
                     "files": files.len(),
                     "symbols": symbols,
                     "bytes": bytes_len,
@@ -929,6 +932,7 @@ pub fn save_dependency_snapshot(
         serde_json::json!({
             "path": lookup.path.display().to_string(),
             "fingerprint": lookup.fingerprint,
+            "format_version": FORMAT_VERSION,
             "files": files.len(),
             "bytes": bytes.len(),
             "serialize_ms": serialize_ms,

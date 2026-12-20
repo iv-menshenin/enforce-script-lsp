@@ -173,10 +173,13 @@ fn build_workspace_and_index(
 const PROFILE_COMMAND: &str = "enforceScriptLsp.setDefinesProfile";
 
 /// RAII timer for interactive LSP requests (`request` event on drop).
+/// Carries a snapshot of document/index state and optional trace fields
+/// (result/reason/position) so misses can be diagnosed from JSONL logs.
 struct RequestLogGuard {
     method: &'static str,
     uri: String,
     start: Instant,
+    fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RequestLogGuard {
@@ -185,21 +188,66 @@ impl RequestLogGuard {
             method,
             uri,
             start: Instant::now(),
+            fields: serde_json::Map::new(),
         }
+    }
+
+    fn insert(&mut self, key: &str, value: serde_json::Value) {
+        self.fields.insert(key.to_string(), value);
     }
 }
 
 impl Drop for RequestLogGuard {
     fn drop(&mut self) {
-        event(
-            "request",
-            serde_json::json!({
-                "method": self.method,
-                "uri": self.uri,
-                "ms": ms(self.start),
-            }),
-        );
+        let mut map = serde_json::Map::new();
+        map.insert("method".to_string(), serde_json::Value::String(self.method.to_string()));
+        map.insert("uri".to_string(), serde_json::Value::String(self.uri.clone()));
+        map.insert("ms".to_string(), serde_json::json!(ms(self.start)));
+        for (key, value) in std::mem::take(&mut self.fields) {
+            map.insert(key, value);
+        }
+        event("request", serde_json::Value::Object(map));
     }
+}
+
+/// Increment a generation counter and log an explicit old→new transition with
+/// a reason (used to correlate cache/index invalidation with requests).
+fn bump_generation(
+    counter: &Arc<AtomicU64>,
+    kind: &str,
+    reason: &str,
+    extra: serde_json::Value,
+) -> u64 {
+    let old = counter.fetch_add(1, Ordering::SeqCst);
+    let new = old + 1;
+    let mut map = serde_json::Map::new();
+    map.insert("kind".to_string(), serde_json::json!(kind));
+    map.insert("old_generation".to_string(), serde_json::json!(old));
+    map.insert("new_generation".to_string(), serde_json::json!(new));
+    map.insert("reason".to_string(), serde_json::json!(reason));
+    if let serde_json::Value::Object(extra) = extra {
+        for (k, v) in extra {
+            map.insert(k, v);
+        }
+    }
+    event("generation.bump", serde_json::Value::Object(map));
+    new
+}
+
+/// Stable short fingerprint of the active defines set (sorted FNV-1a) for logs.
+fn defines_fingerprint(defines: &HashSet<String>) -> String {
+    let mut items: Vec<&str> = defines.iter().map(String::as_str).collect();
+    items.sort_unstable();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for item in items {
+        for byte in item.bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
 }
 
 const ENV_CACHE_LIMIT: usize = 16;
@@ -243,9 +291,22 @@ fn cached_global_environment(
     let generation = index_generation.load(Ordering::SeqCst);
     let mut state = env_cache.lock().unwrap();
     if state.generation != generation {
+        let old_generation = state.generation;
+        let entries_cleared = state.entries.len();
         state.generation = generation;
         state.entries.clear();
         state.conflicting_modules = None;
+        if old_generation != u64::MAX {
+            event(
+                "env.cache_clear",
+                serde_json::json!({
+                    "reason": "index_generation_changed",
+                    "old_generation": old_generation,
+                    "new_generation": generation,
+                    "entries_cleared": entries_cleared,
+                }),
+            );
+        }
     }
     let index_guard = symbol_index.read().unwrap();
     let Some(index) = index_guard.as_ref() else {
@@ -274,6 +335,17 @@ fn cached_global_environment(
     });
     if let Some(env) = hit_env {
         state.hits += 1;
+        event(
+            "env.hit",
+            serde_json::json!({
+                "key": key.as_deref().unwrap_or("shared"),
+                "generation": state.generation,
+                "entries": state.entries.len(),
+                "builds": state.builds,
+                "hits": state.hits,
+                "ms": ms(start),
+            }),
+        );
         return (Some(env), true, ms(start));
     }
     let build_start = Instant::now();
@@ -295,6 +367,7 @@ fn cached_global_environment(
         serde_json::json!({
             "ms": build_ms,
             "key": key.as_deref().unwrap_or("shared"),
+            "generation": state.generation,
             "entries": state.entries.len(),
             "builds": state.builds,
             "hits": state.hits,
@@ -338,6 +411,10 @@ pub struct Backend {
     /// (new index, reindex, workspace rebuild). Env cache invalidates lazily
     /// when it sees a different generation.
     index_generation: Arc<AtomicU64>,
+    /// Monotonic generation of the workspace model (configs/defines/styles).
+    workspace_generation: Arc<AtomicU64>,
+    /// Monotonic id assigned to each analyzed document generation.
+    document_generation: Arc<AtomicU64>,
     /// Cached immutable `GlobalEnvironment` variants (see cached_global_environment).
     env_cache: Arc<Mutex<EnvCacheState>>,
 }
@@ -348,6 +425,57 @@ struct DocumentData {
     symbol_table: Option<SymbolTable>,
     #[allow(dead_code)] // Will be used for diagnostic caching in LSP
     diagnostics: Vec<Diagnostic>,
+    /// Monotonic id of the analysis that produced this document snapshot.
+    generation: u64,
+}
+
+/// Structured outcome of a hover lookup for JSONL diagnostics.
+#[derive(Default)]
+struct HoverTrace {
+    branch: &'static str,
+    reason: &'static str,
+    symbol: Option<String>,
+    resolved_type: Option<String>,
+}
+
+impl HoverTrace {
+    fn hit(branch: &'static str, symbol: &str) -> Self {
+        HoverTrace {
+            branch,
+            reason: "",
+            symbol: Some(symbol.to_string()),
+            resolved_type: None,
+        }
+    }
+
+    fn miss(branch: &'static str, reason: &'static str, symbol: Option<&str>) -> Self {
+        HoverTrace {
+            branch,
+            reason,
+            symbol: symbol.map(str::to_string),
+            resolved_type: None,
+        }
+    }
+
+    fn with_type(mut self, ty: &str) -> Self {
+        self.resolved_type = Some(ty.to_string());
+        self
+    }
+
+    fn apply(&self, log: &mut RequestLogGuard) {
+        if !self.branch.is_empty() {
+            log.insert("branch", serde_json::json!(self.branch));
+        }
+        if !self.reason.is_empty() {
+            log.insert("reason", serde_json::json!(self.reason));
+        }
+        if let Some(symbol) = &self.symbol {
+            log.insert("symbol", serde_json::json!(symbol));
+        }
+        if let Some(ty) = &self.resolved_type {
+            log.insert("resolved_type", serde_json::json!(ty));
+        }
+    }
 }
 
 impl Backend {
@@ -372,8 +500,41 @@ impl Backend {
             reindex_gen: Arc::new(AtomicU64::new(0)),
             workspace_rebuild_gen: Arc::new(AtomicU64::new(0)),
             index_generation: Arc::new(AtomicU64::new(0)),
+            workspace_generation: Arc::new(AtomicU64::new(0)),
+            document_generation: Arc::new(AtomicU64::new(0)),
             env_cache: Arc::new(Mutex::new(EnvCacheState::default())),
         }
+    }
+
+    /// Create a request log guard pre-populated with the current index/doc
+    /// state snapshot (generation, document presence/size/AST status).
+    fn request_log(&self, method: &'static str, uri: String) -> RequestLogGuard {
+        let index_ready = self.symbol_index.read().unwrap().is_some();
+        let index_generation = self.index_generation.load(Ordering::SeqCst);
+        let workspace_generation = self.workspace_generation.load(Ordering::SeqCst);
+        let doc = self.documents.get(&uri).map(|d| {
+            (
+                true,
+                d.text.len(),
+                d.generation,
+                d.program.is_some(),
+                d.symbol_table.is_some(),
+            )
+        });
+        let mut log = RequestLogGuard::new(method, uri);
+        log.insert("index_ready", serde_json::json!(index_ready));
+        log.insert("index_generation", serde_json::json!(index_generation));
+        log.insert("workspace_generation", serde_json::json!(workspace_generation));
+        if let Some((open, bytes, generation, program_ok, symbol_table_ok)) = doc {
+            log.insert("doc_open", serde_json::json!(open));
+            log.insert("doc_bytes", serde_json::json!(bytes));
+            log.insert("doc_generation", serde_json::json!(generation));
+            log.insert("doc_program_ok", serde_json::json!(program_ok));
+            log.insert("doc_symbol_table_ok", serde_json::json!(symbol_table_ok));
+        } else {
+            log.insert("doc_open", serde_json::json!(false));
+        }
+        log
     }
 
     async fn reanalyze_open_documents(&self) {
@@ -440,6 +601,12 @@ impl Backend {
         let ws_build_ms = ms(t);
         *self.workspace.write().unwrap() = Some(workspace);
         *self.launch.write().unwrap() = Some(launch);
+        let ws_gen = bump_generation(
+            &self.workspace_generation,
+            "workspace",
+            "profile_switch",
+            serde_json::json!({"from": old_profile, "to": profile}),
+        );
         let t = Instant::now();
         self.reanalyze_open_documents().await;
         event(
@@ -450,6 +617,7 @@ impl Backend {
                 "ws_build_ms": ws_build_ms,
                 "reanalyze_ms": ms(t),
                 "total_ms": ms(start),
+                "workspace_generation": ws_gen,
             }),
         );
         true
@@ -471,6 +639,8 @@ impl Backend {
         let documents = self.documents.clone();
         let client = self.client.clone();
         let index_generation = self.index_generation.clone();
+        let workspace_generation = self.workspace_generation.clone();
+        let document_generation = self.document_generation.clone();
         let env_cache = self.env_cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -496,7 +666,18 @@ impl Backend {
             *workspace.write().unwrap() = Some(new_ws);
             *all_workspaces.write().unwrap() = new_workspaces;
             *symbol_index.write().unwrap() = Some(new_index);
-            index_generation.fetch_add(1, Ordering::SeqCst);
+            let new_index_gen = bump_generation(
+                &index_generation,
+                "index",
+                "workspace_rebuild",
+                serde_json::json!({}),
+            );
+            let new_ws_gen = bump_generation(
+                &workspace_generation,
+                "workspace",
+                "config_change_rebuild",
+                serde_json::json!({}),
+            );
             let open: Vec<(String, String)> = documents
                 .iter()
                 .map(|d| (d.key().clone(), d.value().text.clone()))
@@ -517,6 +698,8 @@ impl Backend {
                     &client,
                     &env_cache,
                     &index_generation,
+                    &workspace_generation,
+                    &document_generation,
                 )
                 .await;
             }
@@ -526,6 +709,8 @@ impl Backend {
                     "ws_index_ms": build_ms,
                     "reanalyze_ms": ms(t),
                     "docs": docs_count,
+                    "index_generation": new_index_gen,
+                    "workspace_generation": new_ws_gen,
                     "total_ms": ms(total_start),
                     "rss_mb": crate::perf_log::rss_mb(),
                 }),
@@ -547,6 +732,8 @@ impl Backend {
             &self.client,
             &self.env_cache,
             &self.index_generation,
+            &self.workspace_generation,
+            &self.document_generation,
         )
         .await;
     }
@@ -611,6 +798,8 @@ impl Backend {
         let documents = self.documents.clone();
         let client = self.client.clone();
         let index_generation = self.index_generation.clone();
+        let workspace_generation = self.workspace_generation.clone();
+        let document_generation = self.document_generation.clone();
         let env_cache = self.env_cache.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -657,12 +846,20 @@ impl Backend {
                 // Body-only edits do not change GlobalEnvironment; keep the env
                 // cache valid (otherwise every debounced reindex would rebuild
                 // it for all open documents).
-                let new_gen = index_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let old_gen = index_generation.load(Ordering::SeqCst);
+                let new_gen = bump_generation(
+                    &index_generation,
+                    "index",
+                    "reindex_env_changed",
+                    serde_json::json!({"changed_files": changed_count}),
+                );
                 event(
                     "env.invalidate",
                     serde_json::json!({
                         "reason": "file_env_signature_changed",
                         "changed_files": changed_count,
+                        "old_generation": old_gen,
+                        "new_generation": new_gen,
                         "generation": new_gen,
                     }),
                 );
@@ -689,6 +886,8 @@ impl Backend {
                     &client,
                     &env_cache,
                     &index_generation,
+                    &workspace_generation,
+                    &document_generation,
                 )
                 .await;
             }
@@ -702,6 +901,7 @@ impl Backend {
                     "reanalyze_ms": ms(t),
                     "total_ms": ms(total_start),
                     "env_changed": env_changed,
+                    "index_generation": index_generation.load(Ordering::SeqCst),
                     "rss_mb": crate::perf_log::rss_mb(),
                 }),
             );
@@ -721,8 +921,11 @@ impl Backend {
     client: &Client,
     env_cache: &Arc<Mutex<EnvCacheState>>,
     index_generation: &Arc<AtomicU64>,
+    workspace_generation: &Arc<AtomicU64>,
+    document_generation: &Arc<AtomicU64>,
 ) {
     let analyze_start = Instant::now();
+    let doc_generation = document_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let suppress_dependency_diagnostics =
         !diagnose_dependency_roots.load(Ordering::Relaxed)
             && uri_is_in_dependency(uri, workspace);
@@ -772,6 +975,7 @@ impl Backend {
                 program: None,
                 symbol_table: None,
                 diagnostics: diagnostics.clone(),
+                generation: doc_generation,
             },
         );
         let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
@@ -785,6 +989,11 @@ impl Backend {
             serde_json::json!({
                 "uri": uri,
                 "layout": true,
+                "doc_generation": doc_generation,
+                "bytes": text.len(),
+                "index_generation": index_generation.load(Ordering::SeqCst),
+                "workspace_generation": workspace_generation.load(Ordering::SeqCst),
+                "index_ready": symbol_index.read().unwrap().is_some(),
                 "layout_ms": layout_ms,
                 "publish_ms": publish_ms,
                 "total_ms": ms(analyze_start),
@@ -797,6 +1006,8 @@ impl Backend {
 
     let t = Instant::now();
     let defines = Self::defines_for_uri(uri, workspace);
+    let defines_count = defines.len();
+    let defines_hash = defines_fingerprint(&defines);
     let defines_ms = ms(t);
 
     let t = Instant::now();
@@ -903,6 +1114,7 @@ impl Backend {
         };
         diagnostics.extend(modded_diags);
     }
+    let program_ok = program.is_some();
 
     documents.insert(
         uri.to_string(),
@@ -911,6 +1123,7 @@ impl Backend {
             program,
             symbol_table,
             diagnostics: diagnostics.clone(),
+            generation: doc_generation,
         },
     );
 
@@ -967,6 +1180,13 @@ impl Backend {
             "uri": uri,
             "layout": false,
             "bytes": text.len(),
+            "doc_generation": doc_generation,
+            "program_ok": program_ok,
+            "defines_count": defines_count,
+            "defines_hash": defines_hash,
+            "index_ready": symbol_index.read().unwrap().is_some(),
+            "index_generation": index_generation.load(Ordering::SeqCst),
+            "workspace_generation": workspace_generation.load(Ordering::SeqCst),
             "defines_ms": defines_ms,
             "lex_ms": lex_ms,
             "parse_ms": parse_ms,
@@ -1154,9 +1374,20 @@ impl Backend {
         collect_members(&type_name, index, doc, partial)
     }
 
-    fn get_hover(&self, uri: &str, position: Position) -> Option<Hover> {
-        let doc = self.documents.get(uri)?;
-        let symbol_name = find_symbol_at_position(&doc.text, position)?;
+    fn get_hover_traced(
+        &self,
+        uri: &str,
+        position: Position,
+    ) -> (Option<Hover>, HoverTrace) {
+        let Some(doc) = self.documents.get(uri) else {
+            return (None, HoverTrace::miss("document", "document_not_open", None));
+        };
+        let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
+            return (
+                None,
+                HoverTrace::miss("symbol", "position_out_of_bounds_or_not_identifier", None),
+            );
+        };
 
         let lenient = self.lenient_member_scope.load(Ordering::Relaxed);
 
@@ -1164,40 +1395,70 @@ impl Backend {
         if let Some(program) = doc.program.as_ref()
             && let Some((object_expr, member)) = find_member_access_at(program, position)
         {
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-                let enclosing = enclosing_class(program, position);
-                let is_super = matches!(object_expr, Expression::Super(_));
-                if let Some(type_name) =
-                    resolve_expr_type(object_expr, &doc, index, enclosing.as_deref())
+            let Some(index_guard) = self.symbol_index.read().ok() else {
+                return (None, HoverTrace::miss("member_access", "index_lock_failed", Some(&member)));
+            };
+            let Some(index) = index_guard.as_ref() else {
+                return (None, HoverTrace::miss("member_access", "index_not_ready", Some(&member)));
+            };
+            let enclosing = enclosing_class(program, position);
+            let is_super = matches!(object_expr, Expression::Super(_));
+            let Some(type_name) =
+                resolve_expr_type(object_expr, &doc, index, enclosing.as_deref())
+            else {
+                return (
+                    None,
+                    HoverTrace::miss("member_access", "member_object_type_unresolved", Some(&member)),
+                );
+            };
+            if is_super {
+                if let Some(occ) =
+                    find_member_in_hierarchy_skip_uri(&type_name, member, index, uri)
                 {
-                    // `super.Member` resolves to the origin/parent declaration, not
-                    // the modded override in the current file.
-                    if is_super {
-                        if let Some(occ) =
-                            find_member_in_hierarchy_skip_uri(&type_name, member, index, uri)
-                        {
-                            return Some(symbol_to_hover(&occ.symbol));
-                        }
-                        return None;
-                    }
-                    if let Some(symbol_table) = doc.symbol_table.as_ref()
-                        && let Some(symbol) = symbol_table.lookup_in_class(&type_name, member)
-                    {
-                        return Some(symbol_to_hover(symbol));
-                    }
-                    if let Some(occ) = find_member_in_hierarchy(&type_name, member, index) {
-                        return Some(symbol_to_hover(&occ.symbol));
-                    }
+                    return (
+                        Some(symbol_to_hover(&occ.symbol)),
+                        HoverTrace::hit("member_access_super", member).with_type(&type_name),
+                    );
                 }
+                return (
+                    None,
+                    HoverTrace::miss("member_access_super", "super_member_not_found", Some(member))
+                        .with_type(&type_name),
+                );
             }
-            return None;
+            if let Some(symbol_table) = doc.symbol_table.as_ref()
+                && let Some(symbol) = symbol_table.lookup_in_class(&type_name, member)
+            {
+                return (
+                    Some(symbol_to_hover(symbol)),
+                    HoverTrace::hit("member_access_doc", member).with_type(&type_name),
+                );
+            }
+            if let Some(occ) = find_member_in_hierarchy(&type_name, member, index) {
+                return (
+                    Some(symbol_to_hover(&occ.symbol)),
+                    HoverTrace::hit("member_access_index", member).with_type(&type_name),
+                );
+            }
+            return (
+                None,
+                HoverTrace::miss("member_access", "member_not_found", Some(member))
+                    .with_type(&type_name),
+            );
         }
 
         // Syntactically a member access (`obj.member`) but the AST walk found
         // nothing — typically the line is inside an inactive `#ifdef` branch.
         // Do not fall back to a same-named global symbol (misleading hover).
         if find_member_context(&doc.text, position).is_some() {
-            return None;
+            return (
+                None,
+                HoverTrace::miss(
+                    "syntactic_member",
+                    "inactive_ifdef_or_no_member_ast",
+                    Some(&symbol_name),
+                ),
+            );
         }
 
         // 1.5. Cursor on a `modded class X` declaration name: hover the origin.
@@ -1205,16 +1466,26 @@ impl Backend {
             && let Some(name) = class_name_at(program, position, &symbol_name)
             && is_modded_class_doc(&name, &doc)
         {
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-                let best = index
-                    .lookup(&name)
-                    .iter()
-                    .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
-                if let Some(m) = best {
-                    return Some(symbol_to_hover(&m.symbol));
-                }
+            let Some(index_guard) = self.symbol_index.read().ok() else {
+                return (None, HoverTrace::miss("modded_class_origin", "index_lock_failed", Some(&name)));
+            };
+            let Some(index) = index_guard.as_ref() else {
+                return (None, HoverTrace::miss("modded_class_origin", "index_not_ready", Some(&name)));
+            };
+            let best = index
+                .lookup(&name)
+                .iter()
+                .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
+            if let Some(m) = best {
+                return (
+                    Some(symbol_to_hover(&m.symbol)),
+                    HoverTrace::hit("modded_class_origin", &name),
+                );
             }
-            return None;
+            return (
+                None,
+                HoverTrace::miss("modded_class_origin", "origin_not_found", Some(&name)),
+            );
         }
 
         // 2. Bare identifier: the enclosing class (and ancestors), then globals.
@@ -1226,12 +1497,19 @@ impl Backend {
             if let Some(symbol_table) = doc.symbol_table.as_ref()
                 && let Some(symbol) = symbol_table.lookup_in_class(&class, &symbol_name)
             {
-                return Some(symbol_to_hover(symbol));
+                return (
+                    Some(symbol_to_hover(symbol)),
+                    HoverTrace::hit("class_member_doc", &symbol_name),
+                );
             }
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref()
+            if let Some(index_guard) = self.symbol_index.read().ok()
+                && let Some(index) = index_guard.as_ref()
                 && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, index)
             {
-                return Some(symbol_to_hover(&occ.symbol));
+                return (
+                    Some(symbol_to_hover(&occ.symbol)),
+                    HoverTrace::hit("class_member_index", &symbol_name),
+                );
             }
         }
 
@@ -1239,23 +1517,35 @@ impl Backend {
         if let Some(symbol_table) = doc.symbol_table.as_ref()
             && let Some(symbol) = symbol_table.lookup(&symbol_name)
         {
-            return Some(symbol_to_hover(symbol));
+            return (
+                Some(symbol_to_hover(symbol)),
+                HoverTrace::hit("local", &symbol_name),
+            );
         }
 
         // 4. Cross-file: a global symbol; in lenient mode, also a same-named
         //    member of another class.
-        if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-            let matches = index.lookup(&symbol_name);
-            let best = matches
-                .iter()
-                .find(|m| is_definition_kind(&m.symbol.kind))
-                .or_else(|| if lenient { matches.first() } else { None });
-            if let Some(m) = best {
-                return Some(symbol_to_hover(&m.symbol));
-            }
+        let Some(index_guard) = self.symbol_index.read().ok() else {
+            return (None, HoverTrace::miss("global", "index_lock_failed", Some(&symbol_name)));
+        };
+        let Some(index) = index_guard.as_ref() else {
+            return (None, HoverTrace::miss("global", "index_not_ready", Some(&symbol_name)));
+        };
+        let matches = index.lookup(&symbol_name);
+        let best = matches
+            .iter()
+            .find(|m| is_definition_kind(&m.symbol.kind))
+            .or_else(|| if lenient { matches.first() } else { None });
+        if let Some(m) = best {
+            return (
+                Some(symbol_to_hover(&m.symbol)),
+                HoverTrace::hit("global", &symbol_name),
+            );
         }
-
-        None
+        (
+            None,
+            HoverTrace::miss("global", "global_not_found", Some(&symbol_name)),
+        )
     }
 
     fn get_document_symbols(&self, uri: &str) -> Vec<DocumentSymbol> {
@@ -3610,6 +3900,12 @@ impl LanguageServer for Backend {
                     launch.dependency_roots.clone(),
                     effective,
                 );
+                let ws_gen = bump_generation(
+                    &self.workspace_generation,
+                    "workspace",
+                    "initialize",
+                    serde_json::json!({"configs": workspace.configs.len()}),
+                );
                 event(
                     "init.total",
                     serde_json::json!({
@@ -3622,6 +3918,7 @@ impl LanguageServer for Backend {
                         "active_profile": launch.active_profile,
                         "configs": workspace.configs.len(),
                         "compiled_dirs": workspace.compiled_dirs.len(),
+                        "workspace_generation": ws_gen,
                     }),
                 );
                 *self.all_workspaces.write().unwrap() = vec![workspace.clone()];
@@ -3789,7 +4086,12 @@ impl LanguageServer for Backend {
         *self.workspace.write().unwrap() = Some(active_workspace);
         *self.all_workspaces.write().unwrap() = built_workspaces;
         *self.symbol_index.write().unwrap() = Some(index);
-        self.index_generation.fetch_add(1, Ordering::SeqCst);
+        let index_gen = bump_generation(
+            &self.index_generation,
+            "index",
+            "startup_ready",
+            serde_json::json!({"indexed_symbols": n}),
+        );
 
         // Re-analyze documents opened while the index was building, so their
         // diagnostics get cross-file resolution (they were analyzed without it).
@@ -3810,6 +4112,8 @@ impl LanguageServer for Backend {
                 "pending_edits": pending_applied,
                 "env_builds": env_builds,
                 "env_hits": env_hits,
+                "index_generation": index_gen,
+                "workspace_generation": self.workspace_generation.load(Ordering::SeqCst),
                 "rss_mb": crate::perf_log::rss_mb(),
                 "total_ms": crate::perf_log::uptime_ms(),
             }),
@@ -3829,7 +4133,21 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let uri = params.text_document.uri.to_string();
+        let version = params.text_document.version;
         let text = params.text_document.text;
+        let defines = Self::defines_for_uri(&uri, &self.workspace);
+        event(
+            "did.open",
+            serde_json::json!({
+                "uri": uri,
+                "version": version,
+                "bytes": text.len(),
+                "defines_count": defines.len(),
+                "defines_hash": defines_fingerprint(&defines),
+                "index_ready": self.symbol_index.read().unwrap().is_some(),
+                "index_generation": self.index_generation.load(Ordering::SeqCst),
+            }),
+        );
         self.analyze_document(&uri, &text).await;
         if is_layout_uri(&uri) {
             return;
@@ -3844,7 +4162,18 @@ impl LanguageServer for Backend {
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let uri = params.text_document.uri.to_string();
+        let version = params.text_document.version;
         if let Some(change) = params.content_changes.into_iter().next() {
+            event(
+                "did.change",
+                serde_json::json!({
+                    "uri": uri,
+                    "version": version,
+                    "bytes": change.text.len(),
+                    "index_ready": self.symbol_index.read().unwrap().is_some(),
+                    "index_generation": self.index_generation.load(Ordering::SeqCst),
+                }),
+            );
             self.analyze_document(&uri, &change.text).await;
             if is_layout_uri(&uri) {
                 return;
@@ -3905,15 +4234,23 @@ impl LanguageServer for Backend {
                 Err(_) => true,
             }
         };
-        if changed {
-            self.index_generation.fetch_add(1, Ordering::SeqCst);
-        }
+        let index_gen = if changed {
+            Some(bump_generation(
+                &self.index_generation,
+                "index",
+                "dep_close_reindex",
+                serde_json::json!({"uri": uri}),
+            ))
+        } else {
+            None
+        };
         event(
             "dep_close_reindex",
             serde_json::json!({
                 "uri": uri,
                 "usages": false,
                 "env_changed": changed,
+                "index_generation": index_gen,
             }),
         );
     }
@@ -3953,7 +4290,7 @@ impl LanguageServer for Backend {
     }
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri.to_string();
-        let _log = RequestLogGuard::new("completion", uri.clone());
+        let _log = self.request_log("completion", uri.clone());
         let position = params.text_document_position.position;
 
         let items = self.get_completions(&uri, position);
@@ -3965,7 +4302,7 @@ impl LanguageServer for Backend {
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri.to_string();
-        let _log = RequestLogGuard::new("semantic_tokens", uri.clone());
+        let _log = self.request_log("semantic_tokens", uri.clone());
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
@@ -4023,10 +4360,28 @@ impl LanguageServer for Backend {
             .text_document
             .uri
             .to_string();
-        let _log = RequestLogGuard::new("hover", uri.clone());
+        let mut log = self.request_log("hover", uri.clone());
         let position = params.text_document_position_params.position;
-
-        Ok(self.get_hover(&uri, position))
+        log.insert("line", serde_json::json!(position.line + 1));
+        log.insert("character", serde_json::json!(position.character + 1));
+        let line_text = self.documents.get(&uri).and_then(|doc| {
+            doc.text
+                .lines()
+                .nth(position.line as usize)
+                .map(|line| line.chars().take(160).collect::<String>())
+        });
+        let (hover, trace) = self.get_hover_traced(&uri, position);
+        log.insert(
+            "result",
+            serde_json::json!(if hover.is_some() { "hit" } else { "miss" }),
+        );
+        trace.apply(&mut log);
+        if hover.is_none()
+            && let Some(line) = line_text
+        {
+            log.insert("line_text", serde_json::json!(line));
+        }
+        Ok(hover)
     }
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
@@ -4035,7 +4390,7 @@ impl LanguageServer for Backend {
             .text_document
             .uri
             .to_string();
-        let _log = RequestLogGuard::new("signature_help", uri.clone());
+        let _log = self.request_log("signature_help", uri.clone());
         let position = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
@@ -4077,7 +4432,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let uri_str = uri.to_string();
-        let _log = RequestLogGuard::new("goto_definition", uri_str.clone());
+        let _log = self.request_log("goto_definition", uri_str.clone());
 
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
@@ -4220,7 +4575,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
         let uri_str = uri.to_string();
-        let _log = RequestLogGuard::new("references", uri_str.clone());
+        let _log = self.request_log("references", uri_str.clone());
 
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
@@ -4340,7 +4695,7 @@ impl LanguageServer for Backend {
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
         let uri = params.text_document.uri.to_string();
-        let _log = RequestLogGuard::new("document_symbol", uri.clone());
+        let _log = self.request_log("document_symbol", uri.clone());
         let symbols = self.get_document_symbols(&uri);
 
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
@@ -4350,7 +4705,7 @@ impl LanguageServer for Backend {
         &self,
         params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
-        let _log = RequestLogGuard::new("workspace_symbol", String::new());
+        let _log = self.request_log("workspace_symbol", String::new());
         let query = params.query.trim().to_lowercase();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
@@ -4435,7 +4790,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let uri_str = uri.to_string();
-        let _log = RequestLogGuard::new("goto_implementation", uri_str.clone());
+        let _log = self.request_log("goto_implementation", uri_str.clone());
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
@@ -4454,7 +4809,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let uri_str = uri.to_string();
-        let _log = RequestLogGuard::new("goto_type_definition", uri_str.clone());
+        let _log = self.request_log("goto_type_definition", uri_str.clone());
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
@@ -4468,7 +4823,7 @@ impl LanguageServer for Backend {
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = params.text_document.uri.to_string();
-        let _log = RequestLogGuard::new("code_action", uri.clone());
+        let _log = self.request_log("code_action", uri.clone());
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
@@ -4516,7 +4871,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         let position = params.position;
         let uri_str = uri.to_string();
-        let _log = RequestLogGuard::new("prepare_rename", uri_str.clone());
+        let _log = self.request_log("prepare_rename", uri_str.clone());
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
@@ -4564,7 +4919,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
         let uri_str = uri.to_string();
-        let _log = RequestLogGuard::new("rename", uri_str.clone());
+        let _log = self.request_log("rename", uri_str.clone());
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
@@ -4594,7 +4949,7 @@ impl LanguageServer for Backend {
 
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
         let uri = params.text_document.uri.to_string();
-        let _log = RequestLogGuard::new("folding_range", uri.clone());
+        let _log = self.request_log("folding_range", uri.clone());
         let mut ranges = Vec::new();
 
         if let Some(doc) = self.documents.get(&uri)
@@ -4619,7 +4974,7 @@ impl LanguageServer for Backend {
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
         let uri = params.text_document.uri.to_string();
-        let _log = RequestLogGuard::new("inlay_hint", uri.clone());
+        let _log = self.request_log("inlay_hint", uri.clone());
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
@@ -5131,12 +5486,27 @@ fn document_inlay_hints(
 
 pub async fn start_server() {
     crate::perf_log::init();
-    event(
-        "process.start",
-        serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
-        }),
-    );
+    let exe = std::env::current_exe().ok();
+    let exe_meta = exe.as_ref().and_then(|p| {
+        let md = std::fs::metadata(p).ok()?;
+        Some(serde_json::json!({
+            "exe": p.display().to_string(),
+            "exe_bytes": md.len(),
+            "exe_mtime_ms": md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64),
+        }))
+    });
+    let mut fields = serde_json::Map::new();
+    fields.insert("version".to_string(), serde_json::json!(env!("CARGO_PKG_VERSION")));
+    if let Some(serde_json::Value::Object(meta)) = exe_meta {
+        for (k, v) in meta {
+            fields.insert(k, v);
+        }
+    }
+    event("process.start", serde_json::Value::Object(fields));
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
@@ -5328,6 +5698,7 @@ mod tests {
             program: Some(program),
             symbol_table: Some(analyzer.get_symbol_table().clone()),
             diagnostics: Vec::new(),
+            generation: 0,
         };
         let mut index = SymbolIndex::default();
         index.index_text("file:///test.c", code, &HashSet::new());
@@ -5556,6 +5927,7 @@ class Test {
             program: Some(program),
             symbol_table: None,
             diagnostics: Vec::new(),
+            generation: 0,
         };
         let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
         documents.insert(
@@ -5565,6 +5937,7 @@ class Test {
                 program: None,
                 symbol_table: None,
                 diagnostics: Vec::new(),
+                generation: 0,
             },
         );
         let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
@@ -5631,6 +6004,7 @@ class Test {
             program: Some(program),
             symbol_table: Some(analyzer.get_symbol_table().clone()),
             diagnostics: Vec::new(),
+            generation: 0,
         };
         let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
         documents.insert(
@@ -5640,6 +6014,7 @@ class Test {
                 program: None,
                 symbol_table: None,
                 diagnostics: Vec::new(),
+                generation: 0,
             },
         );
         let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
@@ -5685,6 +6060,7 @@ class Test {
             program: Some(program),
             symbol_table: Some(analyzer.get_symbol_table().clone()),
             diagnostics: Vec::new(),
+            generation: 0,
         };
         let mut index = SymbolIndex::default();
         let empty: HashSet<String> = HashSet::new();

@@ -177,12 +177,18 @@ JSONL per run to `/var/logs/enforce-script-lsp/` (env `ENFORCE_LSP_LOG_DIR` over
 `/tmp/enforce-script-lsp/logs/`): workspace build/derive, index parse stats (files, attempts,
 duplicate/skipped parses, directive-scan skips, wall/sum ms, slowest 5 files), identity
 resolution, per-document analysis (`env_ms`/`env_cache_hit`/`semantic_ms`/`lint_ms`/…),
-`env.build`/`env.invalidate`, `dep_close_reindex`, debounced re-index, profile switch,
-`config.cpp` rebuild, `cache.lookup`/`hit`/`miss`(reason)/`save`/`evict`/`disabled`, `request`
-latency (hover/goto/references/completion/workspace_symbol/goto_implementation/
-goto_type_definition/prepare_rename/rename/document_symbol/semantic_tokens/folding_range/
-signature_help), `startup.ready` (env_builds/env_hits/pending_edits/rss_mb). Unit tests do not initialize the logger, so they write nothing.
-`tools/perf_report.py` aggregates the JSONL files.
+`env.build`/`env.hit`/`env.cache_clear`/`env.invalidate`, `dep_close_reindex`, debounced re-index,
+profile switch, `config.cpp` rebuild, `cache.lookup`/`hit`/`miss`(reason)/`save`/`evict`/`disabled`
+(with `format_version`/fingerprint), `did.open`/`did.change`, `generation.bump` (`kind`/`reason`/
+`old_generation`/`new_generation` for workspace/index), `request` (latency + state snapshot:
+`index_ready`, `index_generation`, `workspace_generation`, `doc_open`/`doc_bytes`/
+`doc_generation`/`doc_program_ok`/`doc_symbol_table_ok`; hover adds `line`/`character`/`result`/
+`branch`/`reason`/`symbol`/`resolved_type` and `line_text` on miss), `doc.analyze` (adds
+`doc_generation`, `program_ok`, `defines_count`/`defines_hash`, index/workspace generations),
+`startup.ready` (index/workspace generations, env_builds/env_hits/pending_edits/rss_mb),
+`process.start` (exe path/size/mtime). `lsp_query --verbose` logs binary sha256/mtime, server pid,
+log dir, open-file bytes/sha256, index-ready time, raw request/response. Unit tests do not
+initialize the logger, so they write nothing. `tools/perf_report.py` aggregates the JSONL files.
 
 ### 6. Lint (`src/lint.rs`)
 Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine limits): long
