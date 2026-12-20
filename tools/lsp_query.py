@@ -544,6 +544,75 @@ def cmd_diagnostics(q):
     print(f"--- {errors} errors, {warnings} warnings, {len(diags)} total ---")
 
 
+# Unicode-aware identifier tokens, consistent with `is_identifier_char` below
+# and with the LSP's `find_symbol_at_position` (alphanumeric + '_').
+IDENTIFIER_RE = re.compile(r"\w+")
+
+
+def is_identifier_char(ch):
+    return ch.isalnum() or ch == "_"
+
+
+def position_miss_hint(uri, line, col, kind):
+    """Explain a hover/goto miss: what character is at 1-based line:col and
+    where the nearest identifier is. Tabs count as one character."""
+    path = uri_to_path(uri)
+    if path is None:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    if line < 1 or line > len(lines):
+        return f"lsp_query hint: line {line} out of bounds (file has {len(lines)} lines)"
+    text = lines[line - 1]
+    if col < 1 or col > len(text) + 1:
+        return (f"lsp_query hint: position {line}:{col} is out of bounds "
+                f"(line length {len(text)}); line: {json.dumps(text)}")
+    # LSP column at end of line (one past the last character) is valid.
+    if col == len(text) + 1:
+        tokens = list(IDENTIFIER_RE.finditer(text))
+        if not tokens:
+            return (f"lsp_query hint: {line}:{col} is at end of line "
+                    f"(no identifier on this line); line: {json.dumps(text)}")
+        nearest = tokens[-1]
+        return (f"lsp_query hint: {line}:{col} is at end of line "
+                f"(after last character); nearest identifier '{nearest.group(0)}' "
+                f"at col {nearest.start() + 1} (retry with col {nearest.start() + 1}); "
+                f"line: {json.dumps(text)}")
+    idx = col - 1
+    ch = text[idx]
+    if is_identifier_char(ch):
+        start = idx
+        while start > 0 and is_identifier_char(text[start - 1]):
+            start -= 1
+        end = idx
+        while end + 1 < len(text) and is_identifier_char(text[end + 1]):
+            end += 1
+        token = text[start:end + 1]
+        return (f"lsp_query hint: {line}:{col} is inside identifier '{token}' "
+                f"(col {start + 1}); no {kind} for this symbol here "
+                f"(check --profile / active #ifdef); line: {json.dumps(text)}")
+    tokens = list(IDENTIFIER_RE.finditer(text))
+    if not tokens:
+        return (f"lsp_query hint: {line}:{col} is {ch!r} (not an identifier); "
+                f"no identifier on this line; line: {json.dumps(text)}")
+    nearest = min(
+        tokens,
+        key=lambda m: min(abs(idx - m.start()), abs(idx - (m.end() - 1))),
+    )
+    return (f"lsp_query hint: {line}:{col} is {ch!r} (not an identifier); "
+            f"nearest identifier '{nearest.group(0)}' at col {nearest.start() + 1} "
+            f"(retry with col {nearest.start() + 1}); line: {json.dumps(text)}")
+
+
+def print_miss_hint(uri, line, col, kind):
+    hint = position_miss_hint(uri, line, col, kind)
+    if hint:
+        print(hint)
+
+
 def cmd_goto(p, q, uri, line, col):
     pos = {"line": line - 1, "character": col - 1}
     res = request(p, q, 2, "textDocument/definition",
@@ -553,6 +622,7 @@ def cmd_goto(p, q, uri, line, col):
         print(f"{res['uri']}:{r['line'] + 1}:{r['character'] + 1}")
     else:
         print("(no definition found)")
+        print_miss_hint(uri, line, col, "definition")
 
 
 def cmd_hover(p, q, uri, line, col):
@@ -567,6 +637,7 @@ def cmd_hover(p, q, uri, line, col):
             print(c)
     else:
         print("(no hover info)")
+        print_miss_hint(uri, line, col, "hover")
 
 
 def cmd_references(p, q, uri, line, col):
@@ -581,6 +652,7 @@ def cmd_references(p, q, uri, line, col):
         print(f"--- {len(res)} references ---")
     else:
         print("(no references found)")
+        print_miss_hint(uri, line, col, "references")
 
 
 def locations_from_result(res):
@@ -601,10 +673,12 @@ def locations_from_result(res):
     return []
 
 
-def print_locations(res, empty_msg):
+def print_locations(res, empty_msg, uri=None, line=None, col=None, kind=""):
     locs = locations_from_result(res)
     if not locs:
         print(empty_msg)
+        if uri is not None and line is not None and col is not None:
+            print_miss_hint(uri, line, col, kind)
         return
     for loc in locs:
         r = loc["range"]["start"]
@@ -616,14 +690,14 @@ def cmd_implementation(p, q, uri, line, col):
     pos = {"line": line - 1, "character": col - 1}
     res = request(p, q, 2, "textDocument/implementation",
                   {"textDocument": {"uri": uri}, "position": pos})
-    print_locations(res, "(no implementations found)")
+    print_locations(res, "(no implementations found)", uri, line, col, "implementation")
 
 
 def cmd_type_definition(p, q, uri, line, col):
     pos = {"line": line - 1, "character": col - 1}
     res = request(p, q, 3, "textDocument/typeDefinition",
                   {"textDocument": {"uri": uri}, "position": pos})
-    print_locations(res, "(no type definition found)")
+    print_locations(res, "(no type definition found)", uri, line, col, "type definition")
 
 
 def _print_document_symbol(sym, depth):
@@ -755,17 +829,19 @@ def cmd_rename(p, q, uri, line, col, new_name, apply=False):
     )
     if not raw:
         print("(no rename edits)")
+        print_miss_hint(uri, line, col, "rename")
         return
     if raw.get("error"):
         err = raw["error"]
-        if isinstance(err, dict):
-            print(f"rename error: {err.get('message', err)}")
-        else:
-            print(f"rename error: {err}")
+        message = err.get("message", err) if isinstance(err, dict) else err
+        print(f"rename error: {message}")
+        if "No renameable symbol" in str(message):
+            print_miss_hint(uri, line, col, "rename")
         return
     res = raw.get("result")
     if not res:
         print("(no rename edits)")
+        print_miss_hint(uri, line, col, "rename")
         return
     changes = res.get("changes") or {}
     if res.get("documentChanges"):
