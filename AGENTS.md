@@ -95,6 +95,9 @@ enforce-script-lsp/
     `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
     plus `this`/`null` accepted by Enforce), and container generic inference substitutes
     `T`/`TKey`/`TValue` for `array<T>`/`set<T>`/`map<K,V>` index/`.Get()` results
+  - Redundant up-cast warning: `Target.Cast(expr)` when `expr_type_ref(expr)` is known and
+    equals/is a subclass of `Target` (`No need to use 'Cast' for up-casting ...`); down-casts and
+    unknown types stay silent (warning, not error)
   - `modded class` checks (`modded_class_diagnostics` in `lsp.rs`): engine classes
     (`DEFAULT_NON_MODDABLE_CLASSES` + `nonModdableClasses`) → ERROR `Engine class 'X' cannot be modded`;
     script module inferred from path segment (`1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`)

@@ -64,6 +64,9 @@ cargo run --release
     `DayZPlayer`, `InventoryItem`) cannot be modded (ERROR), and a `modded class X` must live in
     the same script module (`3_Game`/`4_World`/`5_Mission`) as the original `class X` (ERROR);
     extra engine class names via `nonModdableClasses`
+  - Redundant up-cast warning: `Target.Cast(expr)` where the static type of `expr` is already
+    `Target` or a subclass (compiler: `No need to use 'Cast' for up-casting`); down-casts and
+    unknown types are not flagged
 
 - **Diagnostics** - Real-time error and warning detection with accurate positions
   - Syntax errors from parser with line/column information

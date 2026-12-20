@@ -4,15 +4,17 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **20 файлов фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **21 файл фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
 (`vector-mul-scalar-false-positive`, `duplicate-class-across-modules-and-parallel-queries`),
 затем `method-on-string-literal-not-caught`; затем ещё 3 файла по итогам задачи Target
 damage/AllowedWeapon (`implementation-omits-current-file`,
-`multimod-nested-config-not-indexed`, `modded-class-module-mismatch-not-caught`).
-Все 20 файлов учтены в таблице ниже.
+`multimod-nested-config-not-indexed`, `modded-class-module-mismatch-not-caught`), затем
+`unnecessary-upcast-cast-not-flagged` (2026-12-20, расхождение diagnostics с предупреждением
+компилятора `No need to use 'Cast' for up-casting`).
+Все 21 файл учтены в таблице ниже.
 
 > **Не баги инструмента (учтено в скиллах/доках):** `document-symbols`/`diagnostics` строго по
 > активному профилю (`#ifdef SERVER` без `--profile server` → пустой outline — это неверный
@@ -44,6 +46,7 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 - [2026-12-19-implementation-omits-current-file.md](2026-12-19-implementation-omits-current-file.md)
 - [2026-12-19-multimod-nested-config-not-indexed.md](2026-12-19-multimod-nested-config-not-indexed.md)
 - [2026-12-19-modded-class-module-mismatch-not-caught.md](2026-12-19-modded-class-module-mismatch-not-caught.md)
+- [2026-12-20-unnecessary-upcast-cast-not-flagged.md](2026-12-20-unnecessary-upcast-cast-not-flagged.md)
 
 ---
 
@@ -70,13 +73,13 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 
 ---
 
-## Сводка по фидбэку (20/20 файлов учтены)
+## Сводка по фидбэку (21/21 файлов учтены)
 
 | Фидбэк | Статус | Причина / подтверждение | Что сделано / осталось |
 |---|---|---|---|
 | [module-files-not-indexed](2026-12-18-module-files-not-indexed.md) | ✅ Исправлено | `lsp_query.py` открывал root `botorama`; конфиг мода не находился. С правильным root — 0 warnings. | Автоопределение root; чтение `.vscode/settings.json`; `workspaceFolders` fallback; живое обновление при изменении `config.cpp` (в т.ч. несохранённого текста в редакторе). |
 | [formula-too-complex-not-caught](2026-12-18-formula-too-complex-not-caught.md) | ✅ Исправлено + откалибровано | Строка была в `#ifdef OSD_QUEST_DEBUG`; root/define не активны. Правило уже было. | Пороги `lintMaxConcat`/`lintMaxLogical` настраиваются (`initializationOptions`/settings/CLI). Defaults `15`/`8` проверены на реальном компиляторе (таблица ниже): `+` в аргументе падает с 16 операторов, в присваивании — с 18; `&&` с 16; `\|\|` с 18. `15` ловит все `+`-фейлы. |
-| [hover-widget-member-chain-empty](2026-12-18-hover-widget-member-chain-empty.md) | ✅ Исправлено | Строки были неактивны по `#ifdef OSD_QUEST_DEBUG`; hover падал в поиск по голому имени. | Root/defines исправлены; member-access в активной ветке резолвится. В `get_hover` добавлена защита: если по тексту это `obj.member`, а AST-узла нет (неактивный `#ifdef`), не подставляется одноимённый глобальный символ. |
+| [hover-widget-member-chain-empty](2026-12-18-hover-widget-member-chain-empty.md) | ✅ Исправлено | Строки были неактивны по `#ifdef OSD_QUEST_DEBUG`; hover падал в поиск по голому имени. | Root/defines исправлены; member-access в активной ветке резолвится. В `get_hover` добавлена защита: если по тексту это `obj.member`, а AST-узла нет (неактивный `#ifdef`), не подставляется одноимённый глобальный символ. Повторная проверка 2026-12-20 (жалоба ревьюера на `TextWidget.GetTextSize` goto/hover): на текущем бинарнике не воспроизводится — hover даёт `GetTextSize(out int sx, out int sy): Primitive("void")`, goto → `1_core/proto/enwidgets.c:210:8`. |
 | [multiple-declaration-not-caught](2026-12-16-multiple-declaration-not-caught.md) | ✅ Исправлено | `foreach`-символы имели `Span(0,0)`; диагностика дубля указывала на первое объявление; lint дублировал ошибку. | Span-ы `foreach`; сообщение `previous declaration at line X, duplicate at line Y` (диагностика на втором объявлении); дубль-проверка убрана из lint. Для серверной ветки — `--profile server`. |
 | [hover-calllater-callback-arg](2026-12-16-hover-calllater-callback-arg.md) | ⚠️ Требует профиля `server` | `Init` и вызов — в `#ifdef SERVER`; при активном SERVER hover по `Init` работает (bare-identifier по классу). | Спец-код для `CallLater` не нужен. Проверять с `--profile server` (или `--define SERVER`). |
 | [hover-native-methods-no-info](2026-12-16-hover-native-methods-no-info.md), [native-method-signatures-missing](2026-12-16-native-method-signatures-missing.md) | ✅ Исправлено | Ломалась цепочка `GetGame().GetPlayers(...)`: не резолвился return type глобальной функции; `Symbol` не хранил параметры. `enscript.c` не парсился из-за `proto external static`. | `resolve_callable_return_type` (функции/методы, цепочки `GetGame().GetCallQueue(...).CallLater(...)`); `Symbol.signature`/`parameters` + `format_parameters`/`type_ref_display`; hover показывает сигнатуру с `out`/дефолтами. Soft-модификаторы парсера исправлены — `enscript.c` 0 parse-ошибок. |
@@ -93,6 +96,7 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 | [implementation-omits-current-file](2026-12-19-implementation-omits-current-file.md) | ✅ Исправлено | `implementation` на `modded class X` override исключал декларацию под курсором (общий `exclude` для базовых declaration) → из своего файла self отсутствовал, а из ванильного — присутствовал. | `src/lsp.rs`: для `modded class` декларация больше не исключается (остальные override'ы как прежде); unit-тест `test_implementation_on_modded_class_override_includes_self`; E2E `OSD_KillHook.c:97` → 5 локаций, включая `OSD_KillHook.c:97`. |
 | [multimod-nested-config-not-indexed](2026-12-19-multimod-nested-config-not-indexed.md) | ✅ Основное исправлено | `Workspace` строил `compiled_dirs` как `prefix_map[prefix] + "/" + sub`, что ломало вложенные `config.cpp` (`src/mods/tR_Custom/config.cpp` + `files[]="tR_Custom/tR_Devaliada/4_World"`). | `src/workspace.rs`: резолв `files[]` сначала как существующего каталога относительно `config_dir.parent()` → `config_dir` → `root`, fallback на legacy prefix-map; unit-тест `test_workspace_nested_mod_config_resolves_relative_to_parent`; E2E `OSD_ObjectiveDispatch_BanditCamp.c` (server) → 0 errors/0 warnings. `references` теперь учитывает `includeDeclaration` (E2E `OnPlayerDied` → 3 locations с декларацией). Остались мелочи из файла: `lsp_query <cmd> --help` не печатает глобальные флаги (обход: `lsp_query.py --help` / флаги до подкоманды), у `symbols` нет фильтра `--scope` (обход: более точный запрос + `--limit`). |
 | [modded-class-module-mismatch-not-caught](2026-12-19-modded-class-module-mismatch-not-caught.md) | ✅ Исправлено | `modded class EntityAI` в `4_World`: LSP не проверял (1) движковые классы нельзя modded, (2) `modded` должен быть в том же script-модуле, что оригинал; компилятор → `Unknown type 'EntityAI'`. | `src/lsp.rs`: `modded_class_diagnostics`: ERROR `Engine class 'X' cannot be modded` для `Object/Entity/EntityAI/Man/Human/DayZPlayer/InventoryItem` + `nonModdableClasses`; ERROR `modded class 'X' is declared in module 'Game' (3_Game), but file belongs to 'World' (4_World)` (модуль по пути `1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`). Опции в extension/lsp_query; unit-тесты; скан 368 project + 768 dependency modded-файлов — 0 ложных срабатываний; фикстура → обе ошибки. |
+| [unnecessary-upcast-cast-not-flagged](2026-12-20-unnecessary-upcast-cast-not-flagged.md) | ✅ Исправлено | `diagnostics` давал 0/0, а компилятор — `SCRIPT (W): ... No need to use 'Cast' for up-casting` для `ItemBase.Cast(stash)` (`stash` уже `UndergroundStash extends ItemBase`). | `src/semantic.rs`: WARNING `No need to use 'Cast' for up-casting: expression already has type 'X' (subclass/same as 'Y')` для `Target.Cast(expr)` с известным статическим типом-наследником/равным; down-cast/неизвестные типы молчат. Unit-тест `test_unnecessary_upcast_cast_warning`; E2E server: `OSD_QuestModule.c:3073`, `tR_Custom/ActionUnrestrainSelf.c:9`, `StyleInspector.c:78`, `MissionBaseWorld.c:110`, `MissionServer.c:198/204` — предупреждения совпадают с логом компилятора. |
 
 ---
 
