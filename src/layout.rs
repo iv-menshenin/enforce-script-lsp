@@ -9,6 +9,7 @@
 //! line/column positions for the LSP.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutSeverity {
@@ -55,6 +56,9 @@ pub struct LayoutContext<'a> {
     /// `scriptclass` class name → names of fields with the `reference` modifier.
     /// `None` disables `ScriptParamsClass` parameter validation.
     pub reference_fields: Option<&'a dyn Fn(&str) -> HashSet<String>>,
+    /// Lookup for `layout "..."` template references → whether the layout file exists.
+    /// `None` disables the check.
+    pub layout_exists: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 pub fn validate_layout(text: &str, ctx: &LayoutContext<'_>) -> Vec<LayoutDiagnostic> {
@@ -64,12 +68,352 @@ pub fn validate_layout(text: &str, ctx: &LayoutContext<'_>) -> Vec<LayoutDiagnos
         tokens,
         pos: 0,
         diags,
+        total_lines: text.lines().count().max(1),
+    };
+    let (roots, mut diags) = parser.parse_document();
+    let mut validator = Validator {
+        diags: &mut diags,
         style_names: ctx.style_names,
         class_exists: ctx.class_exists,
         reference_fields: ctx.reference_fields,
+        layout_exists: ctx.layout_exists,
+        seen_names: HashMap::new(),
+    };
+    for root in &roots {
+        validator.validate_widget(root);
+    }
+    diags
+}
+
+/// Summary extracted from a `.layout` file for cross-file validation:
+/// named widgets (with their source positions) and referenced templates.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutFileSummary {
+    pub widgets: Vec<LayoutWidgetInfo>,
+    pub templates: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutWidgetInfo {
+    pub name: String,
+    /// 0-based line, 0-based character columns.
+    pub line: u32,
+    pub start_col: u32,
+    pub end_col: u32,
+}
+
+/// Parse a layout and extract its widget names/positions and `layout` template
+/// references. Parse/validation diagnostics are discarded.
+pub fn extract_layout_summary(text: &str) -> LayoutFileSummary {
+    let mut diags = Vec::new();
+    let tokens = tokenize(text, &mut diags);
+    let parser = Parser {
+        tokens,
+        pos: 0,
+        diags,
         total_lines: text.lines().count().max(1),
     };
-    parser.parse_file()
+    let (roots, _) = parser.parse_document();
+    let mut summary = LayoutFileSummary::default();
+    for root in &roots {
+        collect_widget_summary(root, &mut summary);
+    }
+    summary
+}
+
+fn collect_widget_summary(widget: &Widget, out: &mut LayoutFileSummary) {
+    let named = widget
+        .attrs
+        .iter()
+        .find(|a| a.key == "Name")
+        .and_then(|a| a.values.first())
+        .filter(|t| !t.text.is_empty())
+        .map(|t| (t.text.clone(), t.line, t.start_col, t.end_col))
+        .or_else(|| {
+            widget
+                .header_name
+                .as_ref()
+                .filter(|n| !n.is_empty())
+                .map(|n| {
+                    (
+                        n.clone(),
+                        widget.header_name_line,
+                        widget.header_name_start,
+                        widget.header_name_end,
+                    )
+                })
+        });
+    if let Some((name, line, start_col, end_col)) = named {
+        out.widgets.push(LayoutWidgetInfo {
+            name,
+            line: line as u32,
+            start_col: start_col as u32,
+            end_col: end_col as u32,
+        });
+    }
+    for attr in &widget.attrs {
+        if attr.key == "layout"
+            && let Some(tok) = attr.values.first()
+            && !tok.text.trim().is_empty()
+        {
+            out.templates.push(tok.text.trim().to_string());
+        }
+    }
+    for child in &widget.children {
+        collect_widget_summary(child, out);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-file layout index
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct LayoutFileEntry {
+    pub path: PathBuf,
+    /// Normalized full path (lowercase, `/` separators) used for suffix matching.
+    pub key: String,
+    pub widgets: HashMap<String, LayoutWidgetInfo>,
+    pub templates: Vec<String>,
+}
+
+/// Index of every known `.layout` file (workspace + dependency roots) with its
+/// widgets and template references. Used for `.layout` `layout` path checks and
+/// cross-file `CreateWidgets`/`FindAnyWidget` validation.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutIndex {
+    pub files: Vec<LayoutFileEntry>,
+    /// `config.cpp` files[] prefix (lowercase) → its filesystem directory
+    /// (normalized lowercase). DayZ runtime layout paths use the PBO prefix
+    /// (`dm_pcot/GUI/...`) while the source lives in the mapped directory
+    /// (`pcot/GUI/...`).
+    pub prefix_aliases: HashMap<String, String>,
+}
+
+impl LayoutIndex {
+    pub fn from_files(paths: Vec<PathBuf>) -> Self {
+        let mut files = Vec::new();
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let summary = extract_layout_summary(&text);
+            let key = path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let mut widgets = HashMap::new();
+            for w in summary.widgets {
+                widgets.entry(w.name.clone()).or_insert(w);
+            }
+            files.push(LayoutFileEntry {
+                path,
+                key,
+                widgets,
+                templates: summary.templates,
+            });
+        }
+        files.sort_by(|a, b| a.key.cmp(&b.key));
+        files.dedup_by(|a, b| a.key == b.key);
+        LayoutIndex {
+            files,
+            prefix_aliases: HashMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Normalize a layout reference: strip a leading `{GUID}` prefix, unify
+    /// separators, drop `./` and a leading `/`, and lowercase (DayZ resolves
+    /// PBO paths case-insensitively).
+    pub fn normalize_ref(reference: &str) -> String {
+        let mut text = reference.trim();
+        if let Some(rest) = text.strip_prefix('{')
+            && let Some(end) = rest.find('}')
+        {
+            text = &rest[end + 1..];
+        }
+        text = text.trim_start_matches("./");
+        text = text.trim_start_matches('/');
+        text.replace('\\', "/").to_ascii_lowercase()
+    }
+
+    fn matching_files(&self, reference: &str) -> Vec<&LayoutFileEntry> {
+        let raw = reference.trim();
+        let normalized = Self::normalize_ref(raw);
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        let suffix = format!("/{}", normalized);
+        let alias_target = normalized.split_once('/').and_then(|(prefix, rest)| {
+            self.prefix_aliases
+                .get(prefix)
+                .map(|dir| format!("{}/{}", dir.trim_end_matches('/'), rest))
+        });
+        self.files
+            .iter()
+            .filter(|entry| {
+                let key_trimmed = entry.key.trim_start_matches('/');
+                entry.key == raw
+                    || key_trimmed == normalized
+                    || entry.key.ends_with(&suffix)
+                    || alias_target.as_ref().is_some_and(|alias| {
+                        let alias_trimmed = alias.trim_start_matches('/');
+                        entry.key == *alias
+                            || key_trimmed == alias_trimmed
+                            || entry.key.ends_with(&format!("/{}", alias_trimmed))
+                    })
+            })
+            .collect()
+    }
+
+    pub fn has_file(&self, reference: &str) -> bool {
+        if self.files.is_empty() {
+            // No layout roots are indexed — cannot decide, don't report.
+            return true;
+        }
+        !self.matching_files(reference).is_empty()
+    }
+
+    /// Canonical key of the first matching layout file (used to bind widget
+    /// objects to a concrete layout).
+    pub fn resolve_key(&self, reference: &str) -> Option<String> {
+        self.matching_files(reference)
+            .first()
+            .map(|e| e.key.clone())
+    }
+
+    pub fn file_path(&self, reference: &str) -> Option<PathBuf> {
+        self.matching_files(reference)
+            .first()
+            .map(|e| e.path.clone())
+    }
+
+    /// Whether `widget` exists in the layout referenced by `reference`.
+    /// `Some(true)` — found; `Some(false)` — the layout is known and the widget
+    /// is absent; `None` — unknown layout, unresolved template, or ambiguity.
+    pub fn widget_state(&self, reference: &str, widget: &str) -> Option<bool> {
+        let matches = self.matching_files(reference);
+        if matches.is_empty() {
+            return None;
+        }
+        if self.files.is_empty() {
+            return None;
+        }
+        let mut result = Some(false);
+        for entry in matches {
+            let mut visited = Vec::new();
+            match self.entry_widget_state(entry, widget, &mut visited) {
+                Some(true) => return Some(true),
+                None => result = None,
+                Some(false) => {}
+            }
+        }
+        result
+    }
+
+    fn entry_widget_state(
+        &self,
+        entry: &LayoutFileEntry,
+        widget: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<bool> {
+        if entry.widgets.contains_key(widget) {
+            return Some(true);
+        }
+        if visited.contains(&entry.key) {
+            return Some(false);
+        }
+        visited.push(entry.key.clone());
+        let mut unknown = false;
+        for template in &entry.templates {
+            let matches = self.matching_files(template);
+            if matches.is_empty() {
+                unknown = true;
+                continue;
+            }
+            for target in matches {
+                match self.entry_widget_state(target, widget, visited) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+        }
+        visited.pop();
+        if unknown { None } else { Some(false) }
+    }
+
+    /// Source location of a widget inside the referenced layout (direct or via
+    /// a resolved template).
+    #[allow(dead_code)] // navigation helper (used in tests / exposed API)
+    pub fn widget_location(&self, reference: &str, widget: &str) -> Option<(PathBuf, LayoutWidgetInfo)> {
+        for entry in self.matching_files(reference) {
+            let mut visited = Vec::new();
+            if let Some(loc) = self.entry_widget_location(entry, widget, &mut visited) {
+                return Some(loc);
+            }
+        }
+        None
+    }
+
+    #[allow(dead_code)]
+    fn entry_widget_location(
+        &self,
+        entry: &LayoutFileEntry,
+        widget: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<(PathBuf, LayoutWidgetInfo)> {
+        if let Some(info) = entry.widgets.get(widget) {
+            return Some((entry.path.clone(), info.clone()));
+        }
+        if visited.contains(&entry.key) {
+            return None;
+        }
+        visited.push(entry.key.clone());
+        for template in &entry.templates {
+            for target in self.matching_files(template) {
+                if let Some(loc) = self.entry_widget_location(target, widget, visited) {
+                    return Some(loc);
+                }
+            }
+        }
+        visited.pop();
+        None
+    }
+
+    /// All widget names in the referenced layout (including resolved templates),
+    /// used e.g. for completion.
+    #[allow(dead_code)]
+    pub fn widget_names(&self, reference: &str) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for entry in self.matching_files(reference) {
+            let mut visited = Vec::new();
+            self.collect_widget_names(entry, &mut names, &mut visited);
+        }
+        names
+    }
+
+    #[allow(dead_code)]
+    fn collect_widget_names(
+        &self,
+        entry: &LayoutFileEntry,
+        names: &mut HashSet<String>,
+        visited: &mut Vec<String>,
+    ) {
+        if visited.contains(&entry.key) {
+            return;
+        }
+        visited.push(entry.key.clone());
+        names.extend(entry.widgets.keys().cloned());
+        for template in &entry.templates {
+            for target in self.matching_files(template) {
+                self.collect_widget_names(target, names, visited);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,22 +586,22 @@ struct Widget {
     class_start: usize,
     class_end: usize,
     header_name: Option<String>,
+    header_name_line: usize,
+    header_name_start: usize,
+    header_name_end: usize,
     attrs: Vec<Attr>,
     params_blocks: Vec<Vec<Attr>>,
     children: Vec<Widget>,
 }
 
-struct Parser<'a> {
+struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
     diags: Vec<LayoutDiagnostic>,
-    style_names: Option<&'a HashSet<String>>,
-    class_exists: Option<&'a dyn Fn(&str) -> bool>,
-    reference_fields: Option<&'a dyn Fn(&str) -> HashSet<String>>,
     total_lines: usize,
 }
 
-impl<'a> Parser<'a> {
+impl Parser {
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos)
     }
@@ -275,10 +619,10 @@ impl<'a> Parser<'a> {
             .push(LayoutDiagnostic::new(line, start, end, LayoutSeverity::Error, msg));
     }
 
-    fn parse_file(mut self) -> Vec<LayoutDiagnostic> {
+    fn parse_document(mut self) -> (Vec<Widget>, Vec<LayoutDiagnostic>) {
         if self.tokens.is_empty() {
             self.error(0, 0, 1, "Layout must contain exactly one root widget (file is empty)");
-            return self.diags;
+            return (Vec::new(), self.diags);
         }
 
         // Skip/flag stray braces before the root widget.
@@ -326,17 +670,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let mut validator = Validator {
-            diags: &mut self.diags,
-            style_names: self.style_names,
-            class_exists: self.class_exists,
-            reference_fields: self.reference_fields,
-            seen_names: HashMap::new(),
-        };
-        for root in &roots {
-            validator.validate_widget(root);
-        }
-        self.diags
+        (roots, self.diags)
     }
 
     fn parse_widget(&mut self) -> Option<Widget> {
@@ -353,12 +687,18 @@ impl<'a> Parser<'a> {
         let class_name = first.text.clone();
         let class_quoted = first.kind == TokKind::Quoted;
         let mut header_name = None;
+        let mut header_name_line = first.line;
+        let mut header_name_start = first.start_col;
+        let mut header_name_end = first.end_col;
 
         if let Some(next) = self.peek() {
             if next.line == first.line
                 && !matches!(next.kind, TokKind::LBrace | TokKind::RBrace)
             {
                 let name_tok = self.next().unwrap();
+                header_name_line = name_tok.line;
+                header_name_start = name_tok.start_col;
+                header_name_end = name_tok.end_col;
                 header_name = Some(name_tok.text);
                 // Reject extra tokens in the header line before `{`.
                 while let Some(tok) = self.peek() {
@@ -386,6 +726,9 @@ impl<'a> Parser<'a> {
             class_start: first.start_col,
             class_end: first.end_col,
             header_name,
+            header_name_line,
+            header_name_start,
+            header_name_end,
             attrs: Vec::new(),
             params_blocks: Vec::new(),
             children: Vec::new(),
@@ -652,6 +995,7 @@ struct Validator<'a> {
     style_names: Option<&'a HashSet<String>>,
     class_exists: Option<&'a dyn Fn(&str) -> bool>,
     reference_fields: Option<&'a dyn Fn(&str) -> HashSet<String>>,
+    layout_exists: Option<&'a dyn Fn(&str) -> bool>,
     seen_names: HashMap<String, usize>,
 }
 
@@ -1068,6 +1412,19 @@ impl<'a> Validator<'a> {
                     format!("scriptclass class '{}' not found", first.text.trim()),
                 );
             }
+            if key == "layout"
+                && first.kind == TokKind::Quoted
+                && !first.text.trim().is_empty()
+                && let Some(exists) = self.layout_exists
+                && !exists(first.text.trim())
+            {
+                self.warn(
+                    first.line,
+                    first.start_col,
+                    first.end_col,
+                    format!("Layout template '{}' not found", first.text.trim()),
+                );
+            }
             if key.starts_with("image") && first.kind == TokKind::Quoted {
                 let v = first.text.as_str();
                 if v.starts_with("set:") && !v.contains(" image:") {
@@ -1461,6 +1818,7 @@ mod tests {
                 style_names: None,
                 class_exists: None,
                 reference_fields: None,
+                layout_exists: None,
             },
         )
     }
@@ -1610,6 +1968,7 @@ PanelWidgetClass Root {
                 style_names: Some(&styles),
                 class_exists: None,
                 reference_fields: None,
+                layout_exists: None,
             },
         );
         assert!(has(&diags, LayoutSeverity::Warning, "Unknown style 'Expansnion_04'"), "{:?}", diags);
@@ -1646,6 +2005,7 @@ FrameWidgetClass Root {
                 style_names: None,
                 class_exists: Some(&exists),
                 reference_fields: Some(&fields),
+                layout_exists: None,
             },
         );
         assert!(
@@ -1706,5 +2066,121 @@ FrameWidgetClass Root {
 "#;
         let diags = validate(text);
         assert!(has(&diags, LayoutSeverity::Error, "Nested blocks"), "{:?}", diags);
+    }
+
+    #[test]
+    fn layout_template_path_is_validated() {
+        let text = r#"
+FrameWidgetClass Root {
+  layout "{B10E12F621E0AB2F}Gui/layouts/Base.layout"
+  {
+    FrameWidgetClass Child {
+      layout "Mod/GUI/Missing.layout"
+    }
+  }
+}
+"#;
+        let exists = |name: &str| name.ends_with("Gui/layouts/Base.layout");
+        let diags = validate_layout(
+            text,
+            &LayoutContext {
+                style_names: None,
+                class_exists: None,
+                reference_fields: None,
+                layout_exists: Some(&exists),
+            },
+        );
+        assert!(
+            has(&diags, LayoutSeverity::Warning, "Layout template 'Mod/GUI/Missing.layout' not found"),
+            "{:?}",
+            diags
+        );
+        assert!(
+            !has(&diags, LayoutSeverity::Warning, "Base.layout"),
+            "{:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn extract_layout_summary_reports_widgets_and_templates() {
+        let text = r#"
+FrameWidgetClass Root {
+  layout "{GUID}Gui/layouts/Base.layout"
+  {
+    TextWidgetClass Header {
+      text "hi"
+    }
+    ButtonWidgetClass {
+      Name "NamedButton"
+    }
+  }
+}
+"#;
+        let summary = extract_layout_summary(text);
+        let names: Vec<&str> = summary.widgets.iter().map(|w| w.name.as_str()).collect();
+        assert!(names.contains(&"Root"), "{:?}", names);
+        assert!(names.contains(&"Header"), "{:?}", names);
+        assert!(names.contains(&"NamedButton"), "{:?}", names);
+        assert_eq!(summary.templates, vec!["{GUID}Gui/layouts/Base.layout".to_string()]);
+        let header = summary.widgets.iter().find(|w| w.name == "Header").unwrap();
+        assert_eq!(header.line, 4); // 0-based line of `TextWidgetClass Header`
+        assert!(header.start_col > 0);
+    }
+
+    #[test]
+    fn layout_index_resolves_suffixes_and_unions_templates() {
+        let base = LayoutFileEntry {
+            path: PathBuf::from("/ws/Mod/GUI/Base.layout"),
+            key: "/ws/mod/gui/base.layout".to_string(),
+            widgets: HashMap::from([(
+                "BaseButton".to_string(),
+                LayoutWidgetInfo {
+                    name: "BaseButton".to_string(),
+                    line: 2,
+                    start_col: 1,
+                    end_col: 11,
+                },
+            )]),
+            templates: Vec::new(),
+        };
+        let page = LayoutFileEntry {
+            path: PathBuf::from("/ws/Mod/GUI/Page.layout"),
+            key: "/ws/mod/gui/page.layout".to_string(),
+            widgets: HashMap::from([(
+                "PageRoot".to_string(),
+                LayoutWidgetInfo {
+                    name: "PageRoot".to_string(),
+                    line: 0,
+                    start_col: 0,
+                    end_col: 8,
+                },
+            )]),
+            templates: vec!["{GUID}Mod/GUI/Base.layout".to_string()],
+        };
+        let index = LayoutIndex {
+            files: vec![base, page],
+            ..Default::default()
+        };
+        assert!(index.has_file("Mod/GUI/Page.layout"));
+        assert!(!index.has_file("Mod/GUI/Absent.layout"));
+        assert_eq!(index.widget_state("Mod/GUI/Page.layout", "PageRoot"), Some(true));
+        assert_eq!(index.widget_state("Mod/GUI/Page.layout", "BaseButton"), Some(true));
+        assert_eq!(index.widget_state("Mod/GUI/Page.layout", "Missing"), Some(false));
+        let names = index.widget_names("Mod/GUI/Page.layout");
+        assert!(names.contains("PageRoot") && names.contains("BaseButton"), "{:?}", names);
+        let (path, loc) = index.widget_location("Mod/GUI/Page.layout", "BaseButton").unwrap();
+        assert_eq!(path, PathBuf::from("/ws/Mod/GUI/Base.layout"));
+        assert_eq!(loc.line, 2);
+
+        // An unresolved template makes widget absence unknown (no false warning).
+        let mut with_unknown = index.clone();
+        with_unknown.files[1]
+            .templates
+            .push("{GUID}External/Missing.layout".to_string());
+        assert_eq!(
+            with_unknown.widget_state("Mod/GUI/Page.layout", "DefinitelyMissing"),
+            None
+        );
     }
 }

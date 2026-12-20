@@ -106,7 +106,7 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 | [modded-class-module-mismatch-not-caught](2026-12-19-modded-class-module-mismatch-not-caught.md) | ✅ Исправлено | `modded class EntityAI` в `4_World`: LSP не проверял (1) движковые классы нельзя modded, (2) `modded` должен быть в том же script-модуле, что оригинал; компилятор → `Unknown type 'EntityAI'`. | `src/lsp.rs`: `modded_class_diagnostics`: ERROR `Engine class 'X' cannot be modded` для `Object/Entity/EntityAI/Man/Human/DayZPlayer/InventoryItem` + `nonModdableClasses`; ERROR `modded class 'X' is declared in module 'Game' (3_Game), but file belongs to 'World' (4_World)` (модуль по пути `1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`). Опции в extension/lsp_query; unit-тесты; скан 368 project + 768 dependency modded-файлов — 0 ложных срабатываний; фикстура → обе ошибки. |
 | [unnecessary-upcast-cast-not-flagged](2026-12-20-unnecessary-upcast-cast-not-flagged.md) | ✅ Исправлено | `diagnostics` давал 0/0, а компилятор — `SCRIPT (W): ... No need to use 'Cast' for up-casting` для `ItemBase.Cast(stash)` (`stash` уже `UndergroundStash extends ItemBase`). | `src/semantic.rs`: WARNING `No need to use 'Cast' for up-casting: expression already has type 'X' (subclass/same as 'Y')` для `Target.Cast(expr)` с известным статическим типом-наследником/равным; down-cast/неизвестные типы молчат. Unit-тест `test_unnecessary_upcast_cast_warning`; E2E server: `OSD_QuestModule.c:3073`, `tR_Custom/ActionUnrestrainSelf.c:9`, `StyleInspector.c:78`, `MissionBaseWorld.c:110`, `MissionServer.c:198/204` — предупреждения совпадают с логом компилятора. |
 | [hover-function-param-empty](2026-12-20-hover-function-param-empty.md) | ✅ Закрыто (не баг) | В запросе `OSD_QuestModule.c 5011 21` колонка 21 (1-based, табы=1 символ) попадает на пробел после `=` перед `(`; hover-лог: `result:"miss","branch":"symbol","reason":"position_out_of_bounds_or_not_identifier"`, `line_text` — строка `bool wasStarted = (oldStartedByQuest ...`. До идентификатора 2 символа. | Hover на корректной колонке работает: `5011 23` и объявление `4984 50` → `(parameter) oldStartedByQuest: Template("map", [Primitive("string"), Primitive("int")])`. Нужен не код-фикс, а правильная колонка (1-based); новые hover-логи с `reason`/`line_text` позволили подтвердить за секунду. |
-| [references-field-misses-modded-class-consumer](2026-12-20-references-field-misses-modded-class-consumer.md) | ✅ Исправлено | Причины: (1) `local_types` был один на файл — поздний `bool cond` в другом методе перезаписывал `cond: OSD_ObjectiveToComplete` в `Check`; (2) `object_name` не заполнялся для цепочек `objective.ToComplete.Quantity`. | `src/index.rs`: `local_types` с ключом `"{method_line}:{name}"`, `resolve_object_type` читает method-scoped ключ и рекурсивно идёт по dotted-цепочке `member_chain_name` → `find_field_type`; `foreach`-переменные добавляются в `local_types`; `src/lsp.rs`: `local_types_from_doc` фильтрует символы по span метода; cache format v4. Unit-тесты `local_types_are_scoped_per_method_for_member_references`, `chained_member_access_resolves_field_owner`. E2E: `OffRadius` → `OSD_ObjectiveDispatch.c:48,49`; `Quantity` → `OSD_ObjectiveDispatch.c:44` + `OSD_QuestModule.c:2200`; `Count` → `OSD_ObjectiveDispatch.c:37,44`; hover/goto без изменений. |
+| [references-field-misses-modded-class-consumer](2026-12-20-references-field-misses-modded-class-consumer.md) | ✅ Исправлено | Причины: (1) `local_types` был один на файл — поздний `bool cond` в другом методе перезаписывал `cond: OSD_ObjectiveToComplete` в `Check`; (2) `object_name` не заполнялся для цепочек `objective.ToComplete.Quantity`. | `src/index.rs`: `local_types` с ключом `"{method_line}:{name}"`, `resolve_object_type` читает method-scoped ключ и рекурсивно идёт по dotted-цепочке `member_chain_name` → `find_field_type`; `foreach`-переменные добавляются в `local_types`; `src/lsp.rs`: `local_types_from_doc` фильтрует символы по span метода; cache format v4 (актуальный — v5). Unit-тесты `local_types_are_scoped_per_method_for_member_references`, `chained_member_access_resolves_field_owner`. E2E: `OffRadius` → `OSD_ObjectiveDispatch.c:48,49`; `Quantity` → `OSD_ObjectiveDispatch.c:44` + `OSD_QuestModule.c:2200`; `Count` → `OSD_ObjectiveDispatch.c:37,44`; hover/goto без изменений. |
 | [nested-dependency-defines-not-collected](2026-12-20-nested-dependency-defines-not-collected.md) | ✅ Исправлено | Причина: dependency `config.cpp` (`DayZExpansion/Hardline/Scripts/config.cpp`) парсился, но его `defines[]` применялись только по nearest-config от файла; `defines_for` не включал defines dependency-модулей глобально. | `src/workspace.rs`: `Workspace.dependency_defines` (union `defines[]` всех dependency-root конфигов) добавляется в `defines_for` для всех файлов, сохраняется в `derive_with_default_defines`; unit-тест `test_nested_dependency_config_defines_are_collected`. E2E: `tR_Custom/DM_OSD_QuestModule_Server.c --profile server` без `--define` теперь совпадает с прогоном с `--define EXPANSIONMODHARDLINE` (Hardline-ветка активна; 0 errors/0 warnings после также исправления дублей). |
 
 ---
@@ -270,29 +270,25 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 
 ---
 
-## Что остаётся (следующий этап)
+## Что остаётся (актуализировано 2026-12-20)
 
-1. **Валидация `.layout`:** базовый парсер/валидатор реализован (`layout.rs`,
-   структурные/атрибутные/style-проверки, ассоциация в extension). Остаётся: `scriptclass`
-   против индекса классов, `ScriptParamsClass` против `reference`-полей, `layout` template
-   path, `FindAnyWidget`/`CreateWidgets` кросс-файловые проверки, автодополнение/goto по
-   виджетам/стилям.
-2. **Расширение type-checking** (за пределами консервативного слоя):
-   - проверка `out`/`inout` lvalue-семантики и более полная генерик-типизация;
-   - `Bad type`-случай, если удастся воспроизвести на реальном компиляторе.
-   - `ToLower()`/`ToUpper()` в строковой конкатенации — сделано WARNING-ом линтера
-     (2026-12-19).
-3. **Defines/`#ifdef`:** если понадобятся профили помимо `client`/`server` (произвольные
-   наборы define'ов) — расширить профили/CLI; парсинг `script_*.log` для автосбора defines
-   не реализован (используются config/preload/settings).
-4. **Производительность:** реализовано (2026-12-19): in-memory `GlobalEnvironment` cache
-   (Arc, инвалидация по `index_generation`/`file_env_signature`), usages только для
-   project-файлов по умолчанию (`indexDependencyUsages`), параллельный парсинг + directive-scan,
-   persistent dependency snapshot cache (`src/cache.rs`, `$XDG_CACHE_HOME/enforce-script-lsp`),
-   perf-логи и `tools/perf_report.py`. Startup на `dayz-devaliada`: cold ~1.5–1.8 с, warm ~0.6 с
-   (было ~2.66 с; до оптимизаций ~8.84 с). Полный per-file cache для зависимостей не делали.
+1. **Валидация `.layout`:** реализованы структура/атрибуты/styles/`scriptclass`/
+   `ScriptParamsClass`, `layout` template path, `CreateWidgets`/`FindAnyWidget` кросс-файловые
+   проверки (с шаблонами и prefix-алиасами `config.cpp`), completion (`style`, `scriptclass`) и
+   goto (`style`/`scriptclass`/`layout`). Остаётся: hover/quick fixes, `.imageset`/шрифты,
+   goto/completion по виджетам из `.c`.
+2. **Type-checking:** `out`/`inout` lvalue- и type-проверка, подстановка пользовательских
+   генерик-классов (`Box<T>`), вывод `auto` из инициализаторов и `out`-параметров, разрешение
+   typedef-алиасов (`TStringArray`) — реализованы. Остаётся: generic typedef-алиасы в навигации
+   LSP, разрешение перегрузок, `Bad type` (если воспроизведётся на компиляторе).
+3. **Defines/`#ifdef`:** профили только `client`/`server`; произвольные наборы define'ов —
+   через CLI/settings; парсинг `script_*.log` для автосбора defines не реализован
+   (используются config/preload/settings).
+4. **Производительность:** in-memory `GlobalEnvironment` cache, usages только для
+   project-файлов по умолчанию, параллельный парсинг + directive-scan, persistent dependency
+   snapshot cache (`src/cache.rs`, формат v5), perf-логи и `tools/perf_report.py`. Полный
+   per-file cache для зависимостей не делали.
 5. **Мелкое:** `workspaceFolders` поддерживает только первый folder (не multi-root);
    пост-обработка `config.cpp` watcher'ом зависит от клиента (VS Code поддержан в extension).
-6. **Закрыто 2026-12-19:** `vector * float` false-positive type-checking и
-   дублирующийся класс в разных модах монорепо — исправлены и задеплоены (см. таблицу
-   и раздел «Повторный деплой» выше).
+6. **Закрыто ранее:** `vector * float` false-positive type-checking и дублирующийся класс
+   в разных модах монорепо — исправлены и задеплоены (см. таблицу и разделы выше).

@@ -15,11 +15,12 @@ use crate::index::{IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole};
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms};
 use crate::parser::{
-    type_ref_base_name, type_ref_display, Class, Declaration, Expression, Parameter, Parser,
-    Program, Span, Statement, TypeRef,
+    format_parameters, type_ref_base_name, type_ref_display, Class, Declaration, Expression,
+    Parameter, Parser, Program, Span, Statement, TypeRef,
 };
 use crate::semantic::{
     GlobalEnvironment, SemanticAnalyzer, Symbol, SymbolKind, SymbolTable, UnknownTypeSeverity,
+    WidgetRefKind, WidgetReference,
 };
 use crate::workspace::Workspace;
 
@@ -431,6 +432,8 @@ struct DocumentData {
     diagnostics: Vec<Diagnostic>,
     /// Monotonic id of the analysis that produced this document snapshot.
     generation: u64,
+    /// Resolved `CreateWidgets`/`FindAnyWidget` references for layout navigation.
+    widget_refs: Vec<WidgetReference>,
 }
 
 /// Structured outcome of a hover lookup for JSONL diagnostics.
@@ -945,6 +948,10 @@ impl Backend {
             let guard = workspace.read().unwrap();
             guard.as_ref().map(|ws| ws.style_names.clone())
         };
+        let layout_index = {
+            let guard = workspace.read().unwrap();
+            guard.as_ref().map(|ws| ws.layout_index.clone())
+        };
         let t = Instant::now();
         let mut diagnostics: Vec<Diagnostic> = {
             let index_guard = symbol_index.read().unwrap();
@@ -957,10 +964,18 @@ impl Backend {
             };
             let reference_fields_opt: Option<&dyn Fn(&str) -> HashSet<String>> =
                 if index.is_some() { Some(&reference_fields) } else { None };
+            let layout_exists = |name: &str| {
+                layout_index
+                    .as_ref()
+                    .map_or(true, |idx| idx.has_file(name))
+            };
+            let layout_exists_opt: Option<&dyn Fn(&str) -> bool> =
+                if layout_index.is_some() { Some(&layout_exists) } else { None };
             let ctx = crate::layout::LayoutContext {
                 style_names: style_names.as_ref(),
                 class_exists: Some(&class_exists),
                 reference_fields: reference_fields_opt,
+                layout_exists: layout_exists_opt,
             };
             crate::layout::validate_layout(text, &ctx)
                 .into_iter()
@@ -987,6 +1002,7 @@ impl Backend {
                 symbol_table: None,
                 diagnostics: diagnostics.clone(),
                 generation: doc_generation,
+                widget_refs: Vec::new(),
             },
         );
         let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
@@ -1061,6 +1077,7 @@ impl Backend {
     let mut env_ms = 0.0f64;
     let mut env_cache_hit = false;
     let mut semantic_ms = 0.0f64;
+    let mut widget_refs: Vec<WidgetReference> = Vec::new();
     let symbol_table = if let Some(ref prog) = program {
         let mut analyzer = SemanticAnalyzer::new();
         // Resolve cross-file identifiers (globals, inherited members). The
@@ -1082,6 +1099,14 @@ impl Backend {
         }
         analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
         analyzer.set_suppress_undefined(!index_ready);
+        let layout_index = workspace
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|ws| ws.layout_index.clone());
+        if let Some(layout_index) = layout_index {
+            analyzer.set_layout_index(layout_index);
+        }
         let has_dependency_roots = workspace
             .read()
             .unwrap()
@@ -1108,6 +1133,7 @@ impl Backend {
                 Some(analyzer.get_symbol_table().clone())
             }
         };
+        widget_refs = analyzer.get_widget_refs().to_vec();
         semantic_ms = ms(t);
         result
     } else {
@@ -1142,6 +1168,7 @@ impl Backend {
             symbol_table,
             diagnostics: diagnostics.clone(),
             generation: doc_generation,
+            widget_refs,
         },
     );
 
@@ -1221,6 +1248,12 @@ impl Backend {
 }
 
     fn get_completions(&self, uri: &str, position: Position) -> Vec<CompletionItem> {
+        if is_layout_uri(uri) {
+            let layout_items = self.layout_completions(uri, position);
+            if !layout_items.is_empty() {
+                return layout_items;
+            }
+        }
         // Member access: `obj.` → offer the members of `obj`'s type (not everything).
         if let Some(doc) = self.documents.get(uri) {
             let member_items = self.member_completions(&doc, position);
@@ -1368,6 +1401,150 @@ impl Backend {
         items
     }
 
+    /// Completion inside `.layout` attributes: `style <partial>` offers style
+    /// names from workspace `.styles` files; `scriptclass "<partial>` offers
+    /// indexed classes.
+    fn layout_completions(&self, uri: &str, position: Position) -> Vec<CompletionItem> {
+        let Some(doc) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        let Some(line) = doc.text.lines().nth(position.line as usize) else {
+            return Vec::new();
+        };
+        let prefix: String = line.chars().take(position.character as usize).collect();
+        let trimmed = prefix.trim_start();
+        let mut split = trimmed.splitn(2, char::is_whitespace);
+        let key = split.next().unwrap_or("");
+        let rest = split.next().unwrap_or("").trim_start();
+        if !matches!(key, "style" | "scriptclass") {
+            return Vec::new();
+        }
+        let partial = rest.trim_start_matches('"');
+        let partial_lower = partial.to_ascii_lowercase();
+        let mut items = Vec::new();
+        if key == "style" {
+            let styles: Vec<String> = {
+                let guard = self.workspace.read().unwrap();
+                guard
+                    .as_ref()
+                    .map(|ws| ws.style_names.iter().cloned().collect())
+                    .unwrap_or_default()
+            };
+            let mut styles = styles;
+            styles.sort();
+            for name in styles {
+                if name.to_ascii_lowercase().starts_with(&partial_lower) {
+                    items.push(CompletionItem {
+                        label: name.clone(),
+                        kind: Some(CompletionItemKind::ENUM_MEMBER),
+                        detail: Some("style".to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
+        } else {
+            let index_guard = self.symbol_index.read().unwrap();
+            if let Some(index) = index_guard.as_ref() {
+                let mut names: Vec<String> = Vec::new();
+                for (name, occs) in &index.by_name {
+                    if occs
+                        .iter()
+                        .any(|o| o.symbol.kind == SymbolKind::Class)
+                        && name.to_ascii_lowercase().starts_with(&partial_lower)
+                    {
+                        names.push(name.clone());
+                    }
+                }
+                names.sort();
+                names.dedup();
+                for name in names {
+                    items.push(CompletionItem {
+                        label: name,
+                        kind: Some(CompletionItemKind::CLASS),
+                        detail: Some("scriptclass".to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    /// Go-to-definition on a resolved `CreateWidgets("...")` path (→ layout
+    /// file) or `FindAnyWidget("...")` widget name (→ widget in the bound layout).
+    fn widget_reference_location(&self, doc: &DocumentData, position: Position) -> Option<Location> {
+        let line = position.line as usize + 1;
+        let column = position.character as usize + 1;
+        let reference = doc
+            .widget_refs
+            .iter()
+            .find(|r| span_contains(&r.span, line, column))?;
+        let guard = self.workspace.read().unwrap();
+        let ws = guard.as_ref()?;
+        match reference.kind {
+            WidgetRefKind::LayoutPath => {
+                let path = ws.layout_index.file_path(&reference.value)?;
+                let url = Url::from_file_path(path).ok()?;
+                Some(Location {
+                    uri: url,
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                })
+            }
+            WidgetRefKind::WidgetName => {
+                let layout = reference.layout.as_ref()?;
+                let (path, info) = ws.layout_index.widget_location(layout, &reference.value)?;
+                let url = Url::from_file_path(path).ok()?;
+                Some(Location {
+                    uri: url,
+                    range: Range::new(
+                        Position::new(info.line, info.start_col),
+                        Position::new(info.line, info.end_col),
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Go-to-definition inside `.layout` string/word attribute values:
+    /// `scriptclass "X"` → class definition, `layout "..."` → template file,
+    /// `style Name` → style declaration in `.styles`.
+    fn layout_goto_definition(&self, uri: &str, position: Position) -> Option<Location> {
+        let doc = self.documents.get(uri)?;
+        let (key, value) = layout_attribute_value_at(&doc.text, position)?;
+        match key.as_str() {
+            "scriptclass" => {
+                let index_guard = self.symbol_index.read().unwrap();
+                let index = index_guard.as_ref()?;
+                find_type_definition_location(&value, uri, index)
+            }
+            "layout" => {
+                let guard = self.workspace.read().unwrap();
+                let ws = guard.as_ref()?;
+                let path = ws.layout_index.file_path(&value)?;
+                let url = Url::from_file_path(path).ok()?;
+                Some(Location {
+                    uri: url,
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                })
+            }
+            "style" => {
+                let guard = self.workspace.read().unwrap();
+                let ws = guard.as_ref()?;
+                let loc = ws.style_locations.get(&value)?;
+                let url = Url::from_file_path(&loc.path).ok()?;
+                let end_col = loc.col + value.chars().count() as u32;
+                Some(Location {
+                    uri: url,
+                    range: Range::new(
+                        Position::new(loc.line, loc.col),
+                        Position::new(loc.line, end_col),
+                    ),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Member access completion: `obj.` resolves `obj`'s type and offers its
     /// fields/methods (including inherited), instead of returning everything.
     fn member_completions(&self, doc: &DocumentData, position: Position) -> Vec<CompletionItem> {
@@ -1444,17 +1621,29 @@ impl Backend {
                         .with_type(&type_name),
                 );
             }
+            let object_type =
+                resolve_expr_type_ref(object_expr, &doc, index, enclosing.as_deref());
             if let Some(symbol_table) = doc.symbol_table.as_ref()
                 && let Some(symbol) = symbol_table.lookup_in_class(&type_name, member)
             {
+                let display = match object_type.as_ref() {
+                    Some(receiver) => substituted_member_symbol(symbol, receiver, &doc, index),
+                    None => symbol.clone(),
+                };
                 return (
-                    Some(symbol_to_hover(symbol)),
+                    Some(symbol_to_hover(&display)),
                     HoverTrace::hit("member_access_doc", member).with_type(&type_name),
                 );
             }
             if let Some(occ) = find_member_in_hierarchy(&type_name, member, index) {
+                let display = match object_type.as_ref() {
+                    Some(receiver) => {
+                        substituted_member_symbol(&occ.symbol, receiver, &doc, index)
+                    }
+                    None => occ.symbol.clone(),
+                };
                 return (
-                    Some(symbol_to_hover(&occ.symbol)),
+                    Some(symbol_to_hover(&display)),
                     HoverTrace::hit("member_access_index", member).with_type(&type_name),
                 );
             }
@@ -1712,6 +1901,16 @@ fn symbol_to_completion(symbol: &crate::semantic::Symbol) -> CompletionItem {
 
 /// Convert a semantic symbol to a hover.
 fn symbol_to_hover(symbol: &crate::semantic::Symbol) -> Hover {
+    symbol_to_hover_with_type(symbol, None)
+}
+
+/// Like `symbol_to_hover`, but displays `type_override` when the expression's
+/// type was resolved through a generic instantiation (e.g. field `T` on
+/// `Config<Player>` shown as `Player`).
+fn symbol_to_hover_with_type(
+    symbol: &crate::semantic::Symbol,
+    type_override: Option<&TypeRef>,
+) -> Hover {
     let kind_str = match symbol.kind {
         SymbolKind::Class => "class",
         SymbolKind::Enum => "enum",
@@ -1722,7 +1921,7 @@ fn symbol_to_hover(symbol: &crate::semantic::Symbol) -> Hover {
         SymbolKind::Parameter => "parameter",
         SymbolKind::EnumVariant => "enum variant",
     };
-    let type_str = match &symbol.type_ref {
+    let type_str = match type_override.or(symbol.type_ref.as_ref()) {
         Some(t) => format!("{:?}", t),
         None => "unknown".to_string(),
     };
@@ -1901,6 +2100,55 @@ fn uri_has_extension(uri: &str, ext: &str) -> bool {
 
 fn is_layout_uri(uri: &str) -> bool {
     uri_has_extension(uri, "layout")
+}
+
+/// At `position` in a `.layout` line, return `(attribute key, value)` when the
+/// cursor is inside the attribute's value (quoted or bare). Used for layout
+/// go-to-definition (`scriptclass`, `layout`, `style`).
+fn layout_attribute_value_at(text: &str, position: Position) -> Option<(String, String)> {
+    let line = text.lines().nth(position.line as usize)?;
+    let chars: Vec<char> = line.chars().collect();
+    let cursor = (position.character as usize).min(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let key_start = i;
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i == key_start {
+        return None;
+    }
+    let key: String = chars[key_start..i].iter().collect();
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    if chars[i] == '"' {
+        let quote_start = i;
+        i += 1;
+        let value_start = i;
+        while i < chars.len() && chars[i] != '"' {
+            i += 1;
+        }
+        let value_end = i;
+        if cursor < quote_start || cursor > value_end.saturating_add(1) {
+            return None;
+        }
+        Some((key, chars[value_start..value_end].iter().collect()))
+    } else {
+        let value_start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        if cursor < value_start || cursor > i {
+            return None;
+        }
+        Some((key, chars[value_start..i].iter().collect()))
+    }
 }
 
 fn is_style_uri(uri: &str) -> bool {
@@ -2485,6 +2733,89 @@ fn element_type_ref(ty: &TypeRef) -> Option<TypeRef> {
     }
 }
 
+/// Generic template parameter names of a class (from the open document AST or
+/// the cross-file index).
+fn class_template_params_for(
+    class: &str,
+    doc: &DocumentData,
+    index: &SymbolIndex,
+) -> Vec<String> {
+    if let Some(program) = doc.program.as_ref() {
+        for decl in &program.declarations {
+            if let Declaration::Class(c) = decl
+                && c.name == class
+                && !c.template_params.is_empty()
+            {
+                return c.template_params.clone();
+            }
+        }
+    }
+    index
+        .class_template_params
+        .get(class)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Substitute template parameters in `ty` using the receiver's template
+/// arguments (containers and user-defined generic classes).
+fn substitute_for_receiver(
+    ty: TypeRef,
+    receiver: &TypeRef,
+    doc: &DocumentData,
+    index: &SymbolIndex,
+) -> TypeRef {
+    let TypeRef::Template(name, args) = receiver else {
+        return ty;
+    };
+    if args.is_empty() {
+        return ty;
+    }
+    let params: Vec<String> = match name.as_str() {
+        "array" | "set" => vec!["T".to_string()],
+        "map" => vec!["TKey".to_string(), "TValue".to_string()],
+        _ => class_template_params_for(name, doc, index),
+    };
+    if params.is_empty() {
+        return ty;
+    }
+    let mut map = HashMap::new();
+    for (idx, param) in params.into_iter().enumerate() {
+        if let Some(arg) = args.get(idx) {
+            map.insert(param, arg.clone());
+        }
+    }
+    crate::semantic::substitute_type_params(ty, &map)
+}
+
+/// Clone `symbol` with generic template parameters substituted for the
+/// receiver instantiation (return/field type, parameters and formatted
+/// signature).
+fn substituted_member_symbol(
+    symbol: &Symbol,
+    receiver: &TypeRef,
+    doc: &DocumentData,
+    index: &SymbolIndex,
+) -> Symbol {
+    let mut result = symbol.clone();
+    if let Some(t) = &result.type_ref {
+        result.type_ref = Some(substitute_for_receiver(t.clone(), receiver, doc, index));
+    }
+    if !result.parameters.is_empty() {
+        result.parameters = result
+            .parameters
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                p.type_ref = substitute_for_receiver(p.type_ref.clone(), receiver, doc, index);
+                p
+            })
+            .collect();
+        result.signature = Some(format_parameters(&result.parameters));
+    }
+    result
+}
+
 /// Resolve the full `TypeRef` of an arbitrary expression (identifier, member
 /// access, call, cast, index, literals, `this`/`super`). Preserves template
 /// arguments so `array<Foo>[i]` resolves to `Foo`.
@@ -2518,12 +2849,16 @@ fn resolve_expr_type_ref(
         Expression::MemberAccess { object, member, .. } => {
             let obj_type = resolve_expr_type_ref(object, doc, index, enclosing)?;
             let base = type_ref_base_name(&obj_type);
-            resolve_member_type_ref(&base, member, doc, index)
+            let member_type = resolve_member_type_ref(&base, member, doc, index)?;
+            Some(substitute_for_receiver(member_type, &obj_type, doc, index))
         }
         Expression::Call { callee, .. } => match callee.as_ref() {
             Expression::Identifier(name, _) => {
                 resolve_callable_return_type_ref(name, doc, index, enclosing)
                     .or_else(|| resolve_expr_type_ref(callee, doc, index, enclosing))
+            }
+            Expression::MemberAccess { object, member, .. } if member == "Cast" => {
+                resolve_expr_type_ref(object, doc, index, enclosing)
             }
             _ => resolve_expr_type_ref(callee, doc, index, enclosing),
         },
@@ -4474,9 +4809,18 @@ impl LanguageServer for Backend {
         let uri_str = uri.to_string();
         let _log = self.request_log("goto_definition", uri_str.clone());
 
+        if is_layout_uri(&uri_str) {
+            return Ok(self
+                .layout_goto_definition(&uri_str, position)
+                .map(GotoDefinitionResponse::Scalar));
+        }
+
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
+        if let Some(location) = self.widget_reference_location(&doc, position) {
+            return Ok(Some(GotoDefinitionResponse::Scalar(location)));
+        }
         let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
             return Ok(None);
         };
@@ -5729,6 +6073,7 @@ mod tests {
             symbol_table: Some(analyzer.get_symbol_table().clone()),
             diagnostics: Vec::new(),
             generation: 0,
+            widget_refs: Vec::new(),
         };
         let mut index = SymbolIndex::default();
         index.index_text("file:///test.c", code, &HashSet::new());
@@ -5958,6 +6303,7 @@ class Test {
             symbol_table: None,
             diagnostics: Vec::new(),
             generation: 0,
+            widget_refs: Vec::new(),
         };
         let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
         documents.insert(
@@ -5968,6 +6314,7 @@ class Test {
                 symbol_table: None,
                 diagnostics: Vec::new(),
                 generation: 0,
+                widget_refs: Vec::new(),
             },
         );
         let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
@@ -6035,6 +6382,7 @@ class Test {
             symbol_table: Some(analyzer.get_symbol_table().clone()),
             diagnostics: Vec::new(),
             generation: 0,
+            widget_refs: Vec::new(),
         };
         let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
         documents.insert(
@@ -6045,6 +6393,7 @@ class Test {
                 symbol_table: None,
                 diagnostics: Vec::new(),
                 generation: 0,
+                widget_refs: Vec::new(),
             },
         );
         let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
@@ -6091,6 +6440,7 @@ class Test {
             symbol_table: Some(analyzer.get_symbol_table().clone()),
             diagnostics: Vec::new(),
             generation: 0,
+            widget_refs: Vec::new(),
         };
         let mut index = SymbolIndex::default();
         let empty: HashSet<String> = HashSet::new();
@@ -6320,4 +6670,88 @@ class Test {
         );
     }
 
+
+    #[test]
+    fn test_generic_class_template_substitution_inlay_and_resolution() {
+        let code = r#"class Player {}
+class Box<Class T> {
+    T Value;
+    T Get() { return Value; }
+    void Set(T v) {}
+}
+class Test {
+    void F() {
+        Box<Player> b;
+        auto p = b.Value;
+        auto q = b.Get();
+    }
+}"#;
+        let (doc, index) = test_doc_and_index(code);
+        let program = doc.program.as_ref().unwrap();
+        let range = Range::new(Position::new(0, 0), Position::new(100, 0));
+        let hints = document_inlay_hints(&doc, program, Some(&index), range);
+        let labels: Vec<String> = hints
+            .iter()
+            .filter_map(|h| match &h.label {
+                InlayHintLabel::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&": Player".to_string()), "{:?}", labels);
+        assert_eq!(labels.iter().filter(|l| *l == ": Player").count(), 2, "{:?}", labels);
+
+        // Direct substitute helper on a generic receiver.
+        let receiver = TypeRef::Template(
+            "Box".to_string(),
+            vec![TypeRef::Class("Player".to_string())],
+        );
+        let substituted = substitute_for_receiver(
+            TypeRef::Class("T".to_string()),
+            &receiver,
+            &doc,
+            &index,
+        );
+        assert_eq!(type_ref_display(&substituted), "Player");
+
+        // Stored template parameters are available cross-file through the index.
+        assert_eq!(
+            index.class_template_params.get("Box").cloned(),
+            Some(vec!["T".to_string()])
+        );
+
+        // Substituted member symbols update return type, parameter types and signature.
+        let table = doc.symbol_table.as_ref().unwrap();
+        let get_sym = table.lookup_in_class("Box", "Get").unwrap();
+        let get_sub = substituted_member_symbol(get_sym, &receiver, &doc, &index);
+        assert_eq!(
+            type_ref_display(get_sub.type_ref.as_ref().unwrap()),
+            "Player"
+        );
+        let set_sym = table.lookup_in_class("Box", "Set").unwrap();
+        let set_sub = substituted_member_symbol(set_sym, &receiver, &doc, &index);
+        let sig = set_sub.signature.as_deref().unwrap_or("");
+        assert!(sig.contains("Player v"), "{sig}");
+    }
+
+    #[test]
+    fn test_layout_attribute_value_at_positions() {
+        let text = "  scriptclass \"MyHandler\"\n  layout \"{GUID}Gui/Base.layout\"\n  style ModStyle\n";
+        // Cursor inside the quoted scriptclass value.
+        let (key, value) =
+            layout_attribute_value_at(text, Position::new(0, 18)).unwrap();
+        assert_eq!(key, "scriptclass");
+        assert_eq!(value, "MyHandler");
+        // Cursor inside the quoted layout path.
+        let (key, value) =
+            layout_attribute_value_at(text, Position::new(1, 20)).unwrap();
+        assert_eq!(key, "layout");
+        assert_eq!(value, "{GUID}Gui/Base.layout");
+        // Cursor inside the bare style name.
+        let (key, value) =
+            layout_attribute_value_at(text, Position::new(2, 10)).unwrap();
+        assert_eq!(key, "style");
+        assert_eq!(value, "ModStyle");
+        // Cursor on the key, not the value.
+        assert!(layout_attribute_value_at(text, Position::new(2, 3)).is_none());
+    }
 }

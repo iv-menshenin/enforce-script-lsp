@@ -1,10 +1,15 @@
 # Валидация `.layout` файлов DayZ — исследование и правила
 
-Статус: базовый парсер/валидатор реализован в `src/layout.rs` и подключён к LSP
+Статус: парсер/валидатор реализован в `src/layout.rs` и подключён к LSP
 (структурные/атрибутные/style-проверки, ассоциация `.layout` в extension).
-Реализованы кросс-файловые проверки `scriptclass` → класс в индексе (L042) и
-`ScriptParamsClass` → поля с модификатором `reference` (L043). Остаются
-`layout`-шаблоны, `CreateWidgets`/`FindAnyWidget` и goto/completion.
+Реализованы кросс-файловые проверки `scriptclass` → класс в индексе (L042),
+`ScriptParamsClass` → поля с модификатором `reference` (L043), `layout`-шаблоны →
+существующий `.layout` (L047), `CreateWidgets(path)` → существующий layout и
+`FindAnyWidget("Name")` → виджет в привязанном layout (с учётом шаблонов и
+`config.cpp` prefix-алиасов). В `.layout` работают completion (`style`,
+`scriptclass`) и goto (`style` → `.styles`, `scriptclass` → класс, `layout` → файл).
+Также работает goto из `.c`: `CreateWidgets("path")` → `.layout`, `FindAnyWidget("Name")` →
+виджет. Остаются: hover/quick fixes, `.imageset`/шрифты, completion имён виджетов в `.c`.
 
 ## Источники
 

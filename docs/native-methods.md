@@ -129,6 +129,6 @@ are clean; the findings relevant to native support:
   are the complete source of truth and are already indexed via dependency roots.
 - Fix the 2D array parameter parser gap (`SetUV`), and add a regression test parsing
   all vanilla `1_core/proto/*.c` files.
-- Keep the remaining semantic false positives (`bool`/`int`, `typedef` aliases) on the
-  normal type-checker roadmap — they affect native declarations but are general
-  Enforce typing rules, not native-AI features.
+- Status of the semantic findings: `bool`/`int` interchangeability and typedef alias
+  resolution (`TStringArray` ↔ `array<string>`, `type_aliases` in the index) are
+  implemented in the type checker. The 2D array parameter parser gap remains.

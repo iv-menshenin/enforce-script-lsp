@@ -216,6 +216,25 @@ impl SymbolTable {
         None
     }
 
+    /// Replace the declared type of a symbol (identified by its declaration
+    /// span) in both the scope maps and the flat symbol list.
+    pub fn set_symbol_type(&mut self, span: &Span, ty: &TypeRef) {
+        for scope in &mut self.scopes {
+            for symbol in scope.values_mut() {
+                if symbol.span == *span {
+                    symbol.type_ref = Some(ty.clone());
+                }
+            }
+        }
+        for symbols in self.symbols.values_mut() {
+            for symbol in symbols.iter_mut() {
+                if symbol.span == *span {
+                    symbol.type_ref = Some(ty.clone());
+                }
+            }
+        }
+    }
+
     /// Lookup a member (field or method) within a specific class - used by LSP for member completion
     #[allow(dead_code)] // Used in tests and will be used by LSP features
     pub fn lookup_in_class(&self, class_name: &str, member_name: &str) -> Option<&Symbol> {
@@ -255,6 +274,26 @@ impl SymbolTable {
             None
         }
     }
+}
+
+/// Kind of a resolved widget-related source reference (used for LSP navigation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetRefKind {
+    /// `CreateWidgets("path")` — value is a layout path.
+    LayoutPath,
+    /// `FindAnyWidget("Name")` — value is a widget name; `layout` is the bound
+    /// canonical layout key (when resolvable).
+    WidgetName,
+}
+
+/// A source reference recorded during semantic analysis for layout navigation.
+#[derive(Debug, Clone)]
+pub struct WidgetReference {
+    pub kind: WidgetRefKind,
+    pub value: String,
+    pub layout: Option<String>,
+    /// Span of the string literal argument (1-based parser coordinates).
+    pub span: Span,
 }
 
 /// Severity for unknown type references (`TypeRef` names not found in the
@@ -298,6 +337,19 @@ pub struct SemanticAnalyzer {
     unknown_type_severity: UnknownTypeSeverity,
     /// Deduplicate per-(line, type name) unknown-type reports.
     reported_unknown_types: HashSet<(usize, String)>,
+    /// Cross-file layout index for `CreateWidgets`/`FindAnyWidget` checks.
+    layout_index: Option<Arc<crate::layout::LayoutIndex>>,
+    /// Local variable/parameter → canonical layout key (assigned from
+    /// `CreateWidgets`/`FindAnyWidget`), valid for the current method body.
+    layout_locals: HashMap<String, String>,
+    /// Class field (class, field) → canonical layout key.
+    layout_fields: HashMap<(String, String), String>,
+    /// Methods/functions whose body returns a single string literal (`GetLayoutFile`).
+    string_callable_returns: HashMap<String, String>,
+    /// Local typedef aliases declared in this document.
+    type_aliases: HashMap<String, TypeRef>,
+    /// Resolved `CreateWidgets`/`FindAnyWidget` literal references.
+    widget_refs: Vec<WidgetReference>,
 }
 
 /// Cross-file symbol environment: globals, class hierarchy and members, used to
@@ -311,6 +363,10 @@ pub struct GlobalEnvironment {
     pub types: HashSet<String>,
     /// class name → parent class name (from `class X : Parent`).
     pub class_parents: HashMap<String, Option<String>>,
+    /// class name → generic template parameter names (e.g. `["T"]`).
+    pub class_template_params: HashMap<String, Vec<String>>,
+    /// typedef alias name → underlying type.
+    pub type_aliases: HashMap<String, TypeRef>,
     /// class name → set of member names (fields, methods, enum variants).
     pub class_members: HashMap<String, HashSet<String>>,
     /// class name → member name → declared type (fields and method returns).
@@ -357,6 +413,32 @@ struct CallableInfo {
 
 fn is_numeric_type(name: Option<&str>) -> bool {
     matches!(name, Some("int") | Some("float"))
+}
+
+/// Recursively substitute template parameters in a `TypeRef` using `map`
+/// (parameter name → concrete `TypeRef`).
+pub(crate) fn substitute_type_params(ty: TypeRef, map: &HashMap<String, TypeRef>) -> TypeRef {
+    match ty {
+        TypeRef::Class(name) => match map.get(&name) {
+            Some(replacement) => replacement.clone(),
+            None => TypeRef::Class(name),
+        },
+        TypeRef::Primitive(name) => match map.get(&name) {
+            Some(replacement) => replacement.clone(),
+            None => TypeRef::Primitive(name),
+        },
+        TypeRef::Template(name, args) => TypeRef::Template(
+            name,
+            args.into_iter()
+                .map(|arg| substitute_type_params(arg, map))
+                .collect(),
+        ),
+        TypeRef::Array(inner, size) => TypeRef::Array(
+            Box::new(substitute_type_params(*inner, map)),
+            size,
+        ),
+        TypeRef::Auto => TypeRef::Auto,
+    }
 }
 
 /// Members that the engine injects at runtime without any script declaration.
@@ -426,6 +508,12 @@ impl SemanticAnalyzer {
             check_unknown_types: true,
             unknown_type_severity: UnknownTypeSeverity::Warning,
             reported_unknown_types: HashSet::new(),
+            layout_index: None,
+            layout_locals: HashMap::new(),
+            layout_fields: HashMap::new(),
+            string_callable_returns: HashMap::new(),
+            type_aliases: HashMap::new(),
+            widget_refs: Vec::new(),
         }
     }
 
@@ -455,6 +543,10 @@ impl SemanticAnalyzer {
         self.check_unknown_types = check;
     }
 
+    pub fn set_layout_index(&mut self, index: Arc<crate::layout::LayoutIndex>) {
+        self.layout_index = Some(index);
+    }
+
     pub fn analyze(&mut self, program: &Program) -> Result<(), Vec<String>> {
         // First pass: collect all class, enum, and typedef declarations
         for declaration in &program.declarations {
@@ -479,6 +571,8 @@ impl SemanticAnalyzer {
                 }
             }
         }
+
+        self.collect_string_callable_returns(program);
 
         // Second pass: validate type references, then analyze method bodies and
         // expressions. All declarations are already registered above, so
@@ -533,6 +627,10 @@ impl SemanticAnalyzer {
 
     pub fn get_warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub fn get_widget_refs(&self) -> &[WidgetReference] {
+        &self.widget_refs
     }
 
     fn register_class(&mut self, class: &Class) -> Result<(), Vec<String>> {
@@ -637,6 +735,8 @@ impl SemanticAnalyzer {
             self.errors.push(e);
         }
 
+        self.type_aliases
+            .insert(typedef.name.clone(), typedef.type_ref.clone());
         let target = type_ref_base_name(&typedef.type_ref);
         if !matches!(
             target.as_str(),
@@ -682,12 +782,24 @@ impl SemanticAnalyzer {
         }
 
         // Register fields
+        self.layout_fields.retain(|(class_name, _), _| class_name != &class.name);
         for field in &class.fields {
             self.check_type_ref(&field.type_ref, field.span.start.line);
+            let mut declared_type = field.type_ref.clone();
+            let mut actual_type = None;
+            if let Some(init) = &field.initializer {
+                self.analyze_expression(init)?;
+                actual_type = self.expr_type_ref(init);
+                if matches!(declared_type, TypeRef::Auto)
+                    && let Some(actual) = &actual_type
+                {
+                    declared_type = actual.clone();
+                }
+            }
             let symbol = Symbol {
                 name: field.name.clone(),
                 kind: SymbolKind::Field,
-                type_ref: Some(field.type_ref.clone()),
+                type_ref: Some(declared_type.clone()),
                 span: field.span.clone(),
                 scope: 0,
                 modifiers: field.modifiers.clone(),
@@ -703,18 +815,20 @@ impl SemanticAnalyzer {
 
             // Analyze field initializer if present
             if let Some(init) = &field.initializer {
-                self.analyze_expression(init)?;
                 if !self.suppress_undefined
-                    && let Some(actual) = self.expr_type_ref(init)
-                    && !self.types_compatible(&field.type_ref, &actual)
+                    && !matches!(field.type_ref, TypeRef::Auto)
+                    && let Some(actual) = &actual_type
+                    && !self.types_compatible(&field.type_ref, actual)
                 {
                     self.errors.push(format!(
                         "Incompatible type: cannot initialize '{}' with '{}' at line {}",
                         type_ref_display(&field.type_ref),
-                        type_ref_display(&actual),
+                        type_ref_display(actual),
                         init.span().start.line
                     ));
                 }
+                let layout = self.expr_layout(init);
+                self.set_layout_binding_for_name(&field.name, layout);
             }
         }
 
@@ -775,6 +889,7 @@ impl SemanticAnalyzer {
     ) -> Result<(), Vec<String>> {
         // Enter method scope
         self.symbol_table.enter_scope();
+        self.layout_locals.clear();
         let previous_return_type = self
             .current_return_type
             .replace(method.return_type.clone());
@@ -822,10 +937,20 @@ impl SemanticAnalyzer {
             } => {
                 self.check_type_ref(type_ref, span.start.line);
                 for (name, initializer) in declarators {
+                    let mut actual_type = None;
+                    if let Some(init) = initializer {
+                        self.analyze_expression(init)?;
+                        actual_type = self.expr_type_ref(init);
+                    }
+                    let declared_type = if matches!(type_ref, TypeRef::Auto) {
+                        actual_type.clone().unwrap_or(TypeRef::Auto)
+                    } else {
+                        type_ref.clone()
+                    };
                     let symbol = Symbol {
                         name: name.clone(),
                         kind: SymbolKind::Variable,
-                        type_ref: Some(type_ref.clone()),
+                        type_ref: Some(declared_type),
                         span: span.clone(),
                         scope: self.symbol_table.current_scope,
                         modifiers: modifiers.clone(),
@@ -840,18 +965,20 @@ impl SemanticAnalyzer {
                     }
 
                     if let Some(init) = initializer {
-                        self.analyze_expression(init)?;
                         if !self.suppress_undefined
-                            && let Some(actual) = self.expr_type_ref(init)
-                            && !self.types_compatible(type_ref, &actual)
+                            && !matches!(type_ref, TypeRef::Auto)
+                            && let Some(actual) = &actual_type
+                            && !self.types_compatible(type_ref, actual)
                         {
                             self.errors.push(format!(
                                 "Incompatible type: cannot initialize '{}' with '{}' at line {}",
                                 type_ref_display(type_ref),
-                                type_ref_display(&actual),
+                                type_ref_display(actual),
                                 init.span().start.line
                             ));
                         }
+                        let layout = self.expr_layout(init);
+                        self.set_layout_binding_for_name(name, layout);
                     }
                 }
             }
@@ -1037,17 +1164,23 @@ impl SemanticAnalyzer {
             } => {
                 self.analyze_expression(left)?;
                 self.analyze_expression(right)?;
-                if operator == "=" && !self.suppress_undefined {
-                    if let (Some(expected), Some(actual)) =
-                        (self.expr_type_ref(left), self.expr_type_ref(right))
-                        && !self.types_compatible(&expected, &actual)
-                    {
-                        self.errors.push(format!(
-                            "Incompatible type in assignment: cannot assign '{}' to '{}' at line {}",
-                            type_ref_display(&actual),
-                            type_ref_display(&expected),
-                            span.start.line
-                        ));
+                if operator == "=" {
+                    if let Expression::Identifier(name, _) = left.as_ref() {
+                        let layout = self.expr_layout(right);
+                        self.set_layout_binding_for_name(name, layout);
+                    }
+                    if !self.suppress_undefined {
+                        if let (Some(expected), Some(actual)) =
+                            (self.expr_type_ref(left), self.expr_type_ref(right))
+                            && !self.types_compatible(&expected, &actual)
+                        {
+                            self.errors.push(format!(
+                                "Incompatible type in assignment: cannot assign '{}' to '{}' at line {}",
+                                type_ref_display(&actual),
+                                type_ref_display(&expected),
+                                span.start.line
+                            ));
+                        }
                     }
                 }
             }
@@ -1062,6 +1195,7 @@ impl SemanticAnalyzer {
                     self.analyze_expression(arg)?;
                 }
                 if !self.suppress_undefined {
+                    self.check_layout_call(callee, arguments, callee.span().start.line);
                     // Enforce treats `"TypeName".Method()` as a static call on
                     // the literal (`Undefined function 'TypeName.Method'`):
                     // the runtime compiler rejects methods on string literals.
@@ -1245,6 +1379,281 @@ impl SemanticAnalyzer {
             }
         }
         false
+    }
+
+    /// Record methods/functions whose body returns exactly one string literal
+    /// (e.g. `string GetLayoutFile() { return "mod/GUI/x.layout"; }`).
+    fn collect_string_callable_returns(&mut self, program: &Program) {
+        fn collect_returns(stmt: &Statement, out: &mut Vec<String>) {
+            match stmt {
+                Statement::Return { value: Some(expr), .. } => {
+                    if let Expression::StringLiteral(value, _) = expr {
+                        out.push(value.clone());
+                    }
+                }
+                Statement::Block { statements, .. } => {
+                    for s in statements {
+                        collect_returns(s, out);
+                    }
+                }
+                Statement::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    collect_returns(then_branch, out);
+                    if let Some(else_stmt) = else_branch {
+                        collect_returns(else_stmt, out);
+                    }
+                }
+                Statement::Switch {
+                    pre_case_statements,
+                    cases,
+                    ..
+                } => {
+                    for s in pre_case_statements {
+                        collect_returns(s, out);
+                    }
+                    for (_, statements) in cases {
+                        for s in statements {
+                            collect_returns(s, out);
+                        }
+                    }
+                }
+                Statement::For {
+                    initializer, body, ..
+                } => {
+                    if let Some(init) = initializer {
+                        collect_returns(init, out);
+                    }
+                    collect_returns(body, out);
+                }
+                Statement::Foreach { body, .. } | Statement::While { body, .. } => {
+                    collect_returns(body, out);
+                }
+                _ => {}
+            }
+        }
+        fn single_return(body: &Option<Statement>) -> Option<String> {
+            let body = body.as_ref()?;
+            let mut values = Vec::new();
+            collect_returns(body, &mut values);
+            values.sort();
+            values.dedup();
+            if values.len() == 1 {
+                values.pop()
+            } else {
+                None
+            }
+        }
+        for decl in &program.declarations {
+            match decl {
+                Declaration::Function(method) => {
+                    if let Some(value) = single_return(&method.body) {
+                        self.string_callable_returns
+                            .insert(method.name.clone(), value);
+                    }
+                }
+                Declaration::Class(class) => {
+                    for method in &class.methods {
+                        if let Some(value) = single_return(&method.body) {
+                            self.string_callable_returns.insert(
+                                format!("{}::{}", class.name, method.name),
+                                value,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolve an expression to a compile-time string literal (literal,
+    /// string constant field/local, or a known string-returning helper).
+    fn resolve_string_expr(&self, expr: &Expression) -> Option<String> {
+        match expr {
+            Expression::StringLiteral(value, _) => Some(value.clone()),
+            Expression::Identifier(name, _) => {
+                let symbol = self.symbol_table.lookup(name)?;
+                if !matches!(
+                    symbol.kind,
+                    SymbolKind::Field | SymbolKind::Variable | SymbolKind::Parameter
+                ) {
+                    return None;
+                }
+                let is_string = symbol
+                    .type_ref
+                    .as_ref()
+                    .is_some_and(|t| type_ref_base_name(t) == "string");
+                if !is_string {
+                    return None;
+                }
+                symbol.value.clone()
+            }
+            Expression::Call { callee, .. } => match callee.as_ref() {
+                Expression::Identifier(name, _) => self
+                    .symbol_table
+                    .current_class
+                    .as_deref()
+                    .and_then(|class| {
+                        self.string_callable_returns
+                            .get(&format!("{}::{}", class, name))
+                    })
+                    .or_else(|| self.string_callable_returns.get(name))
+                    .cloned(),
+                Expression::MemberAccess { member, .. } => self
+                    .symbol_table
+                    .current_class
+                    .as_deref()
+                    .and_then(|class| {
+                        self.string_callable_returns
+                            .get(&format!("{}::{}", class, member))
+                    })
+                    .cloned(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Canonical layout key bound to a widget expression (if known).
+    fn expr_layout(&self, expr: &Expression) -> Option<String> {
+        match expr {
+            Expression::Identifier(name, _) => self.lookup_layout_binding(name),
+            Expression::Cast { expression, .. } => self.expr_layout(expression),
+            Expression::Call { callee, arguments, .. } => match callee.as_ref() {
+                Expression::MemberAccess { object, member, .. } => match member.as_str() {
+                    "CreateWidgets" => {
+                        let layout_ref = self.resolve_string_expr(arguments.first()?)?;
+                        let index = self.layout_index.as_ref()?;
+                        index.resolve_key(&layout_ref)
+                    }
+                    "FindAnyWidget" => self.expr_layout(object),
+                    "Cast" => arguments.first().and_then(|a| self.expr_layout(a)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn lookup_layout_binding(&self, name: &str) -> Option<String> {
+        if let Some(layout) = self.layout_locals.get(name) {
+            return Some(layout.clone());
+        }
+        if let Some(class) = self.symbol_table.current_class.as_deref()
+            && let Some(layout) = self
+                .layout_fields
+                .get(&(class.to_string(), name.to_string()))
+        {
+            return Some(layout.clone());
+        }
+        self.layout_fields
+            .get(&(String::new(), name.to_string()))
+            .cloned()
+    }
+
+    fn set_layout_binding_for_name(&mut self, name: &str, layout: Option<String>) {
+        let kind = self.symbol_table.lookup(name).map(|s| s.kind.clone());
+        let is_field = matches!(kind, Some(SymbolKind::Field));
+        if is_field {
+            let class = self.symbol_table.current_class.clone().unwrap_or_default();
+            let key = (class, name.to_string());
+            match layout {
+                Some(layout) => {
+                    self.layout_fields.insert(key, layout);
+                }
+                None => {
+                    self.layout_fields.remove(&key);
+                }
+            }
+        } else {
+            match layout {
+                Some(layout) => {
+                    self.layout_locals.insert(name.to_string(), layout);
+                }
+                None => {
+                    self.layout_locals.remove(name);
+                }
+            }
+        }
+    }
+
+    /// Validate `CreateWidgets` / `FindAnyWidget` calls against the layout
+    /// index and propagate widget→layout bindings through `Class.CastTo`.
+    fn check_layout_call(
+        &mut self,
+        callee: &Expression,
+        arguments: &[Expression],
+        line: usize,
+    ) {
+        let Some(index) = self.layout_index.clone() else {
+            return;
+        };
+        let Expression::MemberAccess { object, member, .. } = callee else {
+            return;
+        };
+        if member == "CastTo" && arguments.len() >= 2 {
+            if let Expression::Identifier(name, _) = &arguments[0] {
+                let layout = self.expr_layout(&arguments[1]);
+                self.set_layout_binding_for_name(name, layout);
+            }
+            return;
+        }
+        if member == "CreateWidgets" {
+            if let Some(arg) = arguments.first()
+                && let Some(path) = self.resolve_string_expr(arg)
+            {
+                if let Expression::StringLiteral(_, span) = arg {
+                    self.widget_refs.push(WidgetReference {
+                        kind: WidgetRefKind::LayoutPath,
+                        value: path.clone(),
+                        layout: None,
+                        span: span.clone(),
+                    });
+                }
+                if index.has_file(&path) {
+                    // A path template may reference an indexed layout.
+                    if let Some(resolved) = index.resolve_key(&path) {
+                        let _ = resolved;
+                    }
+                } else if !index.is_empty() {
+                    self.warnings.push(format!(
+                        "Layout file '{}' not found at line {}",
+                        path, line
+                    ));
+                }
+            }
+        } else if member == "FindAnyWidget" {
+            if let Some(arg) = arguments.first()
+                && let Some(widget) = self.resolve_string_expr(arg)
+            {
+                let layout = self.expr_layout(object);
+                if let Expression::StringLiteral(_, span) = arg {
+                    self.widget_refs.push(WidgetReference {
+                        kind: WidgetRefKind::WidgetName,
+                        value: widget.clone(),
+                        layout: layout.clone(),
+                        span: span.clone(),
+                    });
+                }
+                if let Some(layout) = layout
+                    && !index.is_empty()
+                    && index.widget_state(&layout, &widget) == Some(false)
+                {
+                    let name = std::path::Path::new(&layout)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&layout);
+                    self.warnings.push(format!(
+                        "Widget '{}' not found in layout '{}' at line {}",
+                        widget, name, line
+                    ));
+                }
+            }
+        }
     }
 
     fn check_callable_types(&mut self, method: &Method) {
@@ -1638,9 +2047,23 @@ impl SemanticAnalyzer {
                 None
             }
             Expression::MemberAccess { object, member, .. } => {
-                let object_type = self.expr_type_ref(object)?;
+                let object_type = self.expr_object_type_ref(object)?;
                 let base = type_ref_base_name(&object_type);
-                self.member_callable_info(&base, member)
+                let mut info = self.member_callable_info(&base, member)?;
+                if let Some(map) = self.template_substitution_map(&object_type) {
+                    info.return_type = info
+                        .return_type
+                        .map(|t| substitute_type_params(t, &map));
+                    info.parameters = info
+                        .parameters
+                        .into_iter()
+                        .map(|mut p| {
+                            p.type_ref = substitute_type_params(p.type_ref, &map);
+                            p
+                        })
+                        .collect();
+                }
+                Some(info)
             }
             _ => None,
         }
@@ -1662,22 +2085,43 @@ impl SemanticAnalyzer {
         self.expr_type_ref(expr)
     }
 
-    /// Substitute a container template parameter (`T` for array/set/map,
-    /// `TKey`/`TValue` for map) in a member/return type.
-    fn substitute_template_param(&self, container: &TypeRef, ty: TypeRef) -> TypeRef {
-        if let TypeRef::Template(name, args) = container {
-            let base = type_ref_base_name(&ty);
-            let replacement = match (name.as_str(), base.as_str()) {
-                ("array" | "set", "T") => args.first(),
-                ("map", "TKey") => args.first(),
-                ("map", "TValue") => args.get(1),
-                _ => None,
-            };
-            if let Some(t) = replacement {
-                return t.clone();
+    /// Build the template-parameter → argument mapping for a receiver type
+    /// (`array<T>`, `map<K,V>`, or a user-defined generic class `Foo<T>`).
+    fn template_substitution_map(&self, receiver: &TypeRef) -> Option<HashMap<String, TypeRef>> {
+        let TypeRef::Template(name, args) = receiver else {
+            return None;
+        };
+        if args.is_empty() {
+            return None;
+        }
+        let params: Vec<String> = match name.as_str() {
+            "array" | "set" => vec!["T".to_string()],
+            "map" => vec!["TKey".to_string(), "TValue".to_string()],
+            _ => self
+                .template_params
+                .get(name)
+                .or_else(|| self.global_env.class_template_params.get(name))?
+                .clone(),
+        };
+        if params.is_empty() {
+            return None;
+        }
+        let mut map = HashMap::new();
+        for (idx, param) in params.into_iter().enumerate() {
+            if let Some(arg) = args.get(idx) {
+                map.insert(param, arg.clone());
             }
         }
-        ty
+        if map.is_empty() { None } else { Some(map) }
+    }
+
+    /// Substitute template parameters in a type, recursively (including nested
+    /// containers such as `array<ref T>`).
+    fn substitute_template_param(&self, container: &TypeRef, ty: TypeRef) -> TypeRef {
+        let Some(map) = self.template_substitution_map(container) else {
+            return ty;
+        };
+        substitute_type_params(ty, &map)
     }
 
     /// Return type of a call, with container template substitution for
@@ -1837,9 +2281,37 @@ impl SemanticAnalyzer {
         }
     }
 
+    /// Resolve a typedef alias to its underlying type (recursively, with a
+    /// depth cap to guard against cycles).
+    fn resolve_type_alias(&self, ty: &TypeRef) -> TypeRef {
+        let mut current = ty.clone();
+        for _ in 0..10 {
+            let base = type_ref_base_name(&current);
+            let alias = self
+                .type_aliases
+                .get(&base)
+                .or_else(|| self.global_env.type_aliases.get(&base))
+                .cloned();
+            match alias {
+                Some(alias_ty) => {
+                    if type_ref_display(&alias_ty) == type_ref_display(&current) {
+                        break;
+                    }
+                    current = alias_ty;
+                }
+                None => break,
+            }
+        }
+        current
+    }
+
     /// Conservative type compatibility check (avoids false positives on
     /// unknown/unindexed/generic types).
     fn types_compatible(&self, expected: &TypeRef, actual: &TypeRef) -> bool {
+        let expected = self.resolve_type_alias(expected);
+        let actual = self.resolve_type_alias(actual);
+        let expected = &expected;
+        let actual = &actual;
         let exp = type_ref_base_name(expected);
         let act = type_ref_base_name(actual);
         // `void` parameters in native APIs (`Serializer.Read(void value_in)`)
@@ -1923,10 +2395,37 @@ impl SemanticAnalyzer {
                     argument.span().start.line
                 ));
             }
+            let is_out_modifier = param.modifiers.iter().any(|m| m == "out");
+            let is_inout_modifier = param.modifiers.iter().any(|m| m == "inout");
+            // `out`/`inout` into an `auto` variable gives the variable the
+            // parameter's declared (and template-substituted) type.
+            if (is_out_modifier || is_inout_modifier)
+                && is_assignable_lvalue(argument)
+                && let Expression::Identifier(name, _) = argument
+            {
+                let inferred = self.symbol_table.lookup(name).and_then(|symbol| {
+                    let is_auto = symbol
+                        .type_ref
+                        .as_ref()
+                        .is_some_and(|t| matches!(t, TypeRef::Auto));
+                    is_auto.then(|| symbol.span.clone())
+                });
+                if let Some(span) = inferred {
+                    self.symbol_table
+                        .set_symbol_type(&span, &param.type_ref);
+                }
+            }
             let Some(actual) = self.expr_type_ref(argument) else {
                 continue;
             };
-            if !self.types_compatible(&param.type_ref, &actual) {
+            let compatible = if is_out_modifier {
+                // `out` writes the parameter value into the variable: the
+                // parameter type must be assignable to the variable's type.
+                self.types_compatible(&actual, &param.type_ref)
+            } else {
+                self.types_compatible(&param.type_ref, &actual)
+            };
+            if !compatible {
                 self.errors.push(format!(
                     "Incompatible parameter '{}' (expected '{}', got '{}') at line {}",
                     param.name,
@@ -4014,6 +4513,196 @@ class T {
             errors.iter().any(|e| e.contains("Undefined member 'badLower'")),
             "lowercase member must still be flagged: {:?}",
             errors
+        );
+    }
+
+    #[test]
+    fn test_user_generic_class_template_substitution() {
+        let code = r#"class Player {
+    void Hit() {}
+}
+class Other {}
+class Box<Class T> {
+    T Value;
+    T Get() { return Value; }
+    array<ref T> Items;
+    static bool Load(out T data) { return true; }
+}
+class Test {
+    void F() {
+        Box<Player> b;
+        Player p = b.Get();
+        b.Value.Hit();
+        b.Items[0].Hit();
+        p = b.Value;
+        Box<Player>.Load(p);
+        Other o;
+        Box<Player>.Load(o);
+        b.Value.Missing();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            !errors.iter().any(|e| e.contains("Undefined member 'Hit'")),
+            "generic member/field substitution failed: {:?}",
+            errors
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Undefined member 'Missing' on type 'Player'")),
+            "substituted field type must be validated: {:?}",
+            errors
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible parameter 'data'")
+                    && e.contains("expected 'Player'")
+                    && e.contains("got 'Other'")),
+            "static generic out parameter must substitute T: {:?}",
+            errors
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("Incompatible parameter 'data'") && e.contains("got 'Player'")),
+            "valid generic out call must not error: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_auto_inference_from_initializer_and_out_parameter() {
+        let code = r#"class Data {
+    void Ping() {}
+}
+class Test {
+    void Find(out Data d) {}
+    void F() {
+        auto fromInit = new Data;
+        fromInit.Missing1();
+        auto target;
+        Find(target);
+        target.Ping();
+        target.Missing2();
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            errors.iter().any(|e| e.contains("Undefined member 'Missing1' on type 'Data'")),
+            "auto initializer type must be inferred: {:?}",
+            errors
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Undefined member 'Missing2' on type 'Data'")),
+            "auto type must be inferred from out parameter: {:?}",
+            errors
+        );
+        assert!(!errors.iter().any(|e| e.contains("'Ping'")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_layout_calls_validate_template_path_and_widget_names() {
+        let widgets = HashMap::from([
+            (
+                "Root".to_string(),
+                crate::layout::LayoutWidgetInfo {
+                    name: "Root".to_string(),
+                    line: 0,
+                    start_col: 0,
+                    end_col: 4,
+                },
+            ),
+            (
+                "Title".to_string(),
+                crate::layout::LayoutWidgetInfo {
+                    name: "Title".to_string(),
+                    line: 1,
+                    start_col: 0,
+                    end_col: 5,
+                },
+            ),
+        ]);
+        let index = std::sync::Arc::new(crate::layout::LayoutIndex {
+            files: vec![crate::layout::LayoutFileEntry {
+                path: std::path::PathBuf::from("/ws/Mod/GUI/Menu.layout"),
+                key: "/ws/mod/gui/menu.layout".to_string(),
+                widgets,
+                templates: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let code = r#"class Ui {
+    Widget m_Root;
+    string GetLayoutFile() {
+        return "Mod/GUI/Menu.layout";
+    }
+    void Init() {
+        m_Root = GetGame().GetWorkspace().CreateWidgets(GetLayoutFile());
+        Widget ok = m_Root.FindAnyWidget("Title");
+        Widget missing = m_Root.FindAnyWidget("Missing");
+        GetGame().GetWorkspace().CreateWidgets("Mod/GUI/Absent.layout");
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_layout_index(index);
+        let _ = analyzer.analyze(&program);
+        let warnings = analyzer.get_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Widget 'Missing' not found in layout 'menu.layout'")),
+            "{:?}",
+            warnings
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Layout file 'Mod/GUI/Absent.layout' not found")),
+            "{:?}",
+            warnings
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("Widget 'Title'")),
+            "{:?}",
+            warnings
+        );
+        let refs = analyzer.get_widget_refs();
+        assert!(
+            refs.iter().any(|r| r.kind == WidgetRefKind::LayoutPath
+                && r.value == "Mod/GUI/Absent.layout"),
+            "{:?}",
+            refs
+        );
+        assert!(
+            refs.iter().any(|r| r.kind == WidgetRefKind::WidgetName
+                && r.value == "Title"
+                && r.layout.as_deref() == Some("/ws/mod/gui/menu.layout")),
+            "{:?}",
+            refs
+        );
+        assert!(
+            refs.iter().any(|r| r.kind == WidgetRefKind::WidgetName
+                && r.value == "Missing"),
+            "{:?}",
+            refs
         );
     }
 }

@@ -22,7 +22,7 @@ enforce-script-lsp/
     ├── index.rs           # cross-file SymbolIndex + class hierarchy
     ├── cache.rs           # persistent dependency-index snapshot cache
     ├── lint.rs            # Enforce-specific lint checks
-    ├── layout.rs          # DayZ .layout GUI parser + validator
+    ├── layout.rs          # DayZ .layout parser/validator + widget/template layout index
     ├── perf_log.rs        # JSONL performance logger (/var/logs/enforce-script-lsp)
     ├── lsp.rs             # LSP server implementation (tower-lsp)
     └── utils/             # Utility modules
@@ -90,11 +90,22 @@ enforce-script-lsp/
   - Member existence validation for known static types (fields/methods, inheritance,
     `modded class`, implicit `Class` root); unknown/dynamic types are skipped
   - Conservative type checking for initializers/assignments, call arguments and `return`
-    (`Incompatible parameter`, `Incompatible type`); `void` native parameters act as a
-    generic "any value" placeholder; unknown/generic/overloaded callables are skipped;
-    `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
-    plus `this`/`null` accepted by Enforce), and container generic inference substitutes
-    `T`/`TKey`/`TValue` for `array<T>`/`set<T>`/`map<K,V>` index/`.Get()` results
+    (`Incompatible parameter`, `Incompatible type`, `Incompatible return type`); `void` native
+    parameters act as a wildcard; unknown/unindexed types, non-instantiated template parameters
+    and overloaded callables are skipped
+  - `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
+    plus `this`/`null` accepted by Enforce); `out` compatibility checks the variable can
+    receive the parameter type; `out`/`inout` into an `auto` variable infers its type
+  - Type inference: `auto` locals/fields from initializers; container generic inference
+    `T`/`TKey`/`TValue` for `array<T>`/`set<T>`/`map<K,V>` index/`.Get()`; user-defined generic
+    class substitution (`class Box<Class T>` — fields, methods, returns, parameters including
+    `out`, nested containers, static generic calls `Box<Player>.Load(...)`, cross-file via
+    `GlobalEnvironment.class_template_params`); typedef alias resolution in compatibility
+    (`type_aliases` from the document + `GlobalEnvironment`)
+  - Cross-file layout checks: `CreateWidgets(path)` against indexed layouts and
+    `FindAnyWidget("Name")` against widgets of the bound layout; bindings follow
+    declarations/assignments, `Cast`/`CastTo`, `FindAnyWidget` chains, string constants and
+    string-returning helpers; unresolved templates/bindings are skipped
   - Redundant up-cast warning: `Target.Cast(expr)` when `expr_type_ref(expr)` is known and
     equals/is a subclass of `Target` (`No need to use 'Cast' for up-casting ...`); down-casts and
     unknown types stay silent (warning, not error)
@@ -131,8 +142,14 @@ builds:
 - `defines_for(path)`: walk up to the nearest `config.cpp` (including configs found under
   `dependencyRoots`), return its `defines[]` merged with `default_defines` and preload
   `#define`s (`*_Defines.c` / `*Preload*` files).
-- `style_names`: collects `<Style Name="...">` from `.styles` files (workspace, dependency
-  roots and vanilla sibling `gui/looknfeel`) for `.layout` style validation.
+- `style_names` / `style_locations`: collects `<Style Name="...">` from `.styles` files
+  (workspace, dependency roots and vanilla sibling `gui/looknfeel`), with source locations
+  for layout goto-definition.
+- `layout_index` (`Arc<LayoutIndex>`): `.layout` files from workspace/dependency roots
+  (including sibling `gui`) parsed for widget names/positions and `layout "..."` templates;
+  `prefix_aliases` maps `config.cpp` `files[]` prefixes to filesystem directories so runtime
+  paths like `dm_pcot/GUI/...` resolve to `pcot/GUI/...`; template widget sets are unioned
+  recursively.
 - `is_compiled(path)`: is the file under a compiled directory?
 - `build_with_overrides(..., overrides)`: same as `build`, but uses in-memory texts for open
   `config.cpp` files (unsaved editor edits) during a hot rebuild.
@@ -141,11 +158,12 @@ Handles **two config.cpp styles**: prefix (`my_mod/3_Game`) and full-path
 (`SomeMod/Core/Scripts/3_Game`).
 
 ### 5. Symbol Index (`src/index.rs`)
-`name → Vec<IndexedSymbol{uri, symbol}>` (definitions) + `class_parents`. Per-file `local_types`
-are keyed by `"{method_line}:{name}"` (same-named locals in another method do not overwrite the
-type; foreach vars are included); dotted field chains (`objective.ToComplete.Quantity`) resolve
+`name → Vec<IndexedSymbol{uri, symbol}>` (definitions) + `class_parents`, generic
+`class_template_params` and typedef `type_aliases`. Per-file `local_types` are keyed by
+`"{method_line}:{name}"` (same-named locals in another method do not overwrite the type;
+foreach vars are included); dotted field chains (`objective.ToComplete.Quantity`) resolve
 through field types; duplicate plain classes prefer same module → `requiredAddons[]`
-dependencies (`module_dependencies`) → URI. Dependency cache format v4.
+dependencies (`module_dependencies`) → URI. Dependency cache format v5.
 
 Built by walking
 compiled dirs + dependency roots, parsing each `.c`, and extracting **signatures straight from
@@ -168,9 +186,10 @@ owning module key (needed for duplicate-class env selection). `file_env_signatur
 environment-relevant declarations per file so body-only edits keep the env cache valid.
 
 ### 5.1 Persistent dependency cache (`src/cache.rs`)
-Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params; no
-AST `Parameter.default_value`, signature is already preformatted; rename-only declaration
-name spans/local defs are skipped for dependencies because rename refuses them). Fingerprint (FNV-1a 64)
+Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params,
+class template params, typedef aliases; no AST `Parameter.default_value`, signature is already
+preformatted; rename-only declaration name spans/local defs are skipped for dependencies
+because rename refuses them). Fingerprint (FNV-1a 64)
 covers format version, `indexDependencyUsages`, workspace root/dependency roots, both profiles'
 `defaultDefines`/`preloadDefines`, all parsed `config.cpp` fields and `(path, size, mtime_ns)`
 of every dependency file. Content-addressed file
@@ -231,13 +250,20 @@ bitwise lint.
   numeric/color/boolean/enum attribute shapes, negative `size`, unquoted multi-word attributes,
   unknown attributes/duplicate widget names, `Margin`/`Padding` arity, exact-text dependency,
   `style` names against `.styles` files (`Workspace.style_names`), `scriptclass` class existence
-  in the symbol index and `ScriptParamsClass` keys against the class's `reference` fields
-  (provided via `LayoutContext` closures from `lsp.rs`: `SymbolIndex::class_exists` /
-  `reference_field_names`).
+  in the symbol index, `ScriptParamsClass` keys against the class's `reference` fields and
+  `layout "..."` template existence against `Workspace.layout_index` (provided via
+  `LayoutContext` closures from `lsp.rs`).
+- **Summary/index**: `extract_layout_summary` yields widget names/positions and template refs;
+  `LayoutIndex` resolves layout references by case-insensitive suffix and `config.cpp` prefix
+  aliases, unions widgets through templates (unresolved templates make absence unknown), and
+  exposes widget locations/names. Used by semantic `CreateWidgets`/`FindAnyWidget` checks;
+  resolved literal references (`WidgetReference`) are stored in `DocumentData` for LSP goto.
 - **Integration**: `lsp.rs` routes `.layout` URIs to `layout::validate_layout` and publishes
-  diagnostics; `didOpen`/`didChange` skip Enforce re-indexing for layouts; `.styles` changes
-  trigger a workspace rebuild. VS Code associates `.layout` with `enforcescript`; `lsp_query.py`
-  works with `.layout` files directly.
+  diagnostics; completion offers styles/`scriptclass` classes; go-to-definition resolves
+  `scriptclass` → class, `style` → declaration in `.styles`, `layout` → template file.
+  `didOpen`/`didChange` skip Enforce re-indexing for layouts; `.styles` changes trigger a
+  workspace rebuild. VS Code associates `.layout` with `enforcescript`; `lsp_query.py` works
+  with `.layout` files directly.
 
 ### 7. LSP Server (`src/lsp.rs`)
 - **Purpose**: Implements Language Server Protocol for editor integration
@@ -260,6 +286,10 @@ bitwise lint.
   - `workspaceFolders` fallback when `rootUri` is absent
   - Inlay hints: parameter names/modifiers at call sites and inferred types for `auto`
   - Code actions: Quick Fix to insert a missing `;` for `Missing ';'` parser warnings
+  - Layout attribute completion (`style`, `scriptclass`) and go-to-definition (`style`,
+    `scriptclass`, `layout`); `.c` widget-reference go-to-definition from semantic
+    `WidgetReference`s (`CreateWidgets("path")` → layout, `FindAnyWidget("Name")` → widget)
+  - Generic member type substitution in hover/inlay/type resolution
 
 ## Data flow
 
@@ -270,8 +300,8 @@ initialized
   └─ build_workspace_and_index(launch) → SymbolIndex::build_lenient([client ws, server ws])
      (union of #ifdef branches for navigation; active profile used for diagnostics)
 did_open/did_change(file)
-  ├─ .layout → layout::validate_layout (styles from Workspace.style_names) → publishDiagnostics
-  └─ .c → lex (with active profile + module/preload defines) → parse → semantic → lint → publishDiagnostics
+  ├─ .layout → layout::validate_layout (styles/classes/layout_index from Workspace) → publishDiagnostics
+  └─ .c → lex (with active profile + module/preload defines) → parse → semantic (env + layout index) → lint → publishDiagnostics
 config.cpp changed
   └─ debounced rebuild workspace+index → re-analyze open documents
 executeCommand(enforceScriptLsp.setDefinesProfile)
@@ -307,7 +337,9 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes
 - **Layout diagnostics** - Validation of `.layout` GUI files: structure, widget classes,
-  attributes, styles, duplicate names (VS Code associates `.layout` with the server)
+  attributes, styles, duplicate names, `scriptclass`/`ScriptParamsClass`, template paths;
+  completion/goto for `style`/`scriptclass`/`layout` attributes (VS Code associates `.layout`
+  with the server)
 
 ### Implemented Extras
 - **Inlay Hints** - Parameter names/modifiers at call sites and inferred types for `auto`
@@ -330,9 +362,8 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 
 ## Testing
 
-**Location**: Tests are co-located with modules using `#[cfg(test)]` sections
-
-**Current Test Coverage**: 178 tests total.
+**Location**: Tests are co-located with modules using `#[cfg(test)]` sections and cover
+lexer, parser, semantic, index, workspace, cache, layout, lint and LSP helpers.
 
 **Running Tests**: 
 ```bash
@@ -383,8 +414,10 @@ cargo check
   diagnostics are cleared before publish unless explicitly enabled. `nonModdableClasses` extends
   the built-in engine-class list (`DEFAULT_NON_MODDABLE_CLASSES`). `unknownTypeSeverity` is
   `warning`/`error`/`off` (unknown `TypeRef` diagnostics; off when no dependency roots).
-- Type checks/member validation are intentionally conservative: skip unknown types, `auto`,
-  generic template parameters and overloaded callables to avoid false positives.
+- Type checks/member validation are intentionally conservative: skip unknown/unindexed types,
+  non-instantiated generic template parameters and overloaded callables to avoid false
+  positives. Instantiated generic classes and typedef aliases are substituted/resolved;
+  `out`/`inout` into `auto` infers the parameter type.
 - The parser is validated against real-world DayZ codebases; new syntax must not regress
   `cargo test` nor re-introduce parse errors on real code.
 
@@ -412,8 +445,7 @@ cargo check
 - Position tracking throughout the pipeline for accurate diagnostics
 
 ### Test Quality
-- 178 comprehensive tests with descriptive names
-- Tests cover all major features and edge cases
+- Unit tests cover all major features and edge cases
 - Both success and failure scenarios tested
 
 ### Best Practices

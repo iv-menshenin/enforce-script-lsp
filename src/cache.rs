@@ -23,7 +23,7 @@ use crate::semantic::{Symbol, SymbolKind};
 use crate::workspace::Workspace;
 
 const MAGIC: &[u8; 8] = b"ENFDC001";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const MAX_CACHE_ENTRIES: usize = 5;
 
 // ---------------------------------------------------------------------------
@@ -334,6 +334,19 @@ impl Writer {
             self.str(name);
             self.opt_str(extends);
         }
+        self.usize(d.class_template_params.len());
+        for (name, params) in &d.class_template_params {
+            self.str(name);
+            self.usize(params.len());
+            for param in params {
+                self.str(param);
+            }
+        }
+        self.usize(d.type_aliases.len());
+        for (name, ty) in &d.type_aliases {
+            self.str(name);
+            self.type_ref(ty);
+        }
         self.usize(d.local_types.len());
         for (k, v) in &d.local_types {
             self.str(k);
@@ -566,6 +579,22 @@ impl<'a> Reader<'a> {
         for _ in 0..cn {
             class_decl_parents.push((self.string()?, self.opt_str()?));
         }
+        let tn = self.count(1_000_000)?;
+        let mut class_template_params = Vec::with_capacity(tn.min(1024));
+        for _ in 0..tn {
+            let name = self.string()?;
+            let pn = self.count(1000)?;
+            let mut params = Vec::with_capacity(pn.min(16));
+            for _ in 0..pn {
+                params.push(self.string()?);
+            }
+            class_template_params.push((name, params));
+        }
+        let an = self.count(1_000_000)?;
+        let mut type_aliases = Vec::with_capacity(an.min(1024));
+        for _ in 0..an {
+            type_aliases.push((self.string()?, self.type_ref()?));
+        }
         let ln = self.count(10_000_000)?;
         let mut local_types = HashMap::new();
         for _ in 0..ln {
@@ -600,6 +629,8 @@ impl<'a> Reader<'a> {
             symbols,
             class_parent_ops,
             class_decl_parents,
+            class_template_params,
+            type_aliases,
             usages,
             local_types,
             symbol_name_spans,
@@ -1042,6 +1073,11 @@ mod tests {
                 },
             ],
             class_decl_parents: vec![("Foo".to_string(), Some("Base".to_string()))],
+            class_template_params: vec![("Box".to_string(), vec!["T".to_string()])],
+            type_aliases: vec![(
+                "Strings".to_string(),
+                TypeRef::Template("array".to_string(), vec![TypeRef::Primitive("string".to_string())]),
+            )],
             local_types: HashMap::from([("x".to_string(), "Foo".to_string())]),
             symbol_name_spans: vec![("Foo".to_string(), span.start.offset, span.end.offset, span.clone())],
             local_defs: vec![crate::index::LocalDef {
@@ -1076,6 +1112,10 @@ mod tests {
         assert_eq!(f.symbols[1].parameters[0].name, "s");
         assert_eq!(f.symbols[1].signature.as_deref(), Some("(out string s, int n = 5)"));
         assert_eq!(f.class_parent_ops.len(), 2);
+        assert_eq!(
+            f.class_template_params,
+            vec![("Box".to_string(), vec!["T".to_string()])]
+        );
         assert_eq!(f.local_types.get("x").map(String::as_str), Some("Foo"));
         assert_eq!(f.usages.len(), 1);
         assert_eq!(f.usages[0].enclosing_method_line, Some(7));

@@ -7,8 +7,8 @@ use crate::cache;
 use crate::perf_log::{event, ms};
 use crate::lexer::Lexer;
 use crate::parser::{
-    format_parameters, literal_value, type_ref_base_name, Declaration, Expression, Parser,
-    Program, Span, Statement, TypeRef,
+    format_parameters, literal_value, type_ref_base_name, type_ref_display, Declaration, Expression,
+    Parser, Program, Span, Statement, TypeRef,
 };
 use crate::semantic::{GlobalEnvironment, Symbol, SymbolKind};
 use crate::workspace::Workspace;
@@ -59,6 +59,11 @@ pub struct SymbolIndex {
     pub by_name: HashMap<String, Vec<IndexedSymbol>>,
     /// class name → parent class name (from `class X : Parent`).
     pub class_parents: HashMap<String, Option<String>>,
+    /// class name → generic template parameter names (e.g. `["T"]`), from
+    /// `class Foo<Class T>`.
+    pub class_template_params: HashMap<String, Vec<String>>,
+    /// typedef alias name → underlying type (`typedef array<string> TStringArray`).
+    pub type_aliases: HashMap<String, TypeRef>,
     /// Identifier usages (references), keyed by name — collected from the AST.
     /// Populated during `index_file` alongside `by_name`.
     #[allow(dead_code)] // Read by scope-aware find-references (next step).
@@ -742,6 +747,8 @@ impl SymbolIndex {
             }
         }
         env.class_parents = self.class_parents.clone();
+        env.class_template_params = self.class_template_params.clone();
+        env.type_aliases = self.type_aliases.clone();
         for (name, chosen_uri) in &chosen_class_uris {
             if let Some((_, parent)) = self
                 .class_decl_parents
@@ -1095,6 +1102,19 @@ fn file_env_signature(data: &FileIndexData) -> u64 {
         h.str(name);
         h.opt_str(extends);
     }
+    h.usize(data.class_template_params.len());
+    for (name, params) in &data.class_template_params {
+        h.str(name);
+        h.usize(params.len());
+        for param in params {
+            h.str(param);
+        }
+    }
+    h.usize(data.type_aliases.len());
+    for (name, ty) in &data.type_aliases {
+        h.str(name);
+        h.type_ref(ty);
+    }
     h.0
 }
 
@@ -1115,6 +1135,10 @@ pub(crate) struct FileIndexData {
     pub(crate) class_parent_ops: Vec<ClassParentOp>,
     /// `(class name, extends)` declarations in source order.
     pub(crate) class_decl_parents: Vec<(String, Option<String>)>,
+    /// `(class name, template parameter names)` for generic classes.
+    pub(crate) class_template_params: Vec<(String, Vec<String>)>,
+    /// `(alias name, underlying type)` from `typedef`.
+    pub(crate) type_aliases: Vec<(String, TypeRef)>,
     pub(crate) usages: Vec<IndexedUsage>,
     pub(crate) local_types: HashMap<String, String>,
     /// `(symbol name, full span start, full span end, name_span)` for declarations.
@@ -1197,6 +1221,10 @@ impl FileIndexData {
                 def.method_line,
             ))
         });
+        self.class_template_params.sort();
+        self.class_template_params.dedup();
+        self.type_aliases.sort_by(|a, b| a.0.cmp(&b.0));
+        self.type_aliases.dedup_by(|a, b| a.0 == b.0 && type_ref_display(&a.1) == type_ref_display(&b.1));
     }
 }
 
@@ -1419,6 +1447,12 @@ fn index_program_into(
                     extends: class.extends.clone(),
                     is_modded,
                 });
+                if !class.template_params.is_empty() {
+                    let entry = (class.name.clone(), class.template_params.clone());
+                    if !out.class_template_params.contains(&entry) {
+                        out.class_template_params.push(entry);
+                    }
+                }
                 out.symbols.push(Symbol {
                         name: class.name.clone(),
                         kind: SymbolKind::Class,
@@ -1532,6 +1566,15 @@ fn index_program_into(
                         name: typedef.name.clone(),
                         target,
                     });
+                }
+                let alias_entry = (typedef.name.clone(), typedef.type_ref.clone());
+                let alias_display = type_ref_display(&typedef.type_ref);
+                if !out
+                    .type_aliases
+                    .iter()
+                    .any(|(name, ty)| name == &typedef.name && type_ref_display(ty) == alias_display)
+                {
+                    out.type_aliases.push(alias_entry);
                 }
                 out.symbols.push(Symbol {
                         name: typedef.name.clone(),
@@ -1820,6 +1863,8 @@ impl SymbolIndex {
             .collect();
         for c in classes {
             self.class_parents.remove(&c);
+            self.class_template_params.remove(&c);
+            self.type_aliases.remove(&c);
         }
 
         for occs in self.by_name.values_mut() {
@@ -1886,6 +1931,12 @@ impl SymbolIndex {
             if !entries.contains(&entry) {
                 entries.push(entry);
             }
+        }
+        for (name, params) in data.class_template_params {
+            self.class_template_params.insert(name, params);
+        }
+        for (name, ty) in data.type_aliases {
+            self.type_aliases.insert(name, ty);
         }
         for symbol in data.symbols {
             self.insert(&uri, symbol);
@@ -3134,4 +3185,17 @@ class X
         assert_eq!(field_name_span.end.column, 10);
     }
 
+
+    #[test]
+    fn typedef_template_alias_records_parent_and_template_params() {
+        use std::collections::HashSet;
+        let code = "class array<Class T> {}\ntypedef array<string> TStringArray;\nclass Box<Class T> { T Value; }\n";
+        let program = parse_program(code, &HashSet::new()).expect("parse");
+        let uri = "file:///alias.c";
+        let mut index = SymbolIndex::default();
+        index_program(&program, uri, &mut index);
+        let env = index.environment();
+        assert_eq!(env.class_parents.get("TStringArray").cloned().flatten().as_deref(), Some("array"));
+        assert_eq!(env.class_template_params.get("Box"), Some(&vec!["T".to_string()]));
+    }
 }

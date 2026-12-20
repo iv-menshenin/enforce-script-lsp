@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use regex::Regex;
 
+use crate::layout::LayoutIndex;
 use crate::perf_log::{event, ms};
 
 static DIR_RE: LazyLock<Regex> =
@@ -20,6 +21,15 @@ static CLASS_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid class regex"));
 static STRING_LIT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"]*)""#).expect("valid string regex"));
+
+/// Source location of a `<Style Name="...">` declaration in a `.styles` file.
+#[derive(Debug, Clone)]
+pub struct StyleLocation {
+    pub path: PathBuf,
+    /// 0-based line and character column of the declaration.
+    pub line: u32,
+    pub col: u32,
+}
 
 /// One module's `config.cpp` (a `CfgMods` entry).
 #[derive(Debug, Clone)]
@@ -127,6 +137,11 @@ pub struct Workspace {
     /// Style names collected from `.styles` files (workspace, dependency roots,
     /// vanilla `gui/looknfeel`). Used to validate `style` attributes in layouts.
     pub style_names: HashSet<String>,
+    /// Source location of the first declaration of each style name.
+    pub style_locations: HashMap<String, StyleLocation>,
+    /// Index of `.layout` files (workspace + dependency roots) with widget
+    /// names and template references, used for cross-file layout checks.
+    pub layout_index: Arc<LayoutIndex>,
 }
 
 impl Workspace {
@@ -307,8 +322,30 @@ impl Workspace {
         let preload_ms = ms(t);
 
         let t = Instant::now();
-        let style_names = collect_style_names(root, &dependency_roots);
+        let (style_names, style_locations) = collect_style_names(root, &dependency_roots);
         let styles_ms = ms(t);
+
+        let t = Instant::now();
+        let layout_paths = collect_layout_paths(root, &dependency_roots);
+        let mut layout_index = LayoutIndex::from_files(layout_paths);
+        for cfg in &configs {
+            let Some(dir) = cfg.directory() else { continue };
+            let dir_key = dir
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            for entry in &cfg.files {
+                let (prefix, _) = split_prefix(entry);
+                if !prefix.is_empty() {
+                    layout_index
+                        .prefix_aliases
+                        .insert(prefix.to_ascii_lowercase(), dir_key.clone());
+                }
+            }
+        }
+        let layout_index = Arc::new(layout_index);
+        let layouts_ms = ms(t);
 
         let workspace = Workspace {
             root: root.to_path_buf(),
@@ -321,6 +358,8 @@ impl Workspace {
             dependency_defines,
             module_dependencies,
             style_names,
+            style_locations,
+            layout_index,
         };
         event(
             "ws.build",
@@ -335,12 +374,14 @@ impl Workspace {
                 "dependency_defines": workspace.dependency_defines.len(),
                 "module_dependencies": workspace.module_dependencies.len(),
                 "styles": workspace.style_names.len(),
+                "layouts": workspace.layout_index.files.len(),
                 "discover_root_ms": discover_root_ms,
                 "load_root_configs_ms": load_root_configs_ms,
                 "load_dep_configs_ms": load_dep_configs_ms,
                 "map_dirs_ms": map_dirs_ms,
                 "preload_ms": preload_ms,
                 "styles_ms": styles_ms,
+                "layouts_ms": layouts_ms,
                 "total_ms": ms(total_start),
             }),
         );
@@ -370,6 +411,8 @@ impl Workspace {
             dependency_defines: self.dependency_defines.clone(),
             module_dependencies: self.module_dependencies.clone(),
             style_names: self.style_names.clone(),
+            style_locations: self.style_locations.clone(),
+            layout_index: self.layout_index.clone(),
         };
         event(
             "ws.derive",
@@ -381,6 +424,8 @@ impl Workspace {
                 "preload_defines": workspace.preload_defines.len(),
                 "dependency_defines": workspace.dependency_defines.len(),
                 "module_dependencies": workspace.module_dependencies.len(),
+                "styles": workspace.style_names.len(),
+                "layouts": workspace.layout_index.files.len(),
                 "preload_ms": preload_ms,
                 "total_ms": ms(total_start),
             }),
@@ -496,7 +541,10 @@ fn collect_preload_defines(
 
 /// Walk `.styles` files under the workspace/dependencies and collect every
 /// `<Style Name="...">` declaration. DayZ `.styles` files are XML-like.
-fn collect_style_names(root: &Path, dependency_roots: &[PathBuf]) -> HashSet<String> {
+fn collect_style_names(
+    root: &Path,
+    dependency_roots: &[PathBuf],
+) -> (HashSet<String>, HashMap<String, StyleLocation>) {
     let mut scan_roots = vec![root.to_path_buf()];
     scan_roots.extend(dependency_roots.iter().cloned());
     let mut style_files = Vec::new();
@@ -520,21 +568,60 @@ fn collect_style_names(root: &Path, dependency_roots: &[PathBuf]) -> HashSet<Str
 
     let re = Regex::new(r#"<Style\s+Name="([^"]+)""#).ok();
     let mut names = HashSet::new();
-    let Some(re) = re else { return names };
+    let mut locations = HashMap::new();
+    let Some(re) = re else {
+        return (names, locations);
+    };
     for path in style_files {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        for caps in re.captures_iter(&text) {
-            if let Some(name) = caps.get(1) {
-                names.insert(name.as_str().to_string());
+        for (line_idx, line) in text.lines().enumerate() {
+            for caps in re.captures_iter(line) {
+                if let Some(name) = caps.get(1) {
+                    let name_str = name.as_str().to_string();
+                    names.insert(name_str.clone());
+                    locations.entry(name_str).or_insert_with(|| StyleLocation {
+                        path: path.clone(),
+                        line: line_idx as u32,
+                        col: line.chars().take(name.start()).count() as u32,
+                    });
+                }
             }
         }
     }
-    names
+    (names, locations)
+}
+
+/// Collect `.layout` files under the workspace and dependency roots (including
+/// the sibling `gui` directory of script roots where DayZ layouts live).
+fn collect_layout_paths(root: &Path, dependency_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut scan_roots = vec![root.to_path_buf()];
+    scan_roots.extend(dependency_roots.iter().cloned());
+    let mut layout_files = Vec::new();
+    for scan_root in &scan_roots {
+        walk_files_with_ext(scan_root, "layout", &mut layout_files);
+        if let Some(parent) = scan_root.parent() {
+            let gui = parent.join("gui");
+            if gui.is_dir() {
+                walk_files_with_ext(&gui, "layout", &mut layout_files);
+            }
+        }
+        let local_gui = scan_root.join("gui");
+        if local_gui.is_dir() {
+            walk_files_with_ext(&local_gui, "layout", &mut layout_files);
+        }
+    }
+    layout_files.sort();
+    layout_files.dedup();
+    layout_files
 }
 
 fn walk_style_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    walk_files_with_ext(dir, "styles", out);
+}
+
+fn walk_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -547,11 +634,11 @@ fn walk_style_files(dir: &Path, out: &mut Vec<PathBuf>) {
             if name.starts_with('.') || name == "target" || name == "node_modules" {
                 continue;
             }
-            walk_style_files(&path, out);
+            walk_files_with_ext(&path, ext, out);
         } else if path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("styles"))
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
         {
             out.push(path);
         }
@@ -918,5 +1005,78 @@ class CfgMods
         // default defines (vanilla/engine files have no config.cpp).
         let defines = ws.defines_for(Path::new("/nonexistent/vanilla/foo.c"));
         assert!(defines.contains("FEATURE_X"));
+    }
+
+    #[test]
+    fn test_collect_layout_index_and_style_locations() {
+        let root_tmp = TestTempDir::new("ws-layouts-root");
+        let dep_tmp = TestTempDir::new("ws-layouts-dep");
+        let root = root_tmp.path();
+        let dep = dep_tmp.path();
+
+        let layouts_dir = root.join("Mod/GUI");
+        std::fs::create_dir_all(&layouts_dir).unwrap();
+        std::fs::write(
+            layouts_dir.join("Base.layout"),
+            "FrameWidgetClass Base {\n  {\n    TextWidgetClass BaseText { text \"x\" }\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            layouts_dir.join("Page.layout"),
+            "FrameWidgetClass Page {\n  layout \"Mod/GUI/Base.layout\"\n  {\n    ButtonWidgetClass PageButton {}\n  }\n}\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("config.cpp"),
+            "class CfgPatches { class dm_layout { files[] = { \"dm_layout/4_World\" }; }; };\n",
+        )
+        .unwrap();
+
+        let styles_dir = root.join("Mod/GUI/looknfeel");
+        std::fs::create_dir_all(&styles_dir).unwrap();
+        std::fs::write(
+            styles_dir.join("mod.styles"),
+            "\n<WidgetStyles>\n  <Style Name=\"ModStyle\" />\n</WidgetStyles>\n",
+        )
+        .unwrap();
+
+        // Dependency root script dir with a sibling `gui/layouts` directory.
+        let dep_scripts = dep.join("scripts");
+        let dep_layouts = dep.join("gui/layouts");
+        std::fs::create_dir_all(&dep_scripts).unwrap();
+        std::fs::create_dir_all(&dep_layouts).unwrap();
+        std::fs::write(
+            dep_layouts.join("Vanilla.layout"),
+            "FrameWidgetClass Vanilla {}\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::build(root, vec![dep_scripts], Vec::new());
+        assert_eq!(ws.layout_index.files.len(), 3, "{:?}", ws.layout_index.files.iter().map(|f| &f.key).collect::<Vec<_>>());
+        assert!(ws.layout_index.has_file("Mod/GUI/Page.layout"));
+        assert!(
+            ws.layout_index.has_file("dm_layout/Mod/GUI/Page.layout"),
+            "config.cpp prefix must map to the mod directory: {:?}",
+            ws.layout_index.prefix_aliases
+        );
+        assert_eq!(
+            ws.layout_index.widget_state("dm_layout/Mod/GUI/Page.layout", "BaseText"),
+            Some(true)
+        );
+        assert!(ws.layout_index.has_file("Vanilla.layout"));
+        assert!(!ws.layout_index.has_file("Mod/GUI/Absent.layout"));
+        assert_eq!(
+            ws.layout_index.widget_state("Mod/GUI/Page.layout", "BaseText"),
+            Some(true)
+        );
+        assert_eq!(
+            ws.layout_index.widget_state("Mod/GUI/Page.layout", "Nope"),
+            Some(false)
+        );
+        let style_loc = ws.style_locations.get("ModStyle").unwrap();
+        assert_eq!(style_loc.line, 2);
+        assert!(style_loc.col > 0);
+        assert!(style_loc.path.ends_with("mod.styles"));
     }
 }

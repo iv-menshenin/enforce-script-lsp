@@ -27,180 +27,141 @@ cargo run --release
 
 ## Features
 
-### ✅ Implemented Features
+### Core
 
-- **Lexer/Tokenizer** - Complete tokenization of Enforce Script source code
-  - Keywords, operators, literals, identifiers, comments
-  - Support for all Enforce Script syntax elements
+- **Lexer/Tokenizer** — keywords, operators, literals, identifiers, comments, and the
+  `#ifdef`/`#ifndef`/`#else`/`#endif` preprocessor (`#define`/`#undef` in active branches).
+- **Parser** — full Enforce Script AST:
+  - classes (inheritance, `modded`, generic template parameters), enums (inheritance, values),
+    typedefs, functions/methods, fields, variables, control structures, expressions;
+  - nested generics (`map<string, ref array<int>>`), `[attr]` registration attributes,
+    primitive types as objects/values (`string.Empty`, `!= int`), generic base classes,
+    C-style and class casts, `.!`, compound assignments, `default` soft keyword;
+  - vanilla syntax tolerance (statements before first `switch` case, extra `;` in `for`,
+    missing semicolons reported as warnings);
+  - spans for declarations/names/types/expressions (used by navigation, hover, rename,
+    inlay hints and diagnostics).
+- **Semantic analyzer** — symbol tables, scopes, class hierarchy, cross-file resolution via
+  the symbol index (`GlobalEnvironment`), duplicate declarations, undefined identifiers.
+  - Type-aware member validation with inheritance, `modded class`, enum variants, static
+    members, implicit `Class` root and derived-class cast hints.
+  - Conservative type checking for initializers/assignments, call arguments and `return`
+    (`Incompatible type` / `Incompatible parameter` / `Incompatible return type`).
+  - `out`/`inout` lvalue checking and argument compatibility; `out`/`inout` into an `auto`
+    variable infers its type from the parameter.
+  - `auto` local/field inference from initializers.
+  - Container generic inference: `array<T>`/`set<T>`/`map<K,V>` indexing and `.Get()`.
+  - User-defined generic class substitution (`class Box<Class T>`): fields, methods, return
+    types, parameters (including `out`), nested container types and static generic calls
+    (`Box<Player>.Load(...)`), both within a file and across files through the index.
+  - Typedef alias resolution in type compatibility (`typedef array<string> TStringArray`).
+  - Method calls on string literals are reported as errors.
+  - `modded class` rules: engine classes cannot be modded; `modded class` must be in the
+    same script module as the original; extra names via `nonModdableClasses`.
+  - Redundant up-cast warning: `Target.Cast(expr)` when `expr` is already `Target`/subclass.
+  - Unknown type validation in all `TypeRef` positions (`Warning` by default, `did you mean`
+    suggestions, configurable via `unknownTypeSeverity`).
+  - Cross-file layout checks in `.c` files: `CreateWidgets(path)` against indexed `.layout`
+    files, `FindAnyWidget("Name")` against the widgets of the layout the receiver was created
+    from (bindings follow assignments, declarations, `Cast`/`CastTo`, `FindAnyWidget` chains,
+    string constants and string-returning helpers; unresolved templates/bindings are skipped).
+- **Lint** (`src/lint.rs`) — long `+` chains, long `||`/`&&` chains, logical operators nested
+  in string concatenation, ternary operator, line break after `.`, fields/variables shadowing
+  built-in class names, `ToLower()`/`ToUpper()` inside string `+` (they mutate the string and
+  return `int`).
 
-- **Parser** - Full AST generation for Enforce Script
-  - Classes (with inheritance, modded classes, templates)
-  - Functions and methods (with modifiers: private, protected, static, override, etc.)
-  - Variables and fields (with modifiers: const, ref, autoptr, etc.)
-  - Enums (with inheritance and custom values)
-  - Control structures (if, else, switch, for, foreach, while)
-  - Expressions (binary, unary, member access, indexing, new, etc.)
-  - Typedefs
-  - Nested generics (`map<string, ref array<int>>`), `[attr]` registration attributes,
-    primitive types as objects/values (`string.Empty`, `!= int`), `Type name();`
-    default-construction, generic base classes (`class X : array<T>`), C-style and class casts,
-    `.!` negated member access, compound assignment (`^=`), and the `default` soft keyword.
+### LSP features
 
-- **Semantic Analyzer** - Symbol table and semantic analysis
-  - Symbol resolution across scopes
-  - Class hierarchy tracking
-  - Type inference for variables
-  - Undefined symbol detection
-  - Cross-file resolution of global symbols and inherited members
-  - Type-aware member validation (`obj.MissingField` / `obj.MissingMethod()`) with
-    conservative skipping of unknown/dynamic/incomplete types; when the member exists on a
-    derived class, the diagnostic suggests casting (e.g. `Object.IsSetForDeletion()` →
-    `exists on derived class 'EntityAI'; cast first, e.g. EntityAI.Cast(...)`)
-  - Method calls on string literals (`"ItemBase".ToType()`) are reported as errors — Enforce
-    treats the literal as a class name in a member call; assign it to a string variable first
-  - Conservative type checking for assignments/initializers, call arguments
-    (`Incompatible parameter`), and return types (`string x = s.ToLower()` → error)
-  - `modded class` rules: engine classes (`Object`, `Entity`, `EntityAI`, `Man`, `Human`,
-    `DayZPlayer`, `InventoryItem`) cannot be modded (ERROR), and a `modded class X` must live in
-    the same script module (`3_Game`/`4_World`/`5_Mission`) as the original `class X` (ERROR);
-    extra engine class names via `nonModdableClasses`
-  - Redundant up-cast warning: `Target.Cast(expr)` where the static type of `expr` is already
-    `Target` or a subclass (compiler: `No need to use 'Cast' for up-casting`); down-casts and
-    unknown types are not flagged
-  - Unknown type warning: type references in fields, parameters/returns, local declarations,
-    `foreach`, `typedef`, `extends`, `New`/`Cast`/generic arguments (`array<ref Typo>`) are
-    validated against the index/template parameters; default `WARNING` with a `did you mean`
-    suggestion (`unknownTypeSeverity`: `warning`/`error`/`off`). Disabled when no
-    `dependencyRoots` are configured (engine types would otherwise be unknown)
+- **Diagnostics** — parser, semantic, lint, layout and modded-class diagnostics with accurate
+  ranges.
+- **Completion** — keywords, symbols, context-aware class members after `.` (including
+  template element types `arr[i].`/`map[k].`, call chains, literals and primitive/static
+  members); inside `.layout`: style names (`style ...`) and classes (`scriptclass "..."`).
+- **Hover** — symbol kind/type/signature/value and definition range; method parameters with
+  `out`/`inout`/`ref` and defaults; generic member types are shown substituted for the
+  receiver instantiation.
+- **Go to Definition** — cross-file declarations, call chains through return types, inherited
+  members, `modded class` origins; inside `.layout`: `scriptclass` → class, `style` → style
+  declaration, `layout "..."` → template file; in `.c`: `CreateWidgets("path")` → layout file,
+  `FindAnyWidget("Name")` → widget in the bound layout.
+- **Find References** — scope-aware and cross-file: globals, class members and locals resolve
+  to canonical identities; member access resolves through declared field/local types,
+  method-scoped locals and dotted field chains; `includeDeclaration` respected.
+- **Go to Implementation** — overrides/implementations in derived classes and `modded class`
+  members; derived classes for a class.
+- **Go to Type Definition** — class/enum of a variable/field/parameter/expression type
+  (`array<Foo>` prefers `Foo`).
+- **Workspace Symbols** — case-insensitive search over project + dependency symbols with
+  prefix/substring/exact ranking, capped at 200.
+- **Rename** (`prepareRename` + `rename`) — identity-based, exact parser spans, method override
+  expansion, duplicate-class module filtering, refusal for keywords/primitives/builtins and
+  dependency-root symbols, target-scope collision checks (local, class hierarchy/derived,
+  global); preserves CRLF.
+- **Signature Help** — function/method parameter hints.
+- **Document Symbols / Folding Ranges** — classes, fields, methods, enums, functions; class
+  folding.
+- **Inlay Hints** — parameter-name/modifier hints at call sites and inferred type hints for
+  `auto` locals.
+- **Code Actions** — Quick Fix to insert a missing `;` for parser `Missing ';'` warnings.
+- **Layout diagnostics** (`src/layout.rs`) — `.layout` parser/validator: braces/quotes,
+  single root widget, `*WidgetClass` names, attribute arity/value/flag/color/enum shapes,
+  multi-word attribute quoting, negative sizes, duplicate widget names, `Margin`/`Padding`
+  arity, `"exact text size"` without `"exact text" 1`, style names from `.styles` files,
+  `scriptclass` class existence, `ScriptParamsClass` keys against `reference` fields,
+  `layout` template file existence.
+- **Semantic tokens** and **Define profiles** (`client`/`server` runtime switching via
+  `enforceScriptLsp.setDefinesProfile`).
 
-- **Diagnostics** - Real-time error and warning detection with accurate positions
-  - Syntax errors from parser with line/column information
-  - Semantic errors from analyzer
-  - Undefined variable warnings
+### Project-aware features
 
-- **Completion** - IntelliSense support
-  - All Enforce Script keywords
-  - Symbols from symbol table (classes, methods, fields, variables)
-  - Context-aware completions
-  - Member completion after `.` — resolves `obj.` (or `this.`/`super.`) to the type and offers
-    its fields/methods, including inherited ones
+- **`config.cpp` discovery** — walks the workspace, parses `dir`/`files[]`/`defines[]`/
+  `requiredAddons[]`, resolves prefix-style and full-path-style `files[]` entries, and builds
+  the set of compiled directories.
+- **"excluded from compilation" warning** — flags a `.c` file not covered by any module
+  `files[]`.
+- **Defines-aware `#ifdef`** — project `config.cpp` defines, dependency-root config defines
+  (including nested `*/Scripts/config.cpp`), preload `#define`s (`*_Defines.c`/`*Preload*`)
+  and `defaultDefines`.
+- **Client/server define profiles** — diagnostics follow the active profile; the index is
+  built leniently over both profiles so symbols from both `#ifdef SERVER` branches are
+  navigable; profile switch re-analyzes open documents without restart.
+- **Live `config.cpp` / `.styles` reload** — changes trigger a debounced workspace + index
+  rebuild and re-analysis of open documents; unsaved `config.cpp` text is used.
+- **Cross-file symbol index** — compiled `.c` files plus dependency roots; signatures are
+  extracted from the parser AST and written to a persistent dependency snapshot cache
+  (`src/cache.rs`, format v5, checksum/fingerprint validation, atomic writes, eviction; project
+  files parsed fresh).
+- **Workspace layout/styles index** — collects `.layout` files (with widget names/positions
+  and template references) and `.styles` declarations (names + source locations) from the
+  workspace and dependency roots, including the `gui`/`gui/looknfeel` siblings of script roots;
+  maps `config.cpp` `files[]` prefixes to directories for runtime layout paths.
+- **`dependencyRoots`** — indexes extra source roots (engine scripts and dependencies) and
+  resolves duplicate classes by same module → `requiredAddons[]` dependency → deterministic URI.
+- **`workspaceFolders` fallback** — first workspace folder is used when `rootUri` is absent.
+- **`lenientMemberScope`** — opt-in looser scoping for diagnostics/navigation.
+- **Engine constants** — built-in list of engine constants/enums available without script
+  declarations.
 
-- **Hover Information** - Rich symbol information on hover
-  - Symbol type and kind display
-  - Method/function signatures with parameters, `out`/`inout`/`ref` and defaults
-  - Markdown-formatted code blocks
-  - Definition location highlighting
+### Limitations / not implemented
 
-- **Go to Definition** - Navigate to symbol definitions
-  - Jump from usage to definition
-  - Works with classes, functions, methods, variables
-  - Cross-file via the project index, including call chains through return types
-    (e.g. `GetGame().GetCallQueue(...).CallLater(...)`)
-
-- **Find References** - Find all usages of a symbol, scope-aware and cross-file
-  - Resolves the symbol to a canonical identity — global, class member (field/method),
-    or local variable — so `m_X` in one class isn't conflated with `m_X` in another
-  - Member access (`obj.method`) resolves through the object's declared type; local/parameter
-    types are scoped per method (same-named `cond` in another method cannot overwrite the type),
-    and dotted field chains (`objective.ToComplete.Quantity`) resolve through field types
-  - Returns every matching usage across the whole project, not just the current file
-
-- **Go to Implementation** - From a method declaration/call (or a class) find overrides
-  and implementations in derived classes (including `modded class` members)
-
-- **Go to Type Definition** - From a variable/field/parameter/member expression jump to
-  the class/enum definition of its type (`array<Foo>` prefers `Foo`)
-
-- **Workspace Symbols** - Search symbols across the indexed project/dependencies
-  (`workspace/symbol`; case-insensitive substring, prefix/exact ranking, capped)
-
-- **Rename** (with `prepareRename` + `RenameOptions.prepareProvider`) - Scope-aware rename
-  based on the identity tree (`g:`/`m:`/`l:`), not textual replacement: renames declarations
-  and usages of the same symbol across files, keeps same-named fields/locals in other scopes
-  untouched, expands method overrides in derived classes, respects duplicate-class module
-  priority, and refuses keywords/primitives/builtins and dependency-root symbols. New-name
-  collisions are not pre-checked (run diagnostics after applying); only the active profile's
-  AST is used for declarations under the cursor (switch the defines profile for the other
-  `#ifdef` branch)
-
-- **Signature Help** - Function/method parameter hints
-  - Basic signature information
-  - Shows function names and signatures
-
-- **Document Symbols** - Outline view
-  - Classes with fields and methods
-  - Functions
-  - Enums with variants
-  - Hierarchical symbol tree
-
-- **Folding Ranges** - Code folding support
-  - Classes and methods
-  - Code blocks
-
-### 🧩 Project-aware features
-
-- **config.cpp discovery** — walks the workspace, finds every `config.cpp`, parses
-  `dir`/`files[]`/`defines[]`, and derives the set of compiled directories (both the
-  "prefix" style `my_mod/3_Game` and the full-path style `SomeMod/Core/Scripts/3_Game`).
-- **"excluded from compilation" warning** — flags a `.c` file that is not under any
-  module's `files[]` (the classic "forgot to add the directory to config.cpp" footgun).
-- **defines-aware `#ifdef`** — keeps/skips `#ifdef X`/`#ifndef X`/`#else`/`#endif` branches
-  according to the module's `defines[]` from `config.cpp`, dependency-root configs, preload
-  `#define` files (`*_Defines.c` / `*Preload*`), plus `defaultDefines`.
-- **client/server define profiles** — `activeProfile` (`client` or `server`) adds
-  `serverDefines` / `clientDefines` for diagnostics. The cross-file index is built over both
-  profiles (lenient: symbols from both `#ifdef SERVER` branches are navigable) while open
-  documents are diagnosed against the active profile. `workspace/executeCommand`
-  `enforceScriptLsp.setDefinesProfile` switches the profile in a running session without
-  restart; the VS Code extension exposes a command for it.
-- **live `config.cpp` reload** — changes to `config.cpp` (in-memory `didOpen`/`didChange` or
-  watched files) trigger a debounced workspace + index rebuild and re-analysis of open docs.
-- **`.layout` validation** — parses and validates DayZ `.layout` GUI files (in
-  `src/layout.rs`): balanced braces/quotes, single root widget, `*WidgetClass` names,
-  `scriptclass` class existence in the index and `ScriptParamsClass` keys against the
-  class's `reference` fields
-  (with suggestions), attribute arity/values/flags/colors/enums, unquoted multi-word
-  attributes, negative sizes, duplicate widget names, `Margin`/`Padding` arity,
-  `"exact text size"` without `"exact text" 1`, and `style` names collected from
-  `.styles` files (workspace, dependencies and vanilla `gui/looknfeel`). The VS Code
-  extension associates `.layout` with the language server automatically.
-- **`workspaceFolders` fallback** — if the client omits the deprecated `rootUri`, the first
-  workspace folder is used as the project root.
-- **Cross-file symbol index** — indexes all compiled `.c` files and powers go-to-definition,
-  completion, hover, and scope-aware find-references across files (not just the current document).
-  Built asynchronously on a blocking thread so the server stays responsive while it indexes.
-- **`dependencyRoots`** — indexes extra source roots (the vanilla engine scripts and other
-  dependency roots) "lightly" (signatures straight from the AST), so engine globals like
-  `Math`, `vector`, `GetGame` resolve too. `defines[]` from every dependency-root
-  `config.cpp` (including nested `*/Scripts/config.cpp`, e.g. `EXPANSIONMODHARDLINE`) are
-  collected and applied globally; duplicate classes in monorepos prefer the current module,
-  then modules listed in its `requiredAddons[]`.
-- **`lenientMemberScope`** — opt-in looser scoping where a bare name is treated as defined if
-  it's a member of any class (diagnostics/navigation only).
-- **Engine constants** — a built-in list of engine constants that exist without a script
-  declaration (e.g. `DT_CUSTOM`, input-action constants) is suppressed so they don't read as
-  `undefined identifier`.
-- **Enforce-specific lint** (`lint.rs`) — long `+`/`||`/`&&` chains, a `&&`/`||` nested inside a
-  string `+` expression (a native engine crash), the ternary operator, a line break after `.`,
-  a field/variable named after a built-in class, and `ToLower()`/`ToUpper()` used inside a
-  string `+` concatenation (they mutate the receiver and return `int`; warning only).
-  Duplicate variable declarations
-  (including `foreach` loop variables, which are method-scoped in Enforce) are reported by
-  the semantic analyzer with the diagnostic placed on the duplicate declaration.
-
-### 🚧 Partially Implemented
-
-- **Member completion after `.`** — resolves `obj.`/`this.`/`super.`, call chains
-  (`GetGame().GetCallQueue().`), template element types (`arr[i].`, `map[k].` → value type),
-  literals (`"abc".`), and primitive/static members via indexed engine classes (`vector.Zero`);
-  generic typedef aliases of containers are not unwrapped yet.
-- **Code Actions** — Quick Fix: insert missing `;` for parser `Missing ';'` warnings
-  (`textDocument/codeAction`, kind `quickfix`); other quick fixes/refactorings are planned.
-
-Implemented (previously stubs):
-
-- **Inlay Hints** — parameter-name hints at call sites (including `out`/`inout`/`ref`
-  modifiers) and inferred type hints for `auto` local variables.
+- **Type checking is conservative**: unknown/unindexed types, generic template parameters in
+  non-instantiated contexts, overloaded callables and `void` native parameters skip strict
+  checking; generic typedef aliases of containers are not unwrapped for LSP hover/completion
+  type resolution; `Bad type` is not diagnosed separately.
+- **`#ifdef` profiles**: only `client`/`server` profiles are supported; arbitrary define sets
+  require CLI/settings overrides; `script_*.log` parsing for auto-defined macros is not
+  implemented.
+- **Multi-root workspaces**: only the first `workspaceFolders` entry is used.
+- **Rename** works on the active profile's AST (inactive `#ifdef` declarations require
+  switching profile) and refuses dependency-root symbols.
+- **Persistent dependency cache** stores one snapshot per dependency state; a fingerprint
+  change rebuilds the whole dependency snapshot (no per-file incremental cache).
+- **Layout**: no hover/quick fixes, no `.imageset`/font file existence checks; validation and
+  navigation use indexed file paths (case-insensitive suffix + `config.cpp` prefix matching);
+  `.c` widget checks/navigation only cover statically resolvable literal layout paths/widget
+  names (no widget-name completion inside `FindAnyWidget`).
+- **Parser error recovery** is basic; malformed constructs may stop parsing the remainder of a
+  declaration.
 
 ## Building
 
@@ -276,9 +237,9 @@ In `opencode.jsonc`:
 | `lintMaxConcat` | `number` | `15` | Max `+` operators in one expression before the `Formula too complex` lint error. |
 | `lintMaxLogical` | `number` | `15` | Max `||`/`&&` operators in one expression (empirically 16 `&&` / 18 `||` fail in engine; vanilla 10-operator chains are valid). |
 | `lenientMemberScope` | `boolean` | `false` | Treat a bare name as defined if it's a member of *any* class. Affects diagnostics and navigation only — completion always stays strict. |
-| `indexDependencyUsages` | `boolean` | `false` | Collect identifier usages (find-references) inside dependency roots (vanilla/Expansion/COT/CF). Off by default: cuts ~800k usages to ~55k (faster startup, ~35% less memory); project usages and references to vanilla symbols from project files still work. Set `true` for the old behaviour (find-references will also list dependency-file occurrences). |
+| `indexDependencyUsages` | `boolean` | `false` | Collect identifier usages (find-references) inside dependency roots. Off by default: faster startup and lower memory; project usages and references to dependency symbols from project files still work. Set `true` to list occurrences inside dependency files. |
 | `cacheEnabled` | `boolean` | `true` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache/enforce-script-lsp`). Disable via this option or env `ENFORCE_LSP_CACHE=0`. |
-| `diagnoseDependencyRoots` | `boolean` | `false` | Publish parser/semantic/lint diagnostics for files under `dependencyRoots` (vanilla/Expansion/COT/CF). Off by default: those files are still parsed/indexed for hover/goto/completion, but kept quiet because engine code uses C++-only members and ASI style. Set `true` (or CLI `--diagnose-dependency-roots`) when debugging dependency sources. |
+| `diagnoseDependencyRoots` | `boolean` | `false` | Publish parser/semantic/lint diagnostics for files under `dependencyRoots`. Off by default: those files are still parsed/indexed for hover/goto/completion, but kept quiet. Set `true` (or CLI `--diagnose-dependency-roots`) when debugging dependency sources. |
 | `nonModdableClasses` | `string[]` | `[]` | Additional engine class names that cannot be extended with `modded class` (merged with built-in `Object`, `Entity`, `EntityAI`, `Man`, `Human`, `DayZPlayer`, `InventoryItem`). |
 | `unknownTypeSeverity` | `"warning" \| "error" \| "off"` | `"warning"` | Diagnostic severity for unknown type names in `TypeRef` positions (fields, params, locals, `new`/`cast`, template args). Includes a `did you mean` suggestion; disabled when no `dependencyRoots` are configured. |
 
@@ -316,15 +277,17 @@ ls -li /proc/$(pgrep -f 'enforce-script-lsp --stdio')/exe   # "(deleted)" = stal
 - **`semantic.rs`** - Performs semantic analysis and builds symbol tables (per-file) +
   `GlobalEnvironment` for cross-file resolution
 - **`workspace.rs`** - `config.cpp` discovery, prefix map, compiled directories, `defines_for`,
-  module keys and `.styles` style names
-- **`layout.rs`** - `.layout` GUI parser/validator (diagnostics for brace/attribute/style/widget errors)
-- **`index.rs`** - cross-file `SymbolIndex` (name → occurrences) + class hierarchy; builds
-  leniently across client/server profiles with parallel parsing (files whose directives do not
-  depend on differing defines are parsed once); project files collect find-references usages,
-  dependency roots only when `indexDependencyUsages` is enabled
+  module keys, `.styles` names/locations and `.layout` index (widgets/templates/prefix aliases)
+- **`layout.rs`** - `.layout` GUI parser/validator, widget/template summary extraction and
+  cross-file layout index (path/widget lookup)
+- **`index.rs`** - cross-file `SymbolIndex` (name → occurrences) + class hierarchy, generic
+  template parameters and typedef aliases; builds leniently across client/server profiles with
+  parallel parsing (files whose directives do not depend on differing defines are parsed once);
+  project files collect find-references usages, dependency roots only when
+  `indexDependencyUsages` is enabled
 - **`cache.rs`** - persistent dependency-index snapshot cache (content-addressed binary
   snapshot validated by format version, checksum and dependency/config/defines fingerprint;
-  ~12 MB / ~70 ms load on `dayz-devaliada`; dependency roots skip rename-only name/local spans)
+  dependency roots skip rename-only name/local spans)
 - **`lint.rs`** - Enforce-specific lint checks
 - **`perf_log.rs`** - JSONL performance logger (startup/request/cache/env phases; enabled by
   the LSP entry point only, so tests do not write logs)
@@ -397,37 +360,11 @@ The implementation follows the official Enforce Script syntax as documented in `
 - Managed classes and automatic reference counting
 - Modding features (modded classes, modded constants)
 
-## Current limitations / roadmap
+## Known limitations
 
-- **`modded class` merging** — the members of `modded class X` are indexed under `X` (so they
-  resolve), but `class_parents` is not merged: a `modded class X` without `extends` overwrites
-  the base `class X : Parent`, breaking the inheritance chain. Separately, `Symbol 'X' already
-  defined` is a per-file scope error (the same name declared twice in one file — e.g. a global
-  function overload), not a cross-file merge issue.
-- **Type checking is conservative**: assignments/arguments/returns with known primitive or
-  indexed class types are checked; `out`/`inout` arguments must be assignable lvalues
-  (variables, fields, indexes, `this`/`null` are accepted). Container generic inference
-  covers `array<T>`/`set<T>` indexing and `.Get()` → `T`, `map<K,V>` indexing/`.Get()` →
-  `V`; user-defined generic class template substitution and full `out` type inference remain
-  conservative/limited. Unknown/unindexed types, `auto`, generic template parameters and
-  overloaded callables are skipped to avoid false positives.
-- **`#ifdef` alternatives**: diagnostics cover the active profile (`client`/`server` plus
-  config/preload defines); arbitrary alternative define combinations require a separate
-  profile/query. The index is lenient across the client/server profile pair.
-- **`.layout` validation** covers structure, widget classes, attribute formats, styles and
-  duplicate names; semantic checks such as `scriptclass` class existence, `ScriptParamsClass`
-  vs `reference` fields, `layout` template path resolution and `FindAnyWidget`/`CreateWidgets`
-  cross-file checks are planned for a later step.
-- **Rename limitations** — rename is refused for a new name that already exists in the target
-  scope (local method scope, class hierarchy/derived classes, or global scope); rename is
-  refused for symbols declared in dependency roots; declarations in the inactive `#ifdef`
-  branch are not in the open document AST (switch `activeProfile`/`--profile` first).
-- **Persistent index cache** — dependency roots (vanilla/Expansion/COT/CF, ~5.4k files) are
-  cached as one content-addressed binary snapshot (fingerprint includes dependency file
-  metadata, both profile define sets and `config.cpp`/preload state; format version + checksum;
-  atomic write; corrupt/stale cache silently falls back to a full rebuild). Project files
-  (~300) are always parsed fresh. Full per-file incremental cache for arbitrary dependency
-  edits is not implemented (a fingerprint change rebuilds the whole dependency snapshot).
+See [Limitations / not implemented](#limitations--not-implemented) above for the current list
+of deliberate gaps (conservative type checking, client/server-only profiles, single-root
+workspace folders, full-snapshot dependency cache, layout hover/quick fixes).
 
 ## 🤝 Contributing
 
@@ -435,12 +372,13 @@ Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for gui
 
 ### Priority Areas
 
-1. **Complete LSP Features** - Finish implementing goto definition, find references, rename, etc.
-2. **Enhanced Type Checking** - More sophisticated type inference and checking
-3. **Better Error Recovery** - Improve parser error recovery for better diagnostics
-4. **Performance** - Optimize parsing and semantic analysis for large files
-5. **Documentation** - Add more inline documentation and examples
-6. **Tests** - Expand test coverage for edge cases
+1. **Parser coverage** — additional engine syntax quirks and error recovery.
+2. **Type inference** — user-defined generic typedef unwrapping, overload resolution,
+   deeper `auto`/`out` inference.
+3. **Performance** — per-file incremental dependency cache, faster cold indexing.
+4. **Layout tooling** — hover/quick fixes, `.imageset`/font checks, widget navigation from `.c`.
+5. **Tests** — regression fixtures for real-world Enforce projects and layout files.
+6. **Documentation** — keep feature and limitation lists current.
 
 ### Development
 
