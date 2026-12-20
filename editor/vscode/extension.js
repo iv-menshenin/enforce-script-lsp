@@ -26,6 +26,7 @@ async function activate(context) {
     const indexDependencyUsages = config.get('indexDependencyUsages') || false;
     const cacheEnabled = config.get('cacheEnabled') ?? true;
     const nonModdableClasses = config.get('nonModdableClasses') || [];
+    const unknownTypeSeverity = config.get('unknownTypeSeverity') || 'warning';
 
     const initializationOptions = {
         dependencyRoots,
@@ -36,6 +37,7 @@ async function activate(context) {
         indexDependencyUsages,
         cacheEnabled,
         nonModdableClasses,
+        unknownTypeSeverity,
     };
     if (typeof lintMaxConcat === 'number') initializationOptions.lintMaxConcat = lintMaxConcat;
     if (typeof lintMaxLogical === 'number') initializationOptions.lintMaxLogical = lintMaxLogical;

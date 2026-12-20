@@ -18,7 +18,9 @@ use crate::parser::{
     type_ref_base_name, type_ref_display, Class, Declaration, Expression, Parameter, Parser,
     Program, Span, Statement, TypeRef,
 };
-use crate::semantic::{GlobalEnvironment, SemanticAnalyzer, Symbol, SymbolKind, SymbolTable};
+use crate::semantic::{
+    GlobalEnvironment, SemanticAnalyzer, Symbol, SymbolKind, SymbolTable, UnknownTypeSeverity,
+};
 use crate::workspace::Workspace;
 
 /// Options needed to rebuild the workspace when the defines profile or a
@@ -399,6 +401,8 @@ pub struct Backend {
     /// Engine classes that cannot be extended with `modded class` (defaults
     /// plus `nonModdableClasses` from initializationOptions).
     non_moddable_classes: Arc<RwLock<HashSet<String>>>,
+    /// Severity of unknown type-reference diagnostics (warning/error/off).
+    unknown_type_severity: Arc<RwLock<UnknownTypeSeverity>>,
     /// Files edited but not yet re-indexed (uri → latest text), drained by the
     /// debounced re-index task.
     dirty: Arc<DashMap<String, String>>,
@@ -496,6 +500,7 @@ impl Backend {
                     .map(|s| (*s).to_string())
                     .collect(),
             )),
+            unknown_type_severity: Arc::new(RwLock::new(UnknownTypeSeverity::default())),
             dirty: Arc::new(DashMap::new()),
             reindex_gen: Arc::new(AtomicU64::new(0)),
             workspace_rebuild_gen: Arc::new(AtomicU64::new(0)),
@@ -635,6 +640,7 @@ impl Backend {
         let lenient_member_scope = self.lenient_member_scope.clone();
         let diagnose_dependency_roots = self.diagnose_dependency_roots.clone();
         let non_moddable_classes = self.non_moddable_classes.clone();
+        let unknown_type_severity = self.unknown_type_severity.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
@@ -693,6 +699,7 @@ impl Backend {
                     &lenient_member_scope,
                     &diagnose_dependency_roots,
                     &non_moddable_classes,
+                    &unknown_type_severity,
                     &lint_config,
                     &documents,
                     &client,
@@ -727,6 +734,7 @@ impl Backend {
             &self.lenient_member_scope,
             &self.diagnose_dependency_roots,
             &self.non_moddable_classes,
+            &self.unknown_type_severity,
             &self.lint_config,
             &self.documents,
             &self.client,
@@ -794,6 +802,7 @@ impl Backend {
         let lenient_member_scope = self.lenient_member_scope.clone();
         let diagnose_dependency_roots = self.diagnose_dependency_roots.clone();
         let non_moddable_classes = self.non_moddable_classes.clone();
+        let unknown_type_severity = self.unknown_type_severity.clone();
         let lint_config = self.lint_config.clone();
         let documents = self.documents.clone();
         let client = self.client.clone();
@@ -881,6 +890,7 @@ impl Backend {
                     &lenient_member_scope,
                     &diagnose_dependency_roots,
                     &non_moddable_classes,
+                    &unknown_type_severity,
                     &lint_config,
                     &documents,
                     &client,
@@ -916,6 +926,7 @@ impl Backend {
     lenient_member_scope: &Arc<AtomicBool>,
     diagnose_dependency_roots: &Arc<AtomicBool>,
     non_moddable_classes: &Arc<RwLock<HashSet<String>>>,
+    unknown_type_severity: &Arc<RwLock<UnknownTypeSeverity>>,
     lint_config: &Arc<RwLock<LintConfig>>,
     documents: &Arc<DashMap<String, DocumentData>>,
     client: &Client,
@@ -1071,6 +1082,13 @@ impl Backend {
         }
         analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
         analyzer.set_suppress_undefined(!index_ready);
+        let has_dependency_roots = workspace
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|ws| !ws.dependency_roots.is_empty());
+        analyzer.set_check_unknown_types(has_dependency_roots);
+        analyzer.set_unknown_type_severity(*unknown_type_severity.read().unwrap());
         let t = Instant::now();
         let result = match analyzer.analyze(prog) {
             Ok(_) => {
@@ -3946,6 +3964,16 @@ impl LanguageServer for Backend {
                 &params.initialization_options,
                 "nonModdableClasses",
             ));
+        }
+        {
+            let severity = params
+                .initialization_options
+                .as_ref()
+                .and_then(|v| v.get("unknownTypeSeverity"))
+                .and_then(|v| v.as_str())
+                .map(UnknownTypeSeverity::from_str)
+                .unwrap_or_default();
+            *self.unknown_type_severity.write().unwrap() = severity;
         }
         *self.lint_config.write().unwrap() =
             extract_lint_config(&params.initialization_options);

@@ -257,6 +257,26 @@ impl SymbolTable {
     }
 }
 
+/// Severity for unknown type references (`TypeRef` names not found in the
+/// current document, symbol index, template parameters or built-in types).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnknownTypeSeverity {
+    Off,
+    #[default]
+    Warning,
+    Error,
+}
+
+impl UnknownTypeSeverity {
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "disabled" => Self::Off,
+            "error" | "err" => Self::Error,
+            _ => Self::Warning,
+        }
+    }
+}
+
 pub struct SemanticAnalyzer {
     symbol_table: SymbolTable,
     errors: Vec<String>,
@@ -270,6 +290,14 @@ pub struct SemanticAnalyzer {
     /// Suppress "Undefined identifier" warnings (used while the cross-file
     /// index is still building — cross-file symbols would read as undefined).
     suppress_undefined: bool,
+    /// Generic class template parameter names (`class Foo<Class T>` → `T`).
+    template_params: HashMap<String, Vec<String>>,
+    /// Emit unknown-type diagnostics (disabled by the LSP when no dependency
+    /// roots are configured, where engine types are absent from the index).
+    check_unknown_types: bool,
+    unknown_type_severity: UnknownTypeSeverity,
+    /// Deduplicate per-(line, type name) unknown-type reports.
+    reported_unknown_types: HashSet<(usize, String)>,
 }
 
 /// Cross-file symbol environment: globals, class hierarchy and members, used to
@@ -352,6 +380,25 @@ fn is_assignable_lvalue(expr: &Expression) -> bool {
     )
 }
 
+/// Standard Levenshtein distance (for "did you mean" type suggestions).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1)
+                .min(cur[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 fn is_engine_dynamic_member(class: &str, member: &str) -> bool {
     match class {
         "InventorySlots" => {
@@ -375,6 +422,10 @@ impl SemanticAnalyzer {
             current_return_type: None,
             lenient_member_scope: false,
             suppress_undefined: false,
+            template_params: HashMap::new(),
+            check_unknown_types: true,
+            unknown_type_severity: UnknownTypeSeverity::Warning,
+            reported_unknown_types: HashSet::new(),
         }
     }
 
@@ -394,6 +445,14 @@ impl SemanticAnalyzer {
 
     pub fn set_suppress_undefined(&mut self, suppress: bool) {
         self.suppress_undefined = suppress;
+    }
+
+    pub fn set_unknown_type_severity(&mut self, severity: UnknownTypeSeverity) {
+        self.unknown_type_severity = severity;
+    }
+
+    pub fn set_check_unknown_types(&mut self, check: bool) {
+        self.check_unknown_types = check;
     }
 
     pub fn analyze(&mut self, program: &Program) -> Result<(), Vec<String>> {
@@ -421,14 +480,34 @@ impl SemanticAnalyzer {
             }
         }
 
-        // Second pass: analyze method bodies and expressions
+        // Second pass: validate type references, then analyze method bodies and
+        // expressions. All declarations are already registered above, so
+        // forward references resolve.
+        for declaration in &program.declarations {
+            match declaration {
+                Declaration::Enum(enum_decl) => {
+                    if let Some(base) = &enum_decl.extends {
+                        self.check_type_name(base, enum_decl.span.start.line);
+                    }
+                }
+                Declaration::Typedef(typedef) => {
+                    self.check_type_ref(&typedef.type_ref, typedef.span.start.line);
+                }
+                Declaration::Variable(field) => {
+                    self.check_type_ref(&field.type_ref, field.span.start.line);
+                }
+                _ => {}
+            }
+        }
         for declaration in &program.declarations {
             match declaration {
                 Declaration::Class(class) => {
                     self.analyze_class(class)?;
                 }
                 Declaration::Function(function) => {
-                    // Already registered in the first pass; analyze the body now.
+                    // Already registered in the first pass; validate types and
+                    // analyze the body now.
+                    self.check_callable_types(function);
                     self.analyze_method_body(function, None)?;
                 }
                 _ => {}
@@ -472,6 +551,11 @@ impl SemanticAnalyzer {
 
         if let Err(e) = self.symbol_table.define(symbol) {
             self.errors.push(e);
+        }
+
+        if !class.template_params.is_empty() {
+            self.template_params
+                .insert(class.name.clone(), class.template_params.clone());
         }
 
         // Register class hierarchy. A `modded class X` without `extends` adds
@@ -593,8 +677,13 @@ impl SemanticAnalyzer {
         // different classes (e.g. `MIN` in `class int` and `class float`) don't collide.
         self.symbol_table.enter_scope();
 
+        if let Some(base) = &class.extends {
+            self.check_type_name(base, class.span.start.line);
+        }
+
         // Register fields
         for field in &class.fields {
+            self.check_type_ref(&field.type_ref, field.span.start.line);
             let symbol = Symbol {
                 name: field.name.clone(),
                 kind: SymbolKind::Field,
@@ -632,6 +721,7 @@ impl SemanticAnalyzer {
         // Register all methods first (so forward references within the class
         // resolve), then analyze their bodies.
         for method in &class.methods {
+            self.check_callable_types(method);
             self.register_method(method, Some(class.name.clone()))?;
         }
         for method in &class.methods {
@@ -730,6 +820,7 @@ impl SemanticAnalyzer {
                 span,
                 ..
             } => {
+                self.check_type_ref(type_ref, span.start.line);
                 for (name, initializer) in declarators {
                     let symbol = Symbol {
                         name: name.clone(),
@@ -833,6 +924,7 @@ impl SemanticAnalyzer {
                 ..
             } => {
                 if let Some((key_type, key_name, key_span)) = key_var {
+                    self.check_type_ref(key_type, key_span.start.line);
                     let key_symbol = Symbol {
                         name: key_name.clone(),
                         kind: SymbolKind::Variable,
@@ -851,6 +943,7 @@ impl SemanticAnalyzer {
                 }
 
                 let (value_type, value_name, value_span) = value_var;
+                self.check_type_ref(value_type, value_span.start.line);
                 let value_symbol = Symbol {
                     name: value_name.clone(),
                     kind: SymbolKind::Variable,
@@ -1067,13 +1160,28 @@ impl SemanticAnalyzer {
                 self.analyze_expression(object)?;
                 self.analyze_expression(index)?;
             }
-            Expression::New { arguments, .. } => {
+            Expression::New {
+                type_ref,
+                type_span,
+                arguments,
+                ..
+            } => {
+                self.check_type_ref(type_ref, type_span.start.line);
                 for arg in arguments {
                     self.analyze_expression(arg)?;
                 }
             }
-            Expression::Cast { expression, .. } => {
+            Expression::Cast {
+                type_ref,
+                type_span,
+                expression,
+                ..
+            } => {
+                self.check_type_ref(type_ref, type_span.start.line);
                 self.analyze_expression(expression)?;
+            }
+            Expression::TypeRef(type_ref, span) => {
+                self.check_type_ref(type_ref, span.start.line);
             }
             _ => {} // Literals, this, super don't need analysis
         }
@@ -1137,6 +1245,132 @@ impl SemanticAnalyzer {
             }
         }
         false
+    }
+
+    fn check_callable_types(&mut self, method: &Method) {
+        let line = method.span.start.line;
+        self.check_type_ref(&method.return_type, line);
+        for param in &method.parameters {
+            self.check_type_ref(&param.type_ref, param.span.start.line);
+        }
+    }
+
+    fn is_builtin_type_name(name: &str) -> bool {
+        matches!(
+            name,
+            "int"
+                | "float"
+                | "bool"
+                | "string"
+                | "vector"
+                | "void"
+                | "auto"
+                | "typename"
+                | "func"
+                | "null"
+                | "Class"
+                | "Managed"
+                | "array"
+                | "map"
+                | "set"
+                | "Param1"
+                | "Param2"
+                | "Param3"
+                | "Param4"
+        )
+    }
+
+    fn is_template_param(&self, name: &str) -> bool {
+        self.symbol_table
+            .current_class
+            .as_deref()
+            .and_then(|class| self.template_params.get(class))
+            .is_some_and(|params| params.iter().any(|p| p == name))
+    }
+
+    fn is_known_type_name(&self, name: &str) -> bool {
+        name.is_empty()
+            || name.contains('.')
+            || name.contains('<')
+            || Self::is_builtin_type_name(name)
+            || self.is_template_param(name)
+            || self.is_known_type(name)
+    }
+
+    fn check_type_ref(&mut self, ty: &TypeRef, line: usize) {
+        match ty {
+            TypeRef::Primitive(_) | TypeRef::Auto => {}
+            TypeRef::Class(name) => self.check_type_name(name, line),
+            TypeRef::Template(name, args) => {
+                self.check_type_name(name, line);
+                for arg in args {
+                    self.check_type_ref(arg, line);
+                }
+            }
+            TypeRef::Array(inner, _) => self.check_type_ref(inner, line),
+        }
+    }
+
+    fn check_type_name(&mut self, name: &str, line: usize) {
+        if self.is_known_type_name(name)
+            || self.suppress_undefined
+            || !self.check_unknown_types
+            || self.unknown_type_severity == UnknownTypeSeverity::Off
+        {
+            return;
+        }
+        if !self.reported_unknown_types.insert((line, name.to_string())) {
+            return;
+        }
+        let suggestion = self
+            .suggest_known_type(name)
+            .map(|s| format!(" (did you mean '{}'?)", s))
+            .unwrap_or_default();
+        let message = format!("Unknown type '{}' at line {}{}", name, line, suggestion);
+        match self.unknown_type_severity {
+            UnknownTypeSeverity::Warning => self.warnings.push(message),
+            UnknownTypeSeverity::Error => self.errors.push(message),
+            UnknownTypeSeverity::Off => {}
+        }
+    }
+
+    fn suggest_known_type(&self, name: &str) -> Option<String> {
+        let lower = name.to_lowercase();
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        candidates.extend(self.global_env.types.iter().cloned());
+        candidates.extend(self.global_env.class_parents.keys().cloned());
+        candidates.extend(self.global_env.class_members.keys().cloned());
+        for symbol in self.symbol_table.get_all_symbols() {
+            if matches!(symbol.kind, SymbolKind::Class | SymbolKind::Enum) {
+                candidates.insert(symbol.name.clone());
+            }
+        }
+        if let Some(class) = self.symbol_table.current_class.as_deref()
+            && let Some(params) = self.template_params.get(class)
+        {
+            candidates.extend(params.iter().cloned());
+        }
+        // Prefer an exact case-insensitive match (e.g. OSD_Questobjective ->
+        // OSD_QuestObjective), then a close edit-distance match.
+        if let Some(exact) = candidates.iter().find(|c| c.to_lowercase() == lower) {
+            return Some(exact.clone());
+        }
+        let mut best: Option<(usize, String)> = None;
+        for candidate in candidates {
+            let distance = edit_distance(name, &candidate);
+            if distance <= 2 && distance > 0 {
+                let replace = match &best {
+                    Some((d, best_name)) => {
+                        distance < *d || (distance == *d && candidate < *best_name)
+                    }
+                    None => true,
+                };
+                if replace {
+                    best = Some((distance, candidate));
+                }
+            }
+        }
+        best.map(|(_, s)| s)
     }
 
     /// Whether `name` is a known class/enum/typedef type.
@@ -3517,6 +3751,86 @@ class T {
         assert!(out_errors.iter().any(|e| e.contains("line 9")), "{:?}", errors);
         assert!(out_errors.iter().any(|e| e.contains("'inout'") && e.contains("line 11")), "{:?}", errors);
         assert!(!out_errors.iter().any(|e| e.contains("line 6") || e.contains("line 7") || e.contains("line 10") || e.contains("line 12") || e.contains("line 13")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_unknown_type_reported_with_suggestion() {
+        let code = r#"class OSD_QuestObjective {}
+class OSD_QuestHUD {
+    ref array<ref OSD_QuestObjective> m_ShownObjectives;
+    void F() {
+        m_ShownObjectives = new array<ref OSD_Questobjective>();
+        OSD_Questobjective obj;
+    }
+}
+"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let warnings: Vec<&String> = analyzer
+            .get_warnings()
+            .iter()
+            .filter(|w| w.contains("Unknown type"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{:?}", warnings);
+        assert!(
+            warnings.iter().all(|w| w.contains("OSD_Questobjective")
+                && w.contains("did you mean 'OSD_QuestObjective'")),
+            "{:?}",
+            warnings
+        );
+    }
+
+    #[test]
+    fn test_unknown_type_handles_templates_and_builtins() {
+        let code = r#"class Item {}
+class Box<Class T> {
+    T m_Value;
+    array<T> m_Items;
+}
+class Use {
+    void F(array<Item> items, map<string, Item> lookup, Box<Item> box) {}
+}
+"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_warnings().iter().any(|w| w.contains("Unknown type")),
+            "{:?}",
+            analyzer.get_warnings()
+        );
+    }
+
+    #[test]
+    fn test_unknown_type_severity_error_and_off() {
+        let code = "class T { void F() { UnknownType x; } }";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_unknown_type_severity(UnknownTypeSeverity::Error);
+        let _ = analyzer.analyze(&program);
+        assert!(
+            analyzer.get_errors().iter().any(|e| e.contains("Unknown type 'UnknownType'")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_unknown_type_severity(UnknownTypeSeverity::Off);
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer.get_warnings().iter().any(|w| w.contains("Unknown type")),
+            "{:?}",
+            analyzer.get_warnings()
+        );
     }
 
     #[test]

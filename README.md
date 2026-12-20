@@ -67,6 +67,11 @@ cargo run --release
   - Redundant up-cast warning: `Target.Cast(expr)` where the static type of `expr` is already
     `Target` or a subclass (compiler: `No need to use 'Cast' for up-casting`); down-casts and
     unknown types are not flagged
+  - Unknown type warning: type references in fields, parameters/returns, local declarations,
+    `foreach`, `typedef`, `extends`, `New`/`Cast`/generic arguments (`array<ref Typo>`) are
+    validated against the index/template parameters; default `WARNING` with a `did you mean`
+    suggestion (`unknownTypeSeverity`: `warning`/`error`/`off`). Disabled when no
+    `dependencyRoots` are configured (engine types would otherwise be unknown)
 
 - **Diagnostics** - Real-time error and warning detection with accurate positions
   - Syntax errors from parser with line/column information
@@ -270,6 +275,7 @@ In `opencode.jsonc`:
 | `cacheEnabled` | `boolean` | `true` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache/enforce-script-lsp`). Disable via this option or env `ENFORCE_LSP_CACHE=0`. |
 | `diagnoseDependencyRoots` | `boolean` | `false` | Publish parser/semantic/lint diagnostics for files under `dependencyRoots` (vanilla/Expansion/COT/CF). Off by default: those files are still parsed/indexed for hover/goto/completion, but kept quiet because engine code uses C++-only members and ASI style. Set `true` (or CLI `--diagnose-dependency-roots`) when debugging dependency sources. |
 | `nonModdableClasses` | `string[]` | `[]` | Additional engine class names that cannot be extended with `modded class` (merged with built-in `Object`, `Entity`, `EntityAI`, `Man`, `Human`, `DayZPlayer`, `InventoryItem`). |
+| `unknownTypeSeverity` | `"warning" \| "error" \| "off"` | `"warning"` | Diagnostic severity for unknown type names in `TypeRef` positions (fields, params, locals, `new`/`cast`, template args). Includes a `did you mean` suggestion; disabled when no `dependencyRoots` are configured. |
 
 The project root is taken from the LSP `rootUri` (the opened folder) or the first
 `workspaceFolders` entry — no configuration needed for a single mod.

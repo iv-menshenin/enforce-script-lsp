@@ -98,6 +98,12 @@ enforce-script-lsp/
   - Redundant up-cast warning: `Target.Cast(expr)` when `expr_type_ref(expr)` is known and
     equals/is a subclass of `Target` (`No need to use 'Cast' for up-casting ...`); down-casts and
     unknown types stay silent (warning, not error)
+  - Unknown type validation (`check_type_ref`): all `TypeRef` positions (fields, params/returns,
+    locals, `foreach`, `typedef`, `extends`, `New`/`Cast`/generic args) are checked against
+    `is_known_type` + template params (`Class.template_params` stored in `SemanticAnalyzer`) +
+    builtins; `Unknown type 'X' at line N (did you mean 'Y'?)` (case-insensitive/exact edit
+    distance); severity via `UnknownTypeSeverity` (`warning` default, `error`, `off`), gated on
+    configured dependency roots (`set_check_unknown_types`)
   - `modded class` checks (`modded_class_diagnostics` in `lsp.rs`): engine classes
     (`DEFAULT_NON_MODDABLE_CLASSES` + `nonModdableClasses`) → ERROR `Engine class 'X' cannot be modded`;
     script module inferred from path segment (`1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`)
@@ -360,10 +366,11 @@ cargo check
 - Config is read from `initializationOptions` in `initialize` (`dependencyRoots`,
   `defaultDefines`, `serverDefines`, `clientDefines`, `activeProfile`, `lintMaxConcat`,
   `lintMaxLogical`, `lenientMemberScope`, `indexDependencyUsages`, `cacheEnabled`,
-  `diagnoseDependencyRoots`, `nonModdableClasses`). `diagnoseDependencyRoots` defaults to
-  `false`: dependency-root files are analyzed/indexed for navigation but their diagnostics are
-  cleared before publish unless explicitly enabled. `nonModdableClasses` extends the built-in
-  engine-class list (`DEFAULT_NON_MODDABLE_CLASSES`).
+  `diagnoseDependencyRoots`, `nonModdableClasses`, `unknownTypeSeverity`). `diagnoseDependencyRoots`
+  defaults to `false`: dependency-root files are analyzed/indexed for navigation but their
+  diagnostics are cleared before publish unless explicitly enabled. `nonModdableClasses` extends
+  the built-in engine-class list (`DEFAULT_NON_MODDABLE_CLASSES`). `unknownTypeSeverity` is
+  `warning`/`error`/`off` (unknown `TypeRef` diagnostics; off when no dependency roots).
 - Type checks/member validation are intentionally conservative: skip unknown types, `auto`,
   generic template parameters and overloaded callables to avoid false positives.
 - The parser is validated against real-world DayZ codebases; new syntax must not regress

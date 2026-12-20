@@ -364,6 +364,7 @@ def initialize_session(
     cache_enabled=True,
     diagnose_dependency_roots=False,
     non_moddable_classes=None,
+    unknown_type_severity="warning",
 ):
     initialization_options = {
         "dependencyRoots": deps,
@@ -375,6 +376,7 @@ def initialize_session(
         "cacheEnabled": cache_enabled,
         "diagnoseDependencyRoots": diagnose_dependency_roots,
         "nonModdableClasses": list(non_moddable_classes or []),
+        "unknownTypeSeverity": unknown_type_severity,
         **(lint_config or {}),
     }
     if VERBOSE:
@@ -415,6 +417,7 @@ def open_file(
     cache_enabled=True,
     diagnose_dependency_roots=False,
     non_moddable_classes=None,
+    unknown_type_severity="warning",
 ):
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
@@ -439,6 +442,7 @@ def open_file(
         cache_enabled,
         diagnose_dependency_roots,
         non_moddable_classes,
+        unknown_type_severity,
     )
     send(
         p,
@@ -1181,6 +1185,11 @@ def main():
     non_moddable_classes = _name_list(
         settings.get("enforceScriptLsp.nonModdableClasses")
     ) or []
+    unknown_type_severity = settings.get(
+        "enforceScriptLsp.unknownTypeSeverity", "warning"
+    )
+    if unknown_type_severity not in ("warning", "error", "off"):
+        unknown_type_severity = "warning"
 
     p, q = start()
     if target is None:
@@ -1198,6 +1207,7 @@ def main():
             cache_enabled=cache_enabled,
             diagnose_dependency_roots=diagnose_dependency_roots,
             non_moddable_classes=non_moddable_classes,
+            unknown_type_severity=unknown_type_severity,
         )
         cmd_symbols(p, q, args.query, args.limit)
     else:
@@ -1216,6 +1226,7 @@ def main():
             cache_enabled=cache_enabled,
             diagnose_dependency_roots=diagnose_dependency_roots,
             non_moddable_classes=non_moddable_classes,
+            unknown_type_severity=unknown_type_severity,
         )
 
         if args.cmd == "diagnostics":

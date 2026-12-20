@@ -110,6 +110,16 @@
           },
           "default": [],
           "description": "Additional engine class names that cannot be extended with modded class (merged with the built-in list: Object, Entity, EntityAI, Man, Human, DayZPlayer, InventoryItem)."
+        },
+        "enforceScriptLsp.unknownTypeSeverity": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error",
+            "off"
+          ],
+          "default": "warning",
+          "description": "Severity for unknown type names in declarations/casts/new/template arguments (e.g. typo OSD_Questobjective instead of OSD_QuestObjective). Disabled when no dependencyRoots are configured."
         }
       }
     },
