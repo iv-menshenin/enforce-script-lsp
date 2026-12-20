@@ -122,6 +122,12 @@ builds:
   `prefix_map[prefix] + "/" + sub` mapping for synthetic layouts.
 - `compiled_dirs`: absolute paths that actually enter compilation.
 - `dependency_roots`: extra roots (e.g. the vanilla engine scripts) indexed "lightly".
+- `dependency_defines`: union of `defines[]` from dependency-root `config.cpp` files (including
+  nested `*/Scripts/config.cpp`); merged into every file by `defines_for`.
+- `module_dependencies`: config path → config paths of its `requiredAddons[]` (mapped via
+  `ModuleConfig.addon_names` / config directory name); used by `SymbolIndex` to prefer
+  dependency modules when duplicate plain classes exist and the current module has no own
+  declaration (fallback: deterministic URI).
 - `defines_for(path)`: walk up to the nearest `config.cpp` (including configs found under
   `dependencyRoots`), return its `defines[]` merged with `default_defines` and preload
   `#define`s (`*_Defines.c` / `*Preload*` files).
@@ -135,7 +141,13 @@ Handles **two config.cpp styles**: prefix (`my_mod/3_Game`) and full-path
 (`SomeMod/Core/Scripts/3_Game`).
 
 ### 5. Symbol Index (`src/index.rs`)
-`name → Vec<IndexedSymbol{uri, symbol}>` (definitions) + `class_parents`. Built by walking
+`name → Vec<IndexedSymbol{uri, symbol}>` (definitions) + `class_parents`. Per-file `local_types`
+are keyed by `"{method_line}:{name}"` (same-named locals in another method do not overwrite the
+type; foreach vars are included); dotted field chains (`objective.ToComplete.Quantity`) resolve
+through field types; duplicate plain classes prefer same module → `requiredAddons[]`
+dependencies (`module_dependencies`) → URI. Dependency cache format v4.
+
+Built by walking
 compiled dirs + dependency roots, parsing each `.c`, and extracting **signatures straight from
 the AST** (no `SemanticAnalyzer` pass) — fast and error-tolerant on engine code. It also collects
 identifier *usages* (`by_usage`) and, in a second pass after the whole index is built, resolves

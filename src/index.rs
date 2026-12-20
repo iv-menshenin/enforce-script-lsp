@@ -93,6 +93,9 @@ pub struct SymbolIndex {
     /// Keeps the extends relation of conflicting duplicate class declarations
     /// resolvable per module (class_parents stores only one value per name).
     class_decl_parents: HashMap<String, Vec<(String, Option<String>)>>,
+    /// module config path → module config paths of its `requiredAddons[]`
+    /// (from Workspace; used to pick dependency-module duplicates).
+    module_dependencies: HashMap<String, HashSet<String>>,
     /// Set when a file is re-indexed: `by_identity` is out of date and must be
     /// recomputed before find-references reads it.
     by_identity_stale: bool,
@@ -155,6 +158,15 @@ impl SymbolIndex {
     ) -> SymbolIndex {
         let total_start = Instant::now();
         let mut index = SymbolIndex::default();
+        for workspace in workspaces {
+            for (module, deps) in &workspace.module_dependencies {
+                index
+                    .module_dependencies
+                    .entry(module.clone())
+                    .or_default()
+                    .extend(deps.iter().cloned());
+            }
+        }
         let Some(first) = workspaces.first() else {
             return index;
         };
@@ -552,10 +564,33 @@ impl SymbolIndex {
         Arc::new(self.environment_with_preferred_module(preferred))
     }
 
+    fn transitive_module_dependencies(&self, module: &str) -> HashSet<String> {
+        let mut result = HashSet::new();
+        let mut stack = vec![module.to_string()];
+        let mut guard = 0usize;
+        while let Some(current) = stack.pop() {
+            guard += 1;
+            if guard > 1000 {
+                break;
+            }
+            if let Some(deps) = self.module_dependencies.get(&current) {
+                for dep in deps {
+                    if result.insert(dep.clone()) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+        result
+    }
+
     fn environment_with_preferred_module(
         &self,
         preferred_module: Option<&str>,
     ) -> GlobalEnvironment {
+        let dependency_modules: HashSet<String> = preferred_module
+            .map(|module| self.transitive_module_dependencies(module))
+            .unwrap_or_default();
         let mut env = GlobalEnvironment::default();
         let mut names: Vec<&String> = self.by_name.keys().collect();
         names.sort();
@@ -583,16 +618,25 @@ impl SymbolIndex {
                 .filter(|o| !o.symbol.modifiers.iter().any(|m| m == "modded"))
                 .collect();
             if plain.len() > 1 {
+                let module_tier = |occ: &IndexedSymbol| -> u8 {
+                    let module = self.module_by_uri.get(&occ.uri).map(String::as_str);
+                    if preferred_module.is_some() && module == preferred_module {
+                        0
+                    } else if module.is_some_and(|m| dependency_modules.contains(m)) {
+                        1
+                    } else {
+                        2
+                    }
+                };
                 plain.sort_by(|a, b| {
-                    let a_match = preferred_module.is_some()
-                        && self.module_by_uri.get(&a.uri).map(String::as_str)
-                            == preferred_module;
-                    let b_match = preferred_module.is_some()
-                        && self.module_by_uri.get(&b.uri).map(String::as_str)
-                            == preferred_module;
-                    (!a_match, &a.uri, a.symbol.span.start.line, a.symbol.span.start.column)
+                    (
+                        module_tier(a),
+                        &a.uri,
+                        a.symbol.span.start.line,
+                        a.symbol.span.start.column,
+                    )
                         .cmp(&(
-                            !b_match,
+                            module_tier(b),
                             &b.uri,
                             b.symbol.span.start.line,
                             b.symbol.span.start.column,
@@ -845,6 +889,15 @@ impl SymbolIndex {
         local_types: &HashMap<String, String>,
         ctx: &ResolveContext,
     ) -> Option<String> {
+        // Chained field access (`objective.ToComplete.Quantity`): resolve the
+        // head identifier, then walk each `.field` through known field types.
+        if let Some((head, rest)) = object.split_once('.') {
+            let mut current = self.resolve_object_type(head, usage, local_types, ctx)?;
+            for segment in rest.split('.') {
+                current = self.find_field_type(&current, segment, ctx)?;
+            }
+            return Some(current);
+        }
         if object == "this" {
             return usage.enclosing_class.clone();
         }
@@ -857,7 +910,14 @@ impl SymbolIndex {
         if self.class_parents.contains_key(object) || ctx.types.contains(object) {
             return Some(object.to_string());
         }
-        if let Some(t) = local_types.get(object) {
+        // Local/parameter types are scoped by enclosing method line to avoid
+        // same-named locals in another method overwriting the type.
+        let method_line = usage.enclosing_method_line.unwrap_or(0);
+        let scoped_key = format!("{}:{}", method_line, object);
+        if let Some(t) = local_types
+            .get(&scoped_key)
+            .or_else(|| local_types.get(object))
+        {
             return Some(t.clone());
         }
         if let Some(class) = &usage.enclosing_class {
@@ -1979,7 +2039,7 @@ fn collect_usages(
                     for param in &method.parameters {
                         collect_type_usages(&param.type_ref, &param.type_span, class_name, method_line, out);
                         local_types.insert(
-                            param.name.clone(),
+                            format!("{}:{}", method.span.start.line, param.name),
                             type_ref_base_name(&param.type_ref),
                         );
                         if let Some(default) = &param.default_value {
@@ -2023,7 +2083,7 @@ fn collect_usages(
                 for param in &method.parameters {
                     collect_type_usages(&param.type_ref, &param.type_span, None, method_line, out);
                     local_types.insert(
-                        param.name.clone(),
+                        format!("{}:{}", method.span.start.line, param.name),
                         type_ref_base_name(&param.type_ref),
                     );
                     if let Some(default) = &param.default_value {
@@ -2138,7 +2198,10 @@ fn collect_stmt_usages(
             collect_type_usages(type_ref, type_span, enclosing_class, enclosing_method_line, out);
             let base = type_ref_base_name(type_ref);
             for (name, init) in declarators {
-                local_types.insert(name.clone(), base.clone());
+                local_types.insert(
+                    format!("{}:{}", enclosing_method_line.unwrap_or(0), name),
+                    base.clone(),
+                );
                 if let Some(e) = init {
                     collect_expr_usages(e, enclosing_class, enclosing_method_line, out);
                 }
@@ -2191,7 +2254,8 @@ fn collect_stmt_usages(
             collect_stmt_usages(body, enclosing_class, enclosing_method_line, local_types, out);
         }
         Statement::Foreach { key_var, value_var, iterable, body, span: _, .. } => {
-            if let Some((type_ref, _, var_span)) = key_var {
+            let method_line = enclosing_method_line.unwrap_or(0);
+            if let Some((type_ref, name, var_span)) = key_var {
                 collect_type_usages(
                     type_ref,
                     var_span,
@@ -2199,14 +2263,22 @@ fn collect_stmt_usages(
                     enclosing_method_line,
                     out,
                 );
+                local_types.insert(
+                    format!("{}:{}", method_line, name),
+                    type_ref_base_name(type_ref),
+                );
             }
-            let (value_type, _, value_span) = value_var;
+            let (value_type, name, value_span) = value_var;
             collect_type_usages(
                 value_type,
                 value_span,
                 enclosing_class,
                 enclosing_method_line,
                 out,
+            );
+            local_types.insert(
+                format!("{}:{}", method_line, name),
+                type_ref_base_name(value_type),
             );
             collect_expr_usages(iterable, enclosing_class, enclosing_method_line, out);
             collect_stmt_usages(body, enclosing_class, enclosing_method_line, local_types, out);
@@ -2224,6 +2296,21 @@ fn collect_stmt_usages(
             collect_expr_usages(expression, enclosing_class, enclosing_method_line, out);
         }
         Statement::Break(_) | Statement::Continue(_) => {}
+    }
+}
+
+/// Dotted name of a chain of plain identifiers / field accesses
+/// (`objective.ToComplete` → `"objective.ToComplete"`), used to resolve the
+/// receiver type of a member access spanning several fields.
+fn member_chain_name(expr: &Expression) -> Option<String> {
+    match expr {
+        Expression::Identifier(name, _) => Some(name.clone()),
+        Expression::This(_) => Some("this".to_string()),
+        Expression::Super(_) => Some("super".to_string()),
+        Expression::MemberAccess { object, member, .. } => {
+            Some(format!("{}.{}", member_chain_name(object)?, member))
+        }
+        _ => None,
     }
 }
 
@@ -2269,6 +2356,18 @@ fn collect_expr_usages(
                 match &**object {
                     Expression::This(_) => object_name = Some("this".to_string()),
                     Expression::Super(_) => object_name = Some("super".to_string()),
+                    Expression::MemberAccess { .. } => {
+                        // Recurse so the intermediate member (`objective.ToComplete`)
+                        // gets its own usage, and keep the dotted chain as the
+                        // receiver descriptor for this outer member.
+                        collect_expr_usages(
+                            object,
+                            enclosing_class,
+                            enclosing_method_line,
+                            out,
+                        );
+                        object_name = member_chain_name(object);
+                    }
                     _ => collect_expr_usages(
                         object,
                         enclosing_class,
@@ -2663,6 +2762,53 @@ class Bar
     }
 
     #[test]
+    fn local_types_are_scoped_per_method_for_member_references() {
+        let code = r#"
+class Target { float OffRadius; }
+class Dispatch {
+    static bool Check(Target cond) {
+        return cond.OffRadius > 0;
+    }
+    static void Other() {
+        bool cond;
+    }
+}
+"#;
+        let index = index_snippet(code);
+        let occs = index
+            .by_identity
+            .get("m:Target:OffRadius")
+            .expect("field usage via parameter must resolve");
+        assert!(
+            occs.iter().any(|(_, span)| span.start.line == 5),
+            "expected usage at line 5, got {:?}",
+            occs
+        );
+    }
+
+    #[test]
+    fn chained_member_access_resolves_field_owner() {
+        let code = r#"
+class Complete { int Quantity; }
+class Objective { ref Complete ToComplete; }
+class Use {
+    static bool F(Objective objective) {
+        return objective.ToComplete.Quantity > 0;
+    }
+}
+"#;
+        let index = index_snippet(code);
+        assert!(
+            index
+                .by_identity
+                .get("m:Complete:Quantity")
+                .is_some_and(|occs| !occs.is_empty()),
+            "expected chained field usage, keys: {:?}",
+            index.by_identity.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn primitive_type_usage_resolves_none() {
         let index = SymbolIndex::default();
         let local_types: HashMap<String, String> = HashMap::new();
@@ -2761,6 +2907,54 @@ class Child extends Base {
         assert!(fields.contains("m_Label"), "{:?}", fields);
         assert!(fields.contains("m_Count"), "{:?}", fields);
         assert!(!fields.contains("m_NotReference"), "{:?}", fields);
+    }
+
+    #[test]
+    fn duplicate_class_prefers_required_addon_module() {
+        let tmp = TestTempDir::new("dup-reqaddons");
+        let root = &tmp.path;
+        // Legacy mod (alphabetically earlier URI than ModDep).
+        write_file(
+            &root.join("src/mods/ModLegacy/config.cpp"),
+            r#"class CfgPatches { class ModLegacy { requiredAddons[] = {}; }; };
+class CfgMods { class ModLegacy { class defs {
+    class worldScriptModule { files[] = { "ModLegacy/4_World" }; };
+}; }; };"#,
+        );
+        write_file(
+            &root.join("src/mods/ModLegacy/4_World/Shared.c"),
+            "class Shared { int legacyField; }",
+        );
+        // Required dependency module.
+        write_file(
+            &root.join("src/mods/ModDep/config.cpp"),
+            r#"class CfgPatches { class ModDep { requiredAddons[] = {}; }; };
+class CfgMods { class ModDep { class defs {
+    class worldScriptModule { files[] = { "ModDep/4_World" }; };
+}; }; };"#,
+        );
+        write_file(
+            &root.join("src/mods/ModDep/4_World/Shared.c"),
+            "class Shared { int depField; }",
+        );
+        // Consumer depends on ModDep but declares no Shared itself.
+        write_file(
+            &root.join("src/mods/ModConsumer/config.cpp"),
+            r#"class CfgPatches { class ModConsumer { requiredAddons[] = { "ModDep" }; }; };
+class CfgMods { class ModConsumer { class defs {
+    class worldScriptModule { files[] = { "ModConsumer/4_World" }; };
+}; }; };"#,
+        );
+        let target = root.join("src/mods/ModConsumer/4_World/User.c");
+        write_file(&target, "class User { void F(Shared s) { int x = s.depField; } }");
+
+        let ws = Workspace::build(&root, Vec::new(), Vec::new());
+        let index = SymbolIndex::build(&ws);
+        let uri = url::Url::from_file_path(&target).unwrap().to_string();
+        let env = index.environment_for_uri(&uri);
+        let fields = env.class_member_types.get("Shared").expect("Shared members");
+        assert!(fields.contains_key("depField"), "expected dependency module members, got {:?}", fields);
+        assert!(!fields.contains_key("legacyField"), "{:?}", fields);
     }
 
     #[test]

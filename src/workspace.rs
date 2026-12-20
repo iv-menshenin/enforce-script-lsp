@@ -13,6 +13,11 @@ static FILES_ARRAY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"files\[\]\s*=\s*\{([^}]*)\}"#).expect("valid files regex"));
 static DEFINES_ARRAY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"defines\[\]\s*=\s*\{([^}]*)\}"#).expect("valid defines regex"));
+static REQUIRED_ADDONS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"requiredAddons\[\]\s*=\s*\{([^}]*)\}"#).expect("valid requiredAddons regex")
+});
+static CLASS_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid class regex"));
 static STRING_LIT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"]*)""#).expect("valid string regex"));
 
@@ -29,6 +34,11 @@ pub struct ModuleConfig {
     /// All `defines[]` entries (active preprocessor defines for this module).
     #[allow(dead_code)] // used for defines-aware #ifdef (next step)
     pub defines: Vec<String>,
+    /// `requiredAddons[]` entries (CfgPatches dependencies: addon/config names).
+    pub required_addons: Vec<String>,
+    /// Class names declared in this config (CfgPatches/CfgMods identifiers)
+    /// used to map `requiredAddons[]` names to module configs.
+    pub addon_names: Vec<String>,
 }
 
 impl ModuleConfig {
@@ -40,11 +50,19 @@ impl ModuleConfig {
 
 /// Parse a `config.cpp` source, extracting `dir`, `files[]` and `defines[]`.
 pub fn parse_config(path: &Path, text: &str) -> ModuleConfig {
+    let mut addon_names: Vec<String> = CLASS_NAME_RE
+        .captures_iter(text)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect();
+    addon_names.sort();
+    addon_names.dedup();
     ModuleConfig {
         path: path.to_path_buf(),
         dir: extract_string(text),
         files: extract_string_array(text, &FILES_ARRAY_RE),
         defines: extract_string_array(text, &DEFINES_ARRAY_RE),
+        required_addons: extract_string_array(text, &REQUIRED_ADDONS_RE),
+        addon_names,
     }
 }
 
@@ -99,6 +117,13 @@ pub struct Workspace {
     /// Defines collected from preload/`*_Defines.c` files across the workspace
     /// and dependency roots. Merged into every file's active defines.
     pub preload_defines: HashSet<String>,
+    /// `defines[]` declared in dependency-root `config.cpp` files (e.g.
+    /// `EXPANSIONMODHARDLINE` from a nested `DayZExpansion/Hardline/Scripts/config.cpp`).
+    /// Applied globally to all analyzed files.
+    pub dependency_defines: HashSet<String>,
+    /// module config path → module config paths of its `requiredAddons[]`
+    /// (resolved to the config owning that addon name / directory).
+    pub module_dependencies: HashMap<String, HashSet<String>>,
     /// Style names collected from `.styles` files (workspace, dependency roots,
     /// vanilla `gui/looknfeel`). Used to validate `style` attributes in layouts.
     pub style_names: HashSet<String>,
@@ -163,6 +188,51 @@ impl Workspace {
         }
         let load_dep_configs_ms = ms(t);
         let dep_configs_count = configs.len().saturating_sub(root_configs_count);
+        let dependency_defines: HashSet<String> = configs
+            .iter()
+            .skip(root_configs_count)
+            .flat_map(|cfg| cfg.defines.iter().cloned())
+            .collect();
+
+        // Map addon names (CfgPatches/CfgMods class names and config directory
+        // names) to their owning config.cpp, then resolve requiredAddons[] to
+        // module dependencies. Used to disambiguate duplicate classes when the
+        // current module has no own declaration.
+        let mut addon_to_modules: HashMap<String, Vec<String>> = HashMap::new();
+        for cfg in &configs {
+            let key = cfg.path.to_string_lossy().into_owned();
+            if let Some(dir_name) = cfg
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            {
+                addon_to_modules
+                    .entry(dir_name.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+            for name in &cfg.addon_names {
+                addon_to_modules
+                    .entry(name.clone())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        let mut module_dependencies: HashMap<String, HashSet<String>> = HashMap::new();
+        for cfg in &configs {
+            let key = cfg.path.to_string_lossy().into_owned();
+            let deps = module_dependencies.entry(key.clone()).or_default();
+            for addon in &cfg.required_addons {
+                if let Some(targets) = addon_to_modules.get(addon) {
+                    for target in targets {
+                        if target != &key {
+                            deps.insert(target.clone());
+                        }
+                    }
+                }
+            }
+        }
 
         // prefix → directory: learn from every root config.cpp that declares it.
         let t = Instant::now();
@@ -248,6 +318,8 @@ impl Workspace {
             compiled_dirs,
             default_defines,
             preload_defines,
+            dependency_defines,
+            module_dependencies,
             style_names,
         };
         event(
@@ -260,6 +332,8 @@ impl Workspace {
                 "compiled_dirs": workspace.compiled_dirs.len(),
                 "default_defines": workspace.default_defines.len(),
                 "preload_defines": workspace.preload_defines.len(),
+                "dependency_defines": workspace.dependency_defines.len(),
+                "module_dependencies": workspace.module_dependencies.len(),
                 "styles": workspace.style_names.len(),
                 "discover_root_ms": discover_root_ms,
                 "load_root_configs_ms": load_root_configs_ms,
@@ -293,6 +367,8 @@ impl Workspace {
             compiled_dirs: self.compiled_dirs.clone(),
             default_defines,
             preload_defines,
+            dependency_defines: self.dependency_defines.clone(),
+            module_dependencies: self.module_dependencies.clone(),
             style_names: self.style_names.clone(),
         };
         event(
@@ -303,6 +379,8 @@ impl Workspace {
                 "compiled_dirs": workspace.compiled_dirs.len(),
                 "default_defines": workspace.default_defines.len(),
                 "preload_defines": workspace.preload_defines.len(),
+                "dependency_defines": workspace.dependency_defines.len(),
+                "module_dependencies": workspace.module_dependencies.len(),
                 "preload_ms": preload_ms,
                 "total_ms": ms(total_start),
             }),
@@ -335,6 +413,7 @@ impl Workspace {
     pub fn defines_for(&self, path: &Path) -> HashSet<String> {
         let mut defines = self.default_defines.clone();
         defines.extend(self.preload_defines.iter().cloned());
+        defines.extend(self.dependency_defines.iter().cloned());
         let mut dir = path.parent();
         while let Some(d) = dir {
             let config = d.join("config.cpp");
@@ -677,6 +756,37 @@ class CfgMods
             ws.prefix_map.get("tR_Custom/tR_Devaliada").map(|p| p.as_path()),
             Some(dir.parent().unwrap())
         );
+    }
+
+    #[test]
+    fn test_nested_dependency_config_defines_are_collected() {
+        let root_tmp = TestTempDir::new("ws-depdef-root");
+        let dep_tmp = TestTempDir::new("ws-depdef-dep");
+        let root = root_tmp.path();
+        let dep = dep_tmp.path();
+        std::fs::create_dir_all(root.join("src/mod/4_World")).unwrap();
+        std::fs::write(
+            root.join("src/mod/config.cpp"),
+            r#"class CfgMods { class M { class defs {
+                class worldScriptModule { files[] = { "Mod/4_World" }; };
+            }; }; };"#,
+        )
+        .unwrap();
+        let source = root.join("src/mod/4_World/test.c");
+        std::fs::write(&source, "void F() {}\n").unwrap();
+        std::fs::create_dir_all(dep.join("DayZExpansion/Hardline/Scripts")).unwrap();
+        std::fs::write(
+            dep.join("DayZExpansion/Hardline/Scripts/config.cpp"),
+            r#"class CfgMods { class DZ_Expansion_Hardline {
+                class defs {};
+                defines[] = { "EXPANSIONMODHARDLINE" };
+            }; };"#,
+        )
+        .unwrap();
+
+        let ws = Workspace::build(root, vec![dep.to_path_buf()], Vec::new());
+        assert!(ws.dependency_defines.contains("EXPANSIONMODHARDLINE"));
+        assert!(ws.defines_for(&source).contains("EXPANSIONMODHARDLINE"));
     }
 
     #[test]

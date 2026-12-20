@@ -100,7 +100,9 @@ cargo run --release
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file
   - Resolves the symbol to a canonical identity — global, class member (field/method),
     or local variable — so `m_X` in one class isn't conflated with `m_X` in another
-  - Member access (`obj.method`) resolves through the object's declared type
+  - Member access (`obj.method`) resolves through the object's declared type; local/parameter
+    types are scoped per method (same-named `cond` in another method cannot overwrite the type),
+    and dotted field chains (`objective.ToComplete.Quantity`) resolve through field types
   - Returns every matching usage across the whole project, not just the current file
 
 - **Go to Implementation** - From a method declaration/call (or a class) find overrides
@@ -169,7 +171,10 @@ cargo run --release
   Built asynchronously on a blocking thread so the server stays responsive while it indexes.
 - **`dependencyRoots`** — indexes extra source roots (the vanilla engine scripts and other
   dependency roots) "lightly" (signatures straight from the AST), so engine globals like
-  `Math`, `vector`, `GetGame` resolve too.
+  `Math`, `vector`, `GetGame` resolve too. `defines[]` from every dependency-root
+  `config.cpp` (including nested `*/Scripts/config.cpp`, e.g. `EXPANSIONMODHARDLINE`) are
+  collected and applied globally; duplicate classes in monorepos prefer the current module,
+  then modules listed in its `requiredAddons[]`.
 - **`lenientMemberScope`** — opt-in looser scoping where a bare name is treated as defined if
   it's a member of any class (diagnostics/navigation only).
 - **Engine constants** — a built-in list of engine constants that exist without a script

@@ -46,3 +46,24 @@ Incompatible parameter 'datas' (expected 'array<OSD_ObjectiveData>', got 'array<
   профили `client`/`server` и `--root`/`--verbose` работают.
 - Единственный воспроизводимый ложный позитив по типам — `vector * float` (см.
   `2026-12-19-vector-mul-scalar-false-positive.md`).
+
+## Повтор 2026-12-20: класс из чужого/legacy-мода, когда в модуле файла своего объявления нет
+Добавление `ReputationReward` в `tR_Custom` (`modded class OSD_QuestConfig` +
+`DM_OSD_QuestModule_Server.c`): `diagnostics --profile server` для
+`src/mods/tR_Custom/tR_Devaliada/4_World/BanditCamp/DM_OSD_QuestModule_Server.c` даёт 11 ложных
+ошибок:
+```
+Undefined member 'm_State'/'m_PlayerID'/'m_InstanceID'/'m_QuestID' on type 'OSD_QuestInstance'
+```
+(строки 69, 71, 80, 83, 85, 94, 100, 115 — и старые, и новая). `--no-cache` не помогает.
+Причина: в монорепо два `OSD_QuestInstance`: актуальный
+`OneShotDevaliada/4_World/OSD_QuestInstance.c` (его требует `tR_Custom` через `requiredAddons`:
+`OneShotDevaliada`) и старый `OneShot/scripts/Mission/4_World/Classes/Quest/QuestInstance.c`;
+для файла `tR_Custom` в его модуле своего `OSD_QuestInstance` нет, и fallback выбирает
+legacy-класс `OneShot` (детерминированно по URI), а не модуль-зависимость `OneShotDevaliada`.
+Для файлов самого `OneShotDevaliada` приоритет same-module работает (0 ошибок).
+
+Ожидание: если в модуле редактируемого файла объявления нет — при выборе дубля учитывать
+`requiredAddons`/порядок загрузки (для `tR_Custom` → `OneShotDevaliada`), либо выдавать
+ambiguity warning вместо молчаливого выбора чужого класса. Как минимум — не выбирать
+legacy-мод, не входящий в зависимости текущего.

@@ -3414,15 +3414,26 @@ fn word_range_at_position(text: &str, position: Position) -> Option<Range> {
     ))
 }
 
-fn local_types_from_doc(doc: &DocumentData) -> HashMap<String, String> {
+fn local_types_from_doc(doc: &DocumentData, method: Option<&Span>) -> HashMap<String, String> {
     let mut local_types = HashMap::new();
+    let method_line = method.map(|span| span.start.line);
     if let Some(st) = doc.symbol_table.as_ref() {
         for s in st.get_all_symbols() {
-            if matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
-                && let Some(t) = &s.type_ref
-            {
-                local_types.insert(s.name.clone(), type_ref_base_name(t));
+            if !matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter) {
+                continue;
             }
+            let Some(t) = &s.type_ref else { continue };
+            if let Some(method_span) = method
+                && (s.span.start.line < method_span.start.line
+                    || s.span.start.line > method_span.end.line)
+            {
+                continue;
+            }
+            let key = match method_line {
+                Some(line) => format!("{}:{}", line, s.name),
+                None => s.name.clone(),
+            };
+            local_types.insert(key, type_ref_base_name(t));
         }
     }
     local_types
@@ -3455,9 +3466,10 @@ fn resolve_rename_target(
         }
         _ => (UsageRole::Bare, None),
     };
-    let local_types = local_types_from_doc(doc);
+    let method_span = enclosing_method(program, position);
+    let local_types = local_types_from_doc(doc, method_span.as_ref());
     let enclosing_class = enclosing_class(program, position);
-    let enclosing_method_line = enclosing_method(program, position).map(|s| s.start.line);
+    let enclosing_method_line = method_span.as_ref().map(|s| s.start.line);
     let usage = IndexedUsage {
         name: symbol_name.clone(),
         uri: uri.to_string(),
@@ -4620,27 +4632,17 @@ impl LanguageServer for Backend {
             _ => (UsageRole::Bare, None),
         };
 
-        // Local variable/parameter types (for member-access object resolution).
-        let mut local_types: HashMap<String, String> = HashMap::new();
-        if let Some(st) = doc.symbol_table.as_ref() {
-            for s in st.get_all_symbols() {
-                if matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
-                    && let Some(t) = &s.type_ref
-                {
-                    local_types.insert(s.name.clone(), type_ref_base_name(t));
-                }
-            }
-        }
-
         let enclosing_class = doc
             .program
             .as_ref()
             .and_then(|p| enclosing_class(p, position));
-        let enclosing_method_line = doc
+        let method_span = doc
             .program
             .as_ref()
-            .and_then(|p| enclosing_method(p, position))
-            .map(|s| s.start.line);
+            .and_then(|p| enclosing_method(p, position));
+        let enclosing_method_line = method_span.as_ref().map(|s| s.start.line);
+        // Local variable/parameter types scoped to the enclosing method.
+        let local_types = local_types_from_doc(&doc, method_span.as_ref());
 
         let usage = IndexedUsage {
             name: symbol_name.clone(),

@@ -23,7 +23,7 @@ use crate::semantic::{Symbol, SymbolKind};
 use crate::workspace::Workspace;
 
 const MAGIC: &[u8; 8] = b"ENFDC001";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const MAX_CACHE_ENTRIES: usize = 5;
 
 // ---------------------------------------------------------------------------
