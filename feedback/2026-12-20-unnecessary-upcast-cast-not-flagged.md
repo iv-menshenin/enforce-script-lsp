@@ -46,3 +46,14 @@ no-op cast), — чтобы паритет с предупреждением к�
   `Cast` (up-cast), а не об ошибках типов/членов.
 - Код строки 3073 существовал и раньше (коммит `58c246a`), замечание всплыло при проверке
   серверного лога после rework.
+
+## Статус после ответа LSP-разработчика (index.md)
+- **✅ Исправлено (2026-12-20):** бинарник `/opt/enf-lsp/enforce-script-lsp` обновлён
+  (mtime 2026-12-20 07:24). Проверка `diagnostics --no-cache`:
+  - client-профиль на `ItemBase.Cast(stash)` (где `stash: UndergroundStash extends ItemBase`) →
+    `WARN: No need to use 'Cast' for up-casting: expression already has type 'UndergroundStash'
+    (subclass of 'ItemBase')`;
+  - server-профиль на `OSD_ActionDigOutStash.c:31` (`PlayerBase.Cast(action_data.m_Player)`, где
+    `m_Player: PlayerBase`) → `WARN: No need to use 'Cast' for up-casting: expression already has
+    type 'PlayerBase' (same as 'PlayerBase')`.
+  Замечание закрыто; строка `OSD_QuestModule.c:3073` в моде также исправлена (`ItemBase stashItem = stash;`).

@@ -4,7 +4,7 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **21 файл фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **22 файла фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
@@ -13,8 +13,9 @@
 damage/AllowedWeapon (`implementation-omits-current-file`,
 `multimod-nested-config-not-indexed`, `modded-class-module-mismatch-not-caught`), затем
 `unnecessary-upcast-cast-not-flagged` (2026-12-20, расхождение diagnostics с предупреждением
-компилятора `No need to use 'Cast' for up-casting`).
-Все 21 файл учтены в таблице ниже.
+компилятора `No need to use 'Cast' for up-casting`), затем `hover-function-param-empty`
+(2026-12-20, hover по параметру функции пуст).
+Все 22 файла учтены в таблице ниже.
 
 > **Не баги инструмента (учтено в скиллах/доках):** `document-symbols`/`diagnostics` строго по
 > активному профилю (`#ifdef SERVER` без `--profile server` → пустой outline — это неверный
@@ -47,6 +48,7 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 - [2026-12-19-multimod-nested-config-not-indexed.md](2026-12-19-multimod-nested-config-not-indexed.md)
 - [2026-12-19-modded-class-module-mismatch-not-caught.md](2026-12-19-modded-class-module-mismatch-not-caught.md)
 - [2026-12-20-unnecessary-upcast-cast-not-flagged.md](2026-12-20-unnecessary-upcast-cast-not-flagged.md)
+- [2026-12-20-hover-function-param-empty.md](2026-12-20-hover-function-param-empty.md)
 
 ---
 
@@ -73,7 +75,7 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 
 ---
 
-## Сводка по фидбэку (21/21 файлов учтены)
+## Сводка по фидбэку (22/22 файлов учтены)
 
 | Фидбэк | Статус | Причина / подтверждение | Что сделано / осталось |
 |---|---|---|---|
@@ -97,6 +99,7 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 | [multimod-nested-config-not-indexed](2026-12-19-multimod-nested-config-not-indexed.md) | ✅ Основное исправлено | `Workspace` строил `compiled_dirs` как `prefix_map[prefix] + "/" + sub`, что ломало вложенные `config.cpp` (`src/mods/tR_Custom/config.cpp` + `files[]="tR_Custom/tR_Devaliada/4_World"`). | `src/workspace.rs`: резолв `files[]` сначала как существующего каталога относительно `config_dir.parent()` → `config_dir` → `root`, fallback на legacy prefix-map; unit-тест `test_workspace_nested_mod_config_resolves_relative_to_parent`; E2E `OSD_ObjectiveDispatch_BanditCamp.c` (server) → 0 errors/0 warnings. `references` теперь учитывает `includeDeclaration` (E2E `OnPlayerDied` → 3 locations с декларацией). Остались мелочи из файла: `lsp_query <cmd> --help` не печатает глобальные флаги (обход: `lsp_query.py --help` / флаги до подкоманды), у `symbols` нет фильтра `--scope` (обход: более точный запрос + `--limit`). |
 | [modded-class-module-mismatch-not-caught](2026-12-19-modded-class-module-mismatch-not-caught.md) | ✅ Исправлено | `modded class EntityAI` в `4_World`: LSP не проверял (1) движковые классы нельзя modded, (2) `modded` должен быть в том же script-модуле, что оригинал; компилятор → `Unknown type 'EntityAI'`. | `src/lsp.rs`: `modded_class_diagnostics`: ERROR `Engine class 'X' cannot be modded` для `Object/Entity/EntityAI/Man/Human/DayZPlayer/InventoryItem` + `nonModdableClasses`; ERROR `modded class 'X' is declared in module 'Game' (3_Game), but file belongs to 'World' (4_World)` (модуль по пути `1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`). Опции в extension/lsp_query; unit-тесты; скан 368 project + 768 dependency modded-файлов — 0 ложных срабатываний; фикстура → обе ошибки. |
 | [unnecessary-upcast-cast-not-flagged](2026-12-20-unnecessary-upcast-cast-not-flagged.md) | ✅ Исправлено | `diagnostics` давал 0/0, а компилятор — `SCRIPT (W): ... No need to use 'Cast' for up-casting` для `ItemBase.Cast(stash)` (`stash` уже `UndergroundStash extends ItemBase`). | `src/semantic.rs`: WARNING `No need to use 'Cast' for up-casting: expression already has type 'X' (subclass/same as 'Y')` для `Target.Cast(expr)` с известным статическим типом-наследником/равным; down-cast/неизвестные типы молчат. Unit-тест `test_unnecessary_upcast_cast_warning`; E2E server: `OSD_QuestModule.c:3073`, `tR_Custom/ActionUnrestrainSelf.c:9`, `StyleInspector.c:78`, `MissionBaseWorld.c:110`, `MissionServer.c:198/204` — предупреждения совпадают с логом компилятора. |
+| [hover-function-param-empty](2026-12-20-hover-function-param-empty.md) | ✅ Закрыто (не баг) | В запросе `OSD_QuestModule.c 5011 21` колонка 21 (1-based, табы=1 символ) попадает на пробел после `=` перед `(`; hover-лог: `result:"miss","branch":"symbol","reason":"position_out_of_bounds_or_not_identifier"`, `line_text` — строка `bool wasStarted = (oldStartedByQuest ...`. До идентификатора 2 символа. | Hover на корректной колонке работает: `5011 23` и объявление `4984 50` → `(parameter) oldStartedByQuest: Template("map", [Primitive("string"), Primitive("int")])`. Нужен не код-фикс, а правильная колонка (1-based); новые hover-логи с `reason`/`line_text` позволили подтвердить за секунду. |
 
 ---
 
