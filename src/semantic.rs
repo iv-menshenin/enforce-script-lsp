@@ -990,6 +990,44 @@ impl SemanticAnalyzer {
                         ));
                     }
                     self.check_call_arguments(callee, arguments);
+                    // Enforce compiler warns on redundant `Target.Cast(expr)`
+                    // when `expr` is already `Target` or a subclass (up-cast /
+                    // no-op); down-casts and unknown types stay silent.
+                    if let Expression::MemberAccess { object, member, .. } = callee.as_ref()
+                        && member == "Cast"
+                        && arguments.len() == 1
+                        && let Some(target_type) = self.expr_object_type_ref(object)
+                        && let Some(actual_type) = self.expr_type_ref(&arguments[0])
+                    {
+                        let target = type_ref_base_name(&target_type);
+                        let actual = type_ref_base_name(&actual_type);
+                        let target_known = self.is_known_type(&target);
+                        let actual_known = self.is_known_type(&actual);
+                        let primitives = |t: &str| {
+                            matches!(
+                                t,
+                                "int" | "float" | "bool" | "string" | "vector" | "void" | "auto"
+                                    | "typename" | "null" | "func"
+                            )
+                        };
+                        if !primitives(&target)
+                            && !primitives(&actual)
+                            && target_known
+                            && actual_known
+                            && (actual == target || self.is_subclass_of(&actual, &target))
+                        {
+                            self.warnings.push(format!(
+                                "No need to use 'Cast' for up-casting: expression already has type '{}' ({}) at line {}",
+                                actual,
+                                if actual == target {
+                                    format!("same as '{}'", target)
+                                } else {
+                                    format!("subclass of '{}'", target)
+                                },
+                                arguments[0].span().start.line
+                            ));
+                        }
+                    }
                 }
             }
             Expression::MemberAccess {
@@ -1081,6 +1119,24 @@ impl SemanticAnalyzer {
         } else {
             None
         }
+    }
+
+    /// Whether `class` is `ancestor` itself or derives from it (walking the
+    /// known inheritance chain); used for up-cast diagnostics.
+    fn is_subclass_of(&self, class: &str, ancestor: &str) -> bool {
+        let mut current = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = current {
+            if c == ancestor {
+                return true;
+            }
+            current = self.parent_of(&c);
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        false
     }
 
     /// Whether `name` is a known class/enum/typedef type.
@@ -3461,6 +3517,36 @@ class T {
         assert!(out_errors.iter().any(|e| e.contains("line 9")), "{:?}", errors);
         assert!(out_errors.iter().any(|e| e.contains("'inout'") && e.contains("line 11")), "{:?}", errors);
         assert!(!out_errors.iter().any(|e| e.contains("line 6") || e.contains("line 7") || e.contains("line 10") || e.contains("line 12") || e.contains("line 13")), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_unnecessary_upcast_cast_warning() {
+        let code = r#"class Base {}
+class Child extends Base {}
+class Other {}
+class T {
+    void F(Child child, Base base) {
+        Base b = Base.Cast(child);
+        Child c = Child.Cast(child);
+        Child d = Child.Cast(base);
+        Other o = Other.Cast(child);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let warnings: Vec<&String> = analyzer
+            .get_warnings()
+            .iter()
+            .filter(|w| w.contains("No need to use 'Cast' for up-casting"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{:?}", warnings);
+        assert!(warnings.iter().any(|w| w.contains("'Child'") && w.contains("subclass of 'Base'") && w.contains("line 6")), "{:?}", warnings);
+        assert!(warnings.iter().any(|w| w.contains("'Child'") && w.contains("same as 'Child'") && w.contains("line 7")), "{:?}", warnings);
+        assert!(!warnings.iter().any(|w| w.contains("line 8") || w.contains("line 9")), "{:?}", warnings);
     }
 
     #[test]
