@@ -94,8 +94,9 @@ enforce-script-lsp/
     parameters act as a wildcard; unknown/unindexed types, non-instantiated template parameters
     and overloaded callables are skipped
   - `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
-    plus `this`/`null` accepted by Enforce); `out` compatibility checks the variable can
-    receive the parameter type; `out`/`inout` into an `auto` variable infers its type
+    plus `this`/`null` accepted by Enforce); `out`/`inout` compatibility uses the same
+    direction as regular arguments (`out Class to` accepts any class-derived lvalue, so
+    `Class.CastTo(var, obj)` is valid); `out`/`inout` into an `auto` variable infers its type
   - Type inference: `auto` locals/fields from initializers; container generic inference
     `T`/`TKey`/`TValue` for `array<T>`/`set<T>`/`map<K,V>` index/`.Get()`; user-defined generic
     class substitution (`class Box<Class T>` — fields, methods, returns, parameters including

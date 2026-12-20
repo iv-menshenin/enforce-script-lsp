@@ -2418,14 +2418,11 @@ impl SemanticAnalyzer {
             let Some(actual) = self.expr_type_ref(argument) else {
                 continue;
             };
-            let compatible = if is_out_modifier {
-                // `out` writes the parameter value into the variable: the
-                // parameter type must be assignable to the variable's type.
-                self.types_compatible(&actual, &param.type_ref)
-            } else {
-                self.types_compatible(&param.type_ref, &actual)
-            };
-            if !compatible {
+            // Same direction for `out`/`inout` as for regular arguments:
+            // Enforce treats the declared parameter type as the accepting type
+            // (`out Class to` accepts any class-derived variable, as used by
+            // the `Class.CastTo(var, obj)` idiom).
+            if !self.types_compatible(&param.type_ref, &actual) {
                 self.errors.push(format!(
                     "Incompatible parameter '{}' (expected '{}', got '{}') at line {}",
                     param.name,
@@ -4703,6 +4700,47 @@ class Test {
                 && r.value == "Missing"),
             "{:?}",
             refs
+        );
+    }
+
+    #[test]
+    fn test_class_castto_out_param_accepts_subtype_and_invalid_out_rejected() {
+        let code = r#"class Class {
+    static bool CastTo(out Class to, Class from) { return true; }
+}
+class eAIBase {}
+class ItemBase {}
+class Player {}
+class Test {
+    void OutInt(out int v) {}
+    void OutPlayer(out Player p) {}
+    void F(eAIBase ai, ItemBase item, int n, string s) {
+        Class.CastTo(ai, item);
+        OutInt(s);
+        OutPlayer(ai);
+    }
+}"#;
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let errors = analyzer.get_errors();
+        assert!(
+            !errors.iter().any(|e| e.contains("Incompatible parameter") && e.contains("'to'")),
+            "Class.CastTo(out Class, Class) must accept class-derived variables: {:?}",
+            errors
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Incompatible parameter") && e.contains("'v'")),
+            "out int with a string variable must still be rejected: {:?}",
+            errors
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Incompatible parameter") && e.contains("'p'")),
+            "out Player with an unrelated class must still be rejected: {:?}",
+            errors
         );
     }
 }
