@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::lexer::{Token, TokenType};
 use crate::parser::{Declaration, Expression, Program, Statement};
 
@@ -29,6 +31,7 @@ pub struct LintIssue {
     pub message: String,
     pub line: usize,
     pub is_error: bool,
+    pub rule: &'static str,
 }
 
 /// Built-in class/type names that a field or variable must not shadow.
@@ -43,55 +46,119 @@ fn is_reserved_type_name(name: &str) -> bool {
     RESERVED_TYPE_NAMES.contains(&name)
 }
 
-/// Run all Enforce-specific lint checks over the parsed program and token stream.
-pub fn lint(program: &Program, tokens: &[Token], config: &LintConfig) -> Vec<LintIssue> {
-    let mut issues = Vec::new();
-    for decl in &program.declarations {
-        lint_declaration(decl, config, &mut issues);
-    }
-    lint_line_break_after_dot(tokens, &mut issues);
-    issues
+const ARRAY_SWAP_REMOVE_RULE: &str = "array-swap-remove-order";
+
+struct LintContext<'a> {
+    config: &'a LintConfig,
+    suppressed_lines: HashSet<usize>,
+    active_loop_receivers: Vec<String>,
+    issues: Vec<LintIssue>,
 }
 
-fn lint_declaration(decl: &Declaration, config: &LintConfig, issues: &mut Vec<LintIssue>) {
+/// Run all Enforce-specific lint checks over the parsed program and token stream.
+pub fn lint(program: &Program, tokens: &[Token], config: &LintConfig) -> Vec<LintIssue> {
+    let mut ctx = LintContext {
+        config,
+        suppressed_lines: collect_suppressed_lines(tokens),
+        active_loop_receivers: Vec::new(),
+        issues: Vec::new(),
+    };
+    for decl in &program.declarations {
+        lint_declaration(decl, &mut ctx);
+    }
+    lint_line_break_after_dot(tokens, &mut ctx.issues);
+    ctx.issues
+}
+
+/// Lines suppressed for `array-swap-remove-order` by an inline
+/// `// lint:allow array-swap-remove-order` comment: the comment's ending line
+/// and the line directly below it.
+fn collect_suppressed_lines(tokens: &[Token]) -> HashSet<usize> {
+    let mut suppressed = HashSet::new();
+    for token in tokens {
+        if let TokenType::Comment(text) = &token.token_type {
+            if comment_allows_rule(text, ARRAY_SWAP_REMOVE_RULE) {
+                let end_line = token.line + text.matches('\n').count();
+                suppressed.insert(end_line);
+                suppressed.insert(end_line + 1);
+            }
+        }
+    }
+    suppressed
+}
+
+fn is_rule_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Whether a comment's `lint:allow` rule list contains `rule` exactly.
+/// The list is the rest of the first line (or up to `*/` in a block comment),
+/// tokenized by whitespace/`,`/`;`; any other character stops parsing.
+fn comment_allows_rule(text: &str, rule: &str) -> bool {
+    let Some(pos) = text.find("lint:allow") else {
+        return false;
+    };
+    let mut tail = &text[pos + "lint:allow".len()..];
+    if let Some(nl) = tail.find('\n') {
+        tail = &tail[..nl];
+    }
+    if let Some(end) = tail.find("*/") {
+        tail = &tail[..end];
+    }
+    for token in tail.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        if token.is_empty() {
+            continue;
+        }
+        if !token.chars().all(is_rule_token_char) {
+            return false;
+        }
+        if token == rule {
+            return true;
+        }
+    }
+    false
+}
+
+fn lint_declaration(decl: &Declaration, ctx: &mut LintContext) {
     match decl {
         Declaration::Class(class) => {
             for field in &class.fields {
                 if is_reserved_type_name(&field.name) {
-                    issues.push(LintIssue {
+                    ctx.issues.push(LintIssue {
                         message: format!(
                             "Field '{}' shadows a built-in class name (engine crash on startup)",
                             field.name
                         ),
                         line: field.span.start.line,
                         is_error: true,
+                        rule: "reserved-type-name",
                     });
                 }
                 if let Some(init) = &field.initializer {
-                    lint_expression(init, config, issues, None);
+                    lint_expression(init, None, ctx);
                 }
             }
             for method in &class.methods {
                 if let Some(body) = &method.body {
-                    lint_statement(body, config, issues);
+                    lint_statement(body, ctx);
                 }
             }
         }
         Declaration::Function(method) => {
             if let Some(body) = &method.body {
-                lint_statement(body, config, issues);
+                lint_statement(body, ctx);
             }
         }
         Declaration::Variable(field) => {
             if let Some(init) = &field.initializer {
-                lint_expression(init, config, issues, None);
+                lint_expression(init, None, ctx);
             }
         }
         Declaration::Enum(_) | Declaration::Typedef(_) => {}
     }
 }
 
-fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIssue>) {
+fn lint_statement(stmt: &Statement, ctx: &mut LintContext) {
     match stmt {
         Statement::VariableDeclaration {
             declarators,
@@ -103,26 +170,27 @@ fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIs
                 // semantic analyzer (method-scoped symbol table), so lint only
                 // checks the built-in-name shadowing rule here.
                 if is_reserved_type_name(name) {
-                    issues.push(LintIssue {
+                    ctx.issues.push(LintIssue {
                         message: format!(
                             "Variable '{}' shadows a built-in class name (engine crash on startup)",
                             name
                         ),
                         line: span.start.line,
                         is_error: true,
+                        rule: "reserved-type-name",
                     });
                 }
                 if let Some(init) = initializer {
-                    lint_expression(init, config, issues, None);
+                    lint_expression(init, None, ctx);
                 }
             }
         }
         Statement::Expression { expression, .. } => {
-            lint_expression(expression, config, issues, None);
+            lint_expression(expression, None, ctx);
         }
         Statement::Block { statements, .. } => {
             for s in statements {
-                lint_statement(s, config, issues);
+                lint_statement(s, ctx);
             }
         }
         Statement::If {
@@ -131,10 +199,10 @@ fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIs
             else_branch,
             ..
         } => {
-            lint_expression(condition, config, issues, None);
-            lint_statement(then_branch, config, issues);
+            lint_expression(condition, None, ctx);
+            lint_statement(then_branch, ctx);
             if let Some(e) = else_branch {
-                lint_statement(e, config, issues);
+                lint_statement(e, ctx);
             }
         }
         Statement::Switch {
@@ -143,16 +211,16 @@ fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIs
             cases,
             ..
         } => {
-            lint_expression(expression, config, issues, None);
+            lint_expression(expression, None, ctx);
             for stmt in pre_case_statements {
-                lint_statement(stmt, config, issues);
+                lint_statement(stmt, ctx);
             }
             for (case_expr, case_stmts) in cases {
                 if let Some(ce) = case_expr {
-                    lint_expression(ce, config, issues, None);
+                    lint_expression(ce, None, ctx);
                 }
                 for s in case_stmts {
-                    lint_statement(s, config, issues);
+                    lint_statement(s, ctx);
                 }
             }
         }
@@ -164,42 +232,47 @@ fn lint_statement(stmt: &Statement, config: &LintConfig, issues: &mut Vec<LintIs
             ..
         } => {
             if let Some(i) = initializer {
-                lint_statement(i, config, issues);
+                lint_statement(i, ctx);
+            }
+            let loop_start = ctx.active_loop_receivers.len();
+            if let Some(c) = condition {
+                collect_loop_receivers(c, &mut ctx.active_loop_receivers);
             }
             if let Some(c) = condition {
-                lint_expression(c, config, issues, None);
+                lint_expression(c, None, ctx);
             }
             if let Some(inc) = increment {
-                lint_expression(inc, config, issues, None);
+                lint_expression(inc, None, ctx);
             }
-            lint_statement(body, config, issues);
+            lint_statement(body, ctx);
+            ctx.active_loop_receivers.truncate(loop_start);
         }
         Statement::Foreach { iterable, body, .. } => {
-            lint_expression(iterable, config, issues, None);
-            lint_statement(body, config, issues);
+            lint_expression(iterable, None, ctx);
+            let loop_start = ctx.active_loop_receivers.len();
+            if let Some(key) = receiver_key(iterable) {
+                ctx.active_loop_receivers.push(key);
+            }
+            lint_statement(body, ctx);
+            ctx.active_loop_receivers.truncate(loop_start);
         }
         Statement::While { condition, body, .. } => {
-            lint_expression(condition, config, issues, None);
-            lint_statement(body, config, issues);
+            lint_expression(condition, None, ctx);
+            lint_statement(body, ctx);
         }
         Statement::Return { value, .. } => {
             if let Some(v) = value {
-                lint_expression(v, config, issues, None);
+                lint_expression(v, None, ctx);
             }
         }
         Statement::Delete { expression, .. } => {
-            lint_expression(expression, config, issues, None);
+            lint_expression(expression, None, ctx);
         }
         Statement::Break(_) | Statement::Continue(_) => {}
     }
 }
 
-fn lint_expression(
-    expr: &Expression,
-    config: &LintConfig,
-    issues: &mut Vec<LintIssue>,
-    parent_op: Option<&str>,
-) {
+fn lint_expression(expr: &Expression, parent_op: Option<&str>, ctx: &mut LintContext) {
     match expr {
         Expression::Binary {
             left,
@@ -211,11 +284,12 @@ fn lint_expression(
             // compiler ("Formula too complex" → native crash). This is a nesting
             // trigger, distinct from the chain-length limits below.
             if operator == "+" && (is_logical_binary(left) || is_logical_binary(right)) {
-                issues.push(LintIssue {
+                ctx.issues.push(LintIssue {
                     message: "Logical operator (&&/||) nested in a string '+' expression — engine crash"
                         .to_string(),
                     line: span.start.line,
                     is_error: true,
+                    rule: "logical-nested-in-concat",
                 });
             }
             if operator == "+" {
@@ -225,7 +299,7 @@ fn lint_expression(
                 // text. This compiles silently in Enforce, so report a warning.
                 for operand in [left.as_ref(), right.as_ref()] {
                     if let Some((method, line)) = mutating_case_call(operand) {
-                        issues.push(LintIssue {
+                        ctx.issues.push(LintIssue {
                             message: format!(
                                 "{}() mutates the string in place and returns int; \
                                  do not use it in a string '+' concatenation \
@@ -234,6 +308,7 @@ fn lint_expression(
                             ),
                             line,
                             is_error: false,
+                            rule: "tolower-in-concat",
                         });
                     }
                 }
@@ -243,74 +318,180 @@ fn lint_expression(
                 if parent_op != Some(operator.as_str()) {
                     let operands = chain_operand_count(expr, operator);
                     let n_ops = operands.saturating_sub(1);
-                    let threshold = if operator == "+" {
-                        config.max_concat
+                    let (rule, threshold) = if operator == "+" {
+                        ("concat-chain", ctx.config.max_concat)
                     } else {
-                        config.max_logical
+                        ("logical-chain", ctx.config.max_logical)
                     };
                     if n_ops > threshold {
-                        issues.push(LintIssue {
+                        ctx.issues.push(LintIssue {
                             message: format!(
                                 "Chained '{}' ({} operators) exceeds limit ({})",
                                 operator, n_ops, threshold
                             ),
                             line: span.start.line,
                             is_error: true,
+                            rule,
                         });
                     }
                 }
-                lint_expression(left, config, issues, Some(operator));
-                lint_expression(right, config, issues, None);
+                lint_expression(left, Some(operator.as_str()), ctx);
+                lint_expression(right, None, ctx);
             } else {
-                lint_expression(left, config, issues, None);
-                lint_expression(right, config, issues, None);
+                lint_expression(left, None, ctx);
+                lint_expression(right, None, ctx);
             }
         }
-        Expression::MemberAccess { object, .. } => {
-            lint_expression(object, config, issues, None);
+        Expression::Call {
+            callee,
+            arguments,
+            span,
+        } => {
+            lint_remove_call(callee, arguments, span.start.line, ctx);
+            visit_expression_children(expr, &mut |child| lint_expression(child, None, ctx));
         }
+        Expression::Ternary { span, .. } => {
+            // codeguide: ternary `cond ? a : b` is NOT supported in Enforce Script.
+            ctx.issues.push(LintIssue {
+                message: "Ternary operator is not supported in Enforce Script".to_string(),
+                line: span.start.line,
+                is_error: true,
+                rule: "ternary",
+            });
+            visit_expression_children(expr, &mut |child| lint_expression(child, None, ctx));
+        }
+        _ => {
+            visit_expression_children(expr, &mut |child| lint_expression(child, None, ctx));
+        }
+    }
+}
+
+/// Visit direct child expressions (no recursion). `Binary` is listed too so
+/// callers that do not care about `parent_op` (e.g. receiver collection) can
+/// reuse the same enumeration.
+fn visit_expression_children<'a, F: FnMut(&'a Expression)>(expr: &'a Expression, f: &mut F) {
+    match expr {
+        Expression::Binary { left, right, .. } => {
+            f(left);
+            f(right);
+        }
+        Expression::Unary { operand, .. } => f(operand),
         Expression::Call {
             callee, arguments, ..
         } => {
-            lint_expression(callee, config, issues, None);
-            for a in arguments {
-                lint_expression(a, config, issues, None);
+            f(callee);
+            for arg in arguments {
+                f(arg);
             }
         }
-        Expression::Unary { operand, .. } => lint_expression(operand, config, issues, None),
+        Expression::MemberAccess { object, .. } => f(object),
         Expression::Index { object, index, .. } => {
-            lint_expression(object, config, issues, None);
-            lint_expression(index, config, issues, None);
+            f(object);
+            f(index);
         }
-        Expression::Cast { expression, .. } => lint_expression(expression, config, issues, None),
+        Expression::Cast { expression, .. } => f(expression),
         Expression::Ternary {
             condition,
             then_expr,
             else_expr,
-            span,
+            ..
         } => {
-            // codeguide: ternary `cond ? a : b` is NOT supported in Enforce Script.
-            issues.push(LintIssue {
-                message: "Ternary operator is not supported in Enforce Script".to_string(),
-                line: span.start.line,
-                is_error: true,
-            });
-            lint_expression(condition, config, issues, None);
-            lint_expression(then_expr, config, issues, None);
-            lint_expression(else_expr, config, issues, None);
+            f(condition);
+            f(then_expr);
+            f(else_expr);
         }
         Expression::ArrayLiteral { elements, .. } => {
-            for e in elements {
-                lint_expression(e, config, issues, None);
+            for element in elements {
+                f(element);
             }
         }
         Expression::New { arguments, .. } => {
-            for a in arguments {
-                lint_expression(a, config, issues, None);
+            for arg in arguments {
+                f(arg);
             }
         }
         _ => {}
     }
+}
+
+/// Normalized receiver key for an identifier or member-access chain.
+/// `this.arr` and `arr` produce the same key (which can collide if a local
+/// `arr` shadows the field); `super.arr` and calls/indexes (`GetQueue()`) are
+/// intentionally unsupported to avoid false positives.
+fn receiver_key(expr: &Expression) -> Option<String> {
+    match expr {
+        Expression::Identifier(name, _) => Some(name.clone()),
+        Expression::MemberAccess { object, member, .. } => {
+            if matches!(object.as_ref(), Expression::This(_)) {
+                Some(member.clone())
+            } else {
+                let base = receiver_key(object)?;
+                Some(format!("{}.{}", base, member))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_single_zero_argument(arguments: &[Expression]) -> bool {
+    matches!(arguments, [Expression::IntLiteral(0, _)])
+}
+
+fn lint_remove_call(
+    callee: &Expression,
+    arguments: &[Expression],
+    line: usize,
+    ctx: &mut LintContext,
+) {
+    let Expression::MemberAccess { object, member, .. } = callee else {
+        return;
+    };
+    if member != "Remove" || arguments.len() != 1 {
+        return;
+    }
+    let Some(key) = receiver_key(object) else {
+        return;
+    };
+    if ctx.suppressed_lines.contains(&line) {
+        return;
+    }
+    if ctx.active_loop_receivers.iter().any(|active| active == &key) {
+        ctx.issues.push(LintIssue {
+            message: "Removing from an array while iterating corrupts order and may skip elements: Remove(index) swaps the last element into index i. Use RemoveOrdered(i) and adjust the index (or iterate backwards / collect removals and delete after the loop).".to_string(),
+            line,
+            is_error: false,
+            rule: ARRAY_SWAP_REMOVE_RULE,
+        });
+        return;
+    }
+    if is_single_zero_argument(arguments) {
+        ctx.issues.push(LintIssue {
+            message: "array.Remove(0) is a swap-remove: the last element moves into index 0 and the order is lost. Use RemoveOrdered(0) for FIFO/ordered lists.".to_string(),
+            line,
+            is_error: false,
+            rule: ARRAY_SWAP_REMOVE_RULE,
+        });
+    }
+}
+
+/// Collect array receivers referenced by `Count()`/`Size()` calls in a `for`
+/// loop condition (handles comparisons, compound `&&`/`||`, reversed operands).
+fn collect_loop_receivers(expr: &Expression, out: &mut Vec<String>) {
+    if let Expression::Call {
+        callee, arguments, ..
+    } = expr
+    {
+        if let Expression::MemberAccess { object, member, .. } = callee.as_ref() {
+            if (member == "Count" || member == "Size") && arguments.is_empty() {
+                if let Some(key) = receiver_key(object) {
+                    if !out.contains(&key) {
+                        out.push(key);
+                    }
+                }
+            }
+        }
+    }
+    visit_expression_children(expr, &mut |child| collect_loop_receivers(child, out));
 }
 
 /// Number of operands in a flat same-operator chain rooted at `expr`.
@@ -370,6 +551,7 @@ fn lint_line_break_after_dot(tokens: &[Token], issues: &mut Vec<LintIssue>) {
                 message: "Line break after '.'".to_string(),
                 line: tokens[i].line,
                 is_error: true,
+                rule: "line-break-after-dot",
             });
         }
     }
@@ -569,5 +751,326 @@ void F()
             "unexpected case-method warning: {:?}",
             issues
         );
+    }
+
+    fn array_issues(issues: &[LintIssue]) -> Vec<&LintIssue> {
+        issues
+            .iter()
+            .filter(|i| i.rule == ARRAY_SWAP_REMOVE_RULE)
+            .collect()
+    }
+
+    #[test]
+    fn test_array_remove_head_swap_remove_warning() {
+        let code = "class T {\n    void F() {\n        m_ToastQueue.Remove(0);\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert!(!found[0].is_error);
+        assert_eq!(found[0].line, 3);
+        assert_eq!(
+            found[0].message,
+            "array.Remove(0) is a swap-remove: the last element moves into index 0 and the order is lost. Use RemoveOrdered(0) for FIFO/ordered lists."
+        );
+    }
+
+    #[test]
+    fn test_array_remove_head_this_receiver_normalized() {
+        let code = "class T {\n    void F() {\n        this.m_ToastQueue.Remove(0);\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert!(!found[0].is_error);
+        assert_eq!(found[0].line, 3);
+        assert!(found[0].message.contains("swap-remove"));
+        assert!(found[0].message.contains("RemoveOrdered(0)"));
+    }
+
+    #[test]
+    fn test_array_pop_idiom_remove_zero_flagged() {
+        let code = "class T {\n    void TakeNextToast() {\n        OSD_QuestToastItem item = m_ToastQueue[0];\n        m_ToastQueue.Remove(0);\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert_eq!(found[0].line, 4);
+        assert!(found[0].message.contains("swap-remove"));
+    }
+
+    #[test]
+    fn test_array_remove_nonzero_outside_loop_not_flagged() {
+        let code = "class T {\n    void F() {\n        arr.Remove(i);\n        arr.Remove(1);\n    }\n}";
+        let issues = lint_code(code);
+        assert!(issues.is_empty(), "{:?}", issues);
+    }
+
+    #[test]
+    fn test_array_remove_complex_receiver_not_flagged() {
+        let code = "class T {\n    void F() {\n        GetQueue().Remove(0);\n        super.arr.Remove(0);\n    }\n}";
+        let issues = lint_code(code);
+        assert!(issues.is_empty(), "{:?}", issues);
+    }
+
+    #[test]
+    fn test_array_remove_inside_foreach_same_array_single_iteration_warning() {
+        let cases = [
+            (
+                "class T {\n    void F() {\n        foreach (Item x : arr) {\n            arr.Remove(0);\n        }\n    }\n}",
+                4,
+            ),
+            (
+                "class T {\n    void F() {\n        foreach (Item x : arr) {\n            arr.Remove(i);\n        }\n    }\n}",
+                4,
+            ),
+            (
+                "class T {\n    void F() {\n        foreach (Item x : arr) {\n            if (ok) {\n                arr.Remove(i);\n            }\n        }\n    }\n}",
+                5,
+            ),
+        ];
+        for (code, expected_line) in cases {
+            let issues = lint_code(code);
+            let found = array_issues(&issues);
+            assert_eq!(found.len(), 1, "code: {}\nissues: {:?}", code, issues);
+            assert!(!found[0].is_error);
+            assert_eq!(found[0].line, expected_line);
+            assert_eq!(
+                found[0].message,
+                "Removing from an array while iterating corrupts order and may skip elements: Remove(index) swaps the last element into index i. Use RemoveOrdered(i) and adjust the index (or iterate backwards / collect removals and delete after the loop)."
+            );
+        }
+    }
+
+    #[test]
+    fn test_array_remove_inside_for_count_variants_flagged() {
+        let cases = [
+            "for (int i = 0; i < arr.Count(); i++) { arr.Remove(i); }",
+            "for (int i = 0; i != arr.Count(); i++) { arr.Remove(i); }",
+            "for (int i = 0; i <= arr.Count(); i++) { arr.Remove(i); }",
+            "for (int i = 0; i < arr.Size(); i++) { arr.Remove(i); }",
+            "for (int i = 0; arr.Count() > i; i++) { arr.Remove(i); }",
+            "for (int i = 0; i < this.m_Arr.Count(); i++) { this.m_Arr.Remove(i); }",
+            "for (int i = 0; i < arr.Count() && ok; i++) { arr.Remove(i); }",
+        ];
+        for body in cases {
+            let code = format!("class T {{\n    void F() {{\n        {}\n    }}\n}}", body);
+            let issues = lint_code(&code);
+            let found = array_issues(&issues);
+            assert_eq!(found.len(), 1, "body: {}\nissues: {:?}", body, issues);
+            assert!(found[0].message.contains("while iterating"));
+        }
+    }
+
+    #[test]
+    fn test_array_remove_other_array_inside_foreach() {
+        let head_code = "class T {\n    void F() {\n        foreach (Item x : a) {\n            b.Remove(0);\n        }\n    }\n}";
+        let issues = lint_code(head_code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert!(found[0].message.contains("swap-remove"));
+        assert!(!found[0].message.contains("while iterating"));
+
+        let other_code = "class T {\n    void F() {\n        foreach (Item x : a) {\n            b.Remove(i);\n        }\n    }\n}";
+        let issues = lint_code(other_code);
+        assert!(issues.is_empty(), "{:?}", issues);
+    }
+
+    #[test]
+    fn test_array_remove_ordered_not_flagged() {
+        let cases = [
+            "class T { void F() { arr.RemoveOrdered(0); arr.RemoveOrdered(i); } }",
+            "class T { void F() { foreach (Item x : arr) { arr.RemoveOrdered(0); arr.RemoveOrdered(i); } } }",
+            "class T { void F() { for (int i = 0; i < arr.Count(); i++) { arr.RemoveOrdered(i); } } }",
+        ];
+        for code in cases {
+            let issues = lint_code(code);
+            assert!(issues.is_empty(), "code: {}\nissues: {:?}", code, issues);
+        }
+    }
+
+    #[test]
+    fn test_array_lint_inline_suppression() {
+        let same_line = "class T {\n    void F() {\n        arr.Remove(0); // lint:allow array-swap-remove-order\n    }\n}";
+        let issues = lint_code(same_line);
+        assert!(issues.is_empty(), "{:?}", issues);
+
+        let prev_line = "class T {\n    void F() {\n        // lint:allow array-swap-remove-order\n        arr.Remove(0);\n    }\n}";
+        let issues = lint_code(prev_line);
+        assert!(issues.is_empty(), "{:?}", issues);
+
+        let unrelated_rule = "class T {\n    void F() {\n        // lint:allow other-rule\n        arr.Remove(0);\n    }\n}";
+        let issues = lint_code(unrelated_rule);
+        assert_eq!(array_issues(&issues).len(), 1, "{:?}", issues);
+
+        let unrelated_comment = "class T {\n    void F() {\n        // array-swap-remove-order\n        arr.Remove(0);\n    }\n}";
+        let issues = lint_code(unrelated_comment);
+        assert_eq!(array_issues(&issues).len(), 1, "{:?}", issues);
+    }
+
+    #[test]
+    fn test_array_lint_suppression_does_not_hide_other_rules() {
+        let code = "class T {\n    void F(bool c) {\n        // lint:allow array-swap-remove-order\n        bool x = c ? true : false;\n        arr.Remove(0); // lint:allow array-swap-remove-order\n        bool y = c ? true : false;\n    }\n}";
+        let issues = lint_code(code);
+        assert!(array_issues(&issues).is_empty(), "{:?}", issues);
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|i| i.message.contains("Ternary"))
+                .count(),
+            2,
+            "{:?}",
+            issues
+        );
+    }
+
+    #[test]
+    fn test_array_remove_in_while_count_head_flagged() {
+        let code = "class T {\n    void F() {\n        while (m_FileList.Count() > 0) {\n            m_FileList.Remove(0);\n        }\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert!(found[0].message.contains("swap-remove"));
+        assert_eq!(found[0].line, 4);
+    }
+
+    #[test]
+    fn test_array_swap_remove_feedback_repro_cases() {
+        let toast = "class OSD_QuestToastTracker {\n    array<OSD_QuestToastItem> m_ToastQueue;\n    void TakeNextToast() {\n        OSD_QuestToastItem item = m_ToastQueue[0];\n        m_ToastQueue.Remove(0);\n    }\n}";
+        let issues = lint_code(toast);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert_eq!(found[0].line, 5);
+        assert!(found[0].message.contains("RemoveOrdered(0)"));
+
+        let hit = "class ColdZeroHitBridge {\n    static array<HitData> s_Pending;\n    static void OnHit() {\n        s_Pending.Remove(0);\n    }\n}";
+        let issues = lint_code(hit);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert_eq!(found[0].line, 4);
+        assert!(found[0].message.contains("swap-remove"));
+    }
+
+    #[test]
+    fn test_array_remove_nested_foreach_iteration_warnings() {
+        let code = "class T {\n    void F() {\n        foreach (Item a : a) {\n            foreach (Item b : b) {\n                a.Remove(i);\n                b.Remove(i);\n            }\n        }\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 2, "{:?}", issues);
+        assert!(found.iter().all(|i| i.message.contains("while iterating")));
+        assert_eq!(found[0].line, 5);
+        assert_eq!(found[1].line, 6);
+    }
+
+    #[test]
+    fn test_array_active_loops_restored_after_nested_loop() {
+        let code = "class T {\n    void F() {\n        foreach (Item x : a) {\n            for (int j = 0; j < b.Count(); j++) {\n            }\n            b.Remove(i);\n            a.Remove(i);\n        }\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert!(found[0].message.contains("while iterating"));
+        assert_eq!(found[0].line, 7);
+    }
+
+    #[test]
+    fn test_array_remove_in_for_condition_and_increment_flagged() {
+        let cases = [
+            "for (int i = 0; i < arr.Count(); arr.Remove(i)) {}",
+            "for (int i = 0; i < arr.Count() && arr.Remove(i); i++) {}",
+        ];
+        for body in cases {
+            let code = format!("class T {{\n    void F() {{\n        {}\n    }}\n}}", body);
+            let issues = lint_code(&code);
+            let found = array_issues(&issues);
+            assert_eq!(found.len(), 1, "body: {}\nissues: {:?}", body, issues);
+            assert!(found[0].message.contains("while iterating"));
+            assert_eq!(found[0].line, 3);
+        }
+    }
+
+    #[test]
+    fn test_array_lint_inline_suppression_iteration_warning() {
+        let code = "class T {\n    void F() {\n        foreach (Item x : arr) {\n            arr.Remove(i); // lint:allow array-swap-remove-order\n        }\n    }\n}";
+        let issues = lint_code(code);
+        assert!(issues.is_empty(), "{:?}", issues);
+    }
+
+    #[test]
+    fn test_array_lint_inline_suppression_multiline_block_comment() {
+        let code = "class T {\n    void F() {\n        /* lint:allow array-swap-remove-order\n         * reason */\n        arr.Remove(0);\n    }\n}";
+        let issues = lint_code(code);
+        assert!(issues.is_empty(), "{:?}", issues);
+    }
+
+    #[test]
+    fn test_array_lint_inline_suppression_rule_list_parsing() {
+        let allowed = [
+            "// lint:allow array-swap-remove-order",
+            "// lint:allow other-rule, array-swap-remove-order",
+            "// lint:allow other-rule; array-swap-remove-order",
+        ];
+        for comment in allowed {
+            let code = format!(
+                "class T {{\n    void F() {{\n        arr.Remove(0); {}\n    }}\n}}",
+                comment
+            );
+            let issues = lint_code(&code);
+            assert!(
+                issues.is_empty(),
+                "comment: {}\nissues: {:?}",
+                comment,
+                issues
+            );
+        }
+
+        let denied = [
+            "// lint:allow ternary: array-swap-remove-order",
+            "// lint:allow array-swap-remove-order-typo",
+        ];
+        for comment in denied {
+            let code = format!(
+                "class T {{\n    void F() {{\n        arr.Remove(0); {}\n    }}\n}}",
+                comment
+            );
+            let issues = lint_code(&code);
+            assert_eq!(issues.len(), 1, "comment: {}\nissues: {:?}", comment, issues);
+            assert_eq!(issues[0].rule, ARRAY_SWAP_REMOVE_RULE);
+        }
+    }
+
+    #[test]
+    fn test_array_remove_receiver_chain() {
+        let head = "class T {\n    void F() {\n        holder.arr.Remove(0);\n    }\n}";
+        let issues = lint_code(head);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert_eq!(found[0].line, 3);
+        assert!(found[0].message.contains("swap-remove"));
+
+        let iter = "class T {\n    void F() {\n        foreach (Item x : holder.arr) {\n            holder.arr.Remove(i);\n        }\n    }\n}";
+        let issues = lint_code(iter);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert_eq!(found[0].line, 4);
+        assert!(found[0].message.contains("while iterating"));
+    }
+
+    #[test]
+    fn test_array_remove_wrong_arity_not_flagged() {
+        let cases = [
+            "class T {\n    void F() {\n        arr.Remove();\n        arr.Remove(0, x);\n    }\n}",
+            "class T {\n    void F() {\n        foreach (Item x : arr) {\n            arr.Remove();\n            arr.Remove(0, x);\n        }\n    }\n}",
+        ];
+        for code in cases {
+            let issues = lint_code(code);
+            assert!(issues.is_empty(), "code: {}\nissues: {:?}", code, issues);
+        }
+    }
+
+    #[test]
+    fn test_array_remove_inside_two_variable_foreach_flagged() {
+        let code = "class T {\n    void F() {\n        foreach (int k, Item x : arr) {\n            arr.Remove(i);\n        }\n    }\n}";
+        let issues = lint_code(code);
+        let found = array_issues(&issues);
+        assert_eq!(found.len(), 1, "{:?}", issues);
+        assert_eq!(found[0].line, 4);
+        assert!(found[0].message.contains("while iterating"));
     }
 }

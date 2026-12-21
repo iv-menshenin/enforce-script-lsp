@@ -241,11 +241,25 @@ Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine
 (a native engine crash — a nesting trigger, distinct from chain length), ternary (forbidden),
 line break after `.` (forbidden), field/variable shadowing a built-in class name, and
 `ToLower()`/`ToUpper()` used as an operand of `+` (warning: they mutate the string and return
-`int`). Missing-member diagnostics include a derived-class hint when the member exists on a
-subclass (e.g. `Object.IsSetForDeletion()` → `EntityAI`). Duplicate
+`int`), and array-remove order (`array-swap-remove-order`, warning): `recv.Remove(0)` is a
+swap-remove that loses order (suggest `RemoveOrdered(0)`), and `recv.Remove(...)` inside
+`foreach` over `recv` or a `for` loop whose condition references `recv.Count()`/`recv.Size()`
+is reported as removal while iterating (iteration message only — no duplicate head warning).
+Receivers are identifiers/member chains with `this.` normalized (normalization can collide
+when a local shadows the field); non-chain receivers (`GetQueue()`) and `super.arr` are
+skipped. Limitations: `for` only tracks `Count()`/`Size()` calls in the loop condition (a
+cached `n = arr.Count()` is not detected); `while` loops are not tracked (only `Remove(0)`
+head warning). Lint findings expose a stable rule id in `Diagnostic.code` (e.g.
+`array-swap-remove-order`); the same exact id is used by inline suppression. Inline
+suppression: after `lint:allow` a rule list (space/`,`/`;` separated, parsing stops on any
+other char) must contain the exact id `array-swap-remove-order`; it suppresses only this rule
+on the comment's ending line or the line directly below it (`//` comment line; for block
+comments the closing line and the following line).
+Missing-member diagnostics include a derived-class hint when the member exists on a subclass
+(e.g. `Object.IsSetForDeletion()` → `EntityAI`). Duplicate
 variable declarations are reported by the semantic analyzer (Enforce has no block scope, and
 `foreach` loop variables are method-scoped). Each lint finding is a
-`LintIssue { message, line, is_error }`.
+`LintIssue { message, line, is_error, rule }` (stable `rule` id).
 
 Note: **bitwise operators (`&` `|` `~` `<<` `>>`) ARE supported in Enforce** — there is no
 bitwise lint.

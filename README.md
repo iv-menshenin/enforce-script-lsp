@@ -68,7 +68,18 @@ cargo run --release
 - **Lint** (`src/lint.rs`) — long `+` chains, long `||`/`&&` chains, logical operators nested
   in string concatenation, ternary operator, line break after `.`, fields/variables shadowing
   built-in class names, `ToLower()`/`ToUpper()` inside string `+` (they mutate the string and
-  return `int`).
+  return `int`), array `Remove(0)` (swap-remove loses order — use `RemoveOrdered(0)`) and
+  `Remove(i)` while iterating the same array in `foreach`/`for` (use `RemoveOrdered(i)`).
+  Lint findings expose a stable rule id in `Diagnostic.code` (e.g. `array-swap-remove-order`);
+  the same exact id is used by inline `lint:allow` suppression. Inline suppression for
+  `array-swap-remove-order`: a `lint:allow` comment followed by a rule list (space/`,`/`;`
+  separated) containing the exact id `array-swap-remove-order` on the finding line or the
+  line directly below the comment suppresses only this rule; for a block comment the closing
+  line and the following line are covered. Limitations: `for` only tracks
+  `Count()`/`Size()` calls in the loop condition (a cached `n = arr.Count()` is not detected);
+  `while` loops are not tracked (only `Remove(0)` is reported); receivers are limited to
+  identifiers/member chains (`GetQueue()` and `super.arr` are skipped), and normalizing
+  `this.arr` to `arr` can collide when a local shadows the field.
 
 ### LSP features
 

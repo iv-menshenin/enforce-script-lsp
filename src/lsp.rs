@@ -1989,7 +1989,7 @@ fn lint_issue_to_diagnostic(issue: LintIssue) -> Diagnostic {
         } else {
             DiagnosticSeverity::WARNING
         }),
-        code: None,
+        code: Some(NumberOrString::String(issue.rule.to_string())),
         code_description: None,
         source: Some("enforce-script-lsp (lint)".to_string()),
         message: issue.message,
