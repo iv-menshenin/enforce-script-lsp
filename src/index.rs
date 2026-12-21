@@ -287,7 +287,17 @@ impl SymbolIndex {
         let mut directive_scan_skipped_parses = 0usize;
         let mut read_errors = 0usize;
         let mut stats_for_log: Vec<FileStat> = Vec::with_capacity(results.len());
-        let mut dep_data_for_cache: Vec<FileIndexData> = Vec::new();
+        // Incrementally serialize fresh dependency files while merging them, so
+        // a cache miss never holds a second cloned copy of all dependency data.
+        let mut snapshot_builder = if let Some(lookup) = cache_lookup.as_ref()
+            && !lookup.hit
+            && cache_enabled
+            && dep_file_count > 0
+        {
+            Some(cache::DependencySnapshotBuilder::new(lookup, dep_file_count))
+        } else {
+            None
+        };
         for parsed in results {
             let stat = parsed.stat;
             parse_attempts += stat.parse_attempts;
@@ -305,8 +315,10 @@ impl SymbolIndex {
                 read_errors += 1;
             }
             if let Some(data) = parsed.data {
-                if stat.is_dependency && !cache_hit {
-                    dep_data_for_cache.push(data.clone());
+                if stat.is_dependency
+                    && let Some(builder) = snapshot_builder.as_mut()
+                {
+                    builder.add(&data);
                 }
                 index.apply_file_data(data);
             }
@@ -322,16 +334,13 @@ impl SymbolIndex {
         }
         let merge_ms = ms(merge_start);
 
-        // Save the freshly parsed dependency data (after merge, still on the
-        // background build thread). Skipped when cache was hit/disabled or any
-        // dependency file failed to read.
-        if let Some(lookup) = cache_lookup.as_ref()
-            && !lookup.hit
-            && cache_enabled
-            && read_errors == 0
-            && !dep_data_for_cache.is_empty()
+        // Save the freshly parsed dependency snapshot (after merge, still on the
+        // background build thread). Skipped when the cache was hit/disabled or
+        // any dependency file failed to read.
+        if read_errors == 0
+            && let Some(builder) = snapshot_builder
         {
-            cache::save_dependency_snapshot(lookup, &dep_data_for_cache);
+            builder.finish();
         }
 
         let identities_start = Instant::now();

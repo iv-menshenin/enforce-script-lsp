@@ -58,6 +58,32 @@ pub fn rss_mb() -> f64 {
     0.0
 }
 
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+/// Ask the system allocator to return freed heap pages to the OS (glibc only;
+/// no-op elsewhere) and log the RSS before/after. Useful after large drops
+/// (index/workspace rebuilds, environment cache clears) so freed arenas do not
+/// keep the process RSS permanently high.
+pub fn trim_memory(reason: &str) {
+    let before = rss_mb();
+    #[cfg(target_env = "gnu")]
+    {
+        let _ = unsafe { malloc_trim(0) };
+    }
+    let after = rss_mb();
+    event(
+        "memory.trim",
+        serde_json::json!({
+            "reason": reason,
+            "before_mb": before,
+            "after_mb": after,
+        }),
+    );
+}
+
 fn open_log_file() -> Option<(PathBuf, File)> {
     let candidates: Vec<PathBuf> = std::env::var_os("ENFORCE_LSP_LOG_DIR")
         .map(PathBuf::from)

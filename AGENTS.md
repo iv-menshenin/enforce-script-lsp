@@ -190,7 +190,9 @@ environment-relevant declarations per file so body-only edits keep the env cache
 Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params,
 class template params, typedef aliases; no AST `Parameter.default_value`, signature is already
 preformatted; rename-only declaration name spans/local defs are skipped for dependencies
-because rename refuses them). Fingerprint (FNV-1a 64)
+because rename refuses them). On a cache miss `DependencySnapshotBuilder` serializes each
+dependency file while it is merged into the index (no cloned `Vec<FileIndexData>` kept for the
+save). Fingerprint (FNV-1a 64)
 covers format version, `indexDependencyUsages`, workspace root/dependency roots, both profiles'
 `defaultDefines`/`preloadDefines`, all parsed `config.cpp` fields and `(path, size, mtime_ns)`
 of every dependency file. Content-addressed file
@@ -203,12 +205,17 @@ drain pending dirty edits → install index → reanalyze open documents.
 
 **Environment cache** (`Backend::env_cache` / `cached_global_environment`): `GlobalEnvironment`
 is immutable, cached as `Arc` per index generation; key is normalized (`None` unless the index
-has duplicate plain classes and the module owns one; only then module key), LRU limit 16,
+has duplicate plain classes and the module owns one; only then module key), LRU limit 2,
 synchronous single-flight under the cache mutex (lock order env_cache → symbol_index read;
-index mutations only bump `index_generation` after releasing the write lock). Invalidation via
-`index_generation`, bumped on new index/workspace rebuild or when `file_env_signature` changes
-(declaration/class-parent/module changes); body-only edits keep the cache. `SemanticAnalyzer`
-holds `Arc<GlobalEnvironment>` (`set_global_environment_shared`).
+index mutations only bump `index_generation` after releasing the write lock). The cache is
+cleared before a workspace rebuild and when the last open document closes; invalidation also
+via `index_generation`, bumped on new index/workspace rebuild or when `file_env_signature`
+changes (declaration/class-parent/module changes); body-only edits keep the cache.
+`SemanticAnalyzer` holds `Arc<GlobalEnvironment>` (`set_global_environment_shared`).
+**Memory trimming** (`perf_log::trim_memory`): on glibc targets calls `malloc_trim(0)` and logs
+`memory.trim` (before/after RSS) after startup index build, workspace rebuilds (before/after),
+env-changed reindex and when the last document closes — freed arenas are returned to the OS
+instead of keeping RSS high.
 
 **Performance logging** (`src/perf_log.rs`): enabled from `lsp::start_server()` only. Writes
 JSONL per run to `/var/logs/enforce-script-lsp/` (env `ENFORCE_LSP_LOG_DIR` overrides; fallback

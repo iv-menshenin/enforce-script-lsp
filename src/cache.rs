@@ -691,6 +691,16 @@ fn checksum(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+fn finalize_snapshot(body: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 24);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&checksum(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[allow(dead_code)] // used by tests (the index build streams via DependencySnapshotBuilder)
 fn encode_snapshot(fingerprint: &str, files: &[FileIndexData]) -> Vec<u8> {
     let mut body = Writer::new();
     body.str(fingerprint);
@@ -698,13 +708,7 @@ fn encode_snapshot(fingerprint: &str, files: &[FileIndexData]) -> Vec<u8> {
     for f in files {
         body.file_data(f);
     }
-    let body = body.buf;
-    let mut out = Vec::with_capacity(body.len() + 24);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&checksum(&body).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    finalize_snapshot(body.buf)
 }
 
 fn decode_snapshot(bytes: &[u8]) -> Option<(String, Vec<FileIndexData>)> {
@@ -912,20 +916,68 @@ pub fn lookup_dependency_snapshot(
     }
 }
 
-/// Serialize dependency data and write it atomically. Logs `cache.save` /
-/// `cache.save_error` and performs simple count-based eviction in the
-/// workspace cache directory. Returns true on success.
-pub fn save_dependency_snapshot(
-    lookup: &DepCacheLookup,
-    files: &[FileIndexData],
-) -> bool {
-    if files.is_empty() {
-        return false;
+/// Incrementally serializes dependency-index data into the snapshot format
+/// while the index builder consumes freshly parsed dependency files. This
+/// avoids cloning every dependency `FileIndexData` just to save the snapshot
+/// after the merge (large temporary memory saving on cold cache builds).
+pub struct DependencySnapshotBuilder {
+    path: PathBuf,
+    fingerprint: String,
+    body: Writer,
+    expected_files: usize,
+    added_files: usize,
+    encode_ms: f64,
+}
+
+impl DependencySnapshotBuilder {
+    pub fn new(lookup: &DepCacheLookup, expected_files: usize) -> Self {
+        let mut body = Writer::new();
+        body.str(&lookup.fingerprint);
+        body.usize(expected_files);
+        DependencySnapshotBuilder {
+            path: lookup.path.clone(),
+            fingerprint: lookup.fingerprint.clone(),
+            body,
+            expected_files,
+            added_files: 0,
+            encode_ms: 0.0,
+        }
     }
-    let t = Instant::now();
-    let bytes = encode_snapshot(&lookup.fingerprint, files);
-    let serialize_ms = ms(t);
-    let Some(dir) = lookup.path.parent() else {
+
+    /// Serialize one dependency file into the in-progress snapshot.
+    pub fn add(&mut self, data: &FileIndexData) {
+        let t = Instant::now();
+        self.body.file_data(data);
+        self.encode_ms += ms(t);
+        self.added_files += 1;
+    }
+
+    /// Finish and atomically write the snapshot. Refuses to save if the number
+    /// of added files does not match the header count (e.g. a read error).
+    pub fn finish(self) -> bool {
+        if self.added_files != self.expected_files {
+            return false;
+        }
+        let bytes = finalize_snapshot(self.body.buf);
+        write_snapshot_bytes(
+            &self.path,
+            &self.fingerprint,
+            self.expected_files,
+            &bytes,
+            self.encode_ms,
+        )
+    }
+}
+
+/// Atomically write encoded snapshot bytes and log `cache.save`/`cache.save_error`.
+fn write_snapshot_bytes(
+    path: &Path,
+    fingerprint: &str,
+    files: usize,
+    bytes: &[u8],
+    serialize_ms: f64,
+) -> bool {
+    let Some(dir) = path.parent() else {
         return false;
     };
     if let Err(e) = std::fs::create_dir_all(dir) {
@@ -944,7 +996,7 @@ pub fn save_dependency_snapshot(
             .as_millis()
     ));
     let t = Instant::now();
-    let write_res = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &lookup.path));
+    let write_res = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
     let write_ms = ms(t);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
@@ -953,7 +1005,7 @@ pub fn save_dependency_snapshot(
             serde_json::json!({
                 "stage": "write",
                 "error": e.kind().to_string(),
-                "path": lookup.path.display().to_string(),
+                "path": path.display().to_string(),
             }),
         );
         return false;
@@ -961,10 +1013,10 @@ pub fn save_dependency_snapshot(
     event(
         "cache.save",
         serde_json::json!({
-            "path": lookup.path.display().to_string(),
-            "fingerprint": lookup.fingerprint,
+            "path": path.display().to_string(),
+            "fingerprint": fingerprint,
             "format_version": FORMAT_VERSION,
-            "files": files.len(),
+            "files": files,
             "bytes": bytes.len(),
             "serialize_ms": serialize_ms,
             "write_ms": write_ms,
@@ -1145,5 +1197,58 @@ mod tests {
         assert!(decode_snapshot(&bytes).is_none());
         // Truncated.
         assert!(decode_snapshot(&bytes[..10]).is_none());
+    }
+
+    #[test]
+    fn streaming_builder_writes_snapshot_in_same_format() {
+        let path = std::env::temp_dir().join(format!(
+            "enf-lsp-builder-{}-{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let lookup = DepCacheLookup {
+            path: path.clone(),
+            fingerprint: "fp-stream".to_string(),
+            fingerprint_ms: 0.0,
+            hit: false,
+            files: Vec::new(),
+            load_ms: 0.0,
+            bytes: 0,
+        };
+        let mut builder = DependencySnapshotBuilder::new(&lookup, 1);
+        builder.add(&sample_data());
+        assert!(builder.finish());
+        let bytes = std::fs::read(&path).expect("snapshot written");
+        let (fp, files) = decode_snapshot(&bytes).expect("decode");
+        assert_eq!(fp, "fp-stream");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].uri, "file:///dep/Foo.c");
+        assert_eq!(files[0].symbols.len(), 2);
+        let _ = std::fs::remove_file(&path);
+
+        // Count mismatch (e.g. read error) refuses to save.
+        let missing = std::env::temp_dir().join(format!(
+            "enf-lsp-builder-miss-{}-{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let lookup2 = DepCacheLookup {
+            path: missing.clone(),
+            fingerprint: "fp".to_string(),
+            fingerprint_ms: 0.0,
+            hit: false,
+            files: Vec::new(),
+            load_ms: 0.0,
+            bytes: 0,
+        };
+        let builder2 = DependencySnapshotBuilder::new(&lookup2, 2);
+        assert!(!builder2.finish());
+        assert!(!missing.exists());
     }
 }

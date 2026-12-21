@@ -130,7 +130,8 @@ cargo run --release
 - **Cross-file symbol index** — compiled `.c` files plus dependency roots; signatures are
   extracted from the parser AST and written to a persistent dependency snapshot cache
   (`src/cache.rs`, format v5, checksum/fingerprint validation, atomic writes, eviction; project
-  files parsed fresh).
+  files parsed fresh). On a cache miss dependency files are serialized into the snapshot
+  incrementally while merging, without holding a second cloned copy of the dependency data.
 - **Workspace layout/styles index** — collects `.layout` files (with widget names/positions
   and template references) and `.styles` declarations (names + source locations) from the
   workspace and dependency roots, including the `gui`/`gui/looknfeel` siblings of script roots;
@@ -304,8 +305,8 @@ per-document analysis (`env_ms`, `env_cache_hit`, `semantic_ms`, `lint_ms`), deb
 re-index, profile switch and `config.cpp` rebuilds. Cache events: `cache.lookup`,
 `cache.hit`, `cache.miss` (with reason), `cache.save`, `cache.evict`, `cache.disabled`
 (with `format_version`/fingerprint); env cache: `env.build`, `env.hit`, `env.cache_clear`,
-`env.invalidate`; `did.open`/`did.change`; `generation.bump` (old/new generation + reason for
-workspace/index); interactive `request` latency (`hover`, `goto_definition`, `references`,
+`env.invalidate`; `memory.trim` (allocator RSS before/after); `did.open`/`did.change`;
+`generation.bump` (old/new generation + reason for workspace/index); interactive `request` latency (`hover`, `goto_definition`, `references`,
 `completion`, …) with index/doc state snapshot and hover trace (`line`/`character`/`result`/
 `branch`/`reason`/`symbol`/`resolved_type`, `line_text` on miss); `startup.ready` includes
 `index_generation`, workspace generation, `env_builds`, `env_hits`, `pending_edits`, `rss_mb`;

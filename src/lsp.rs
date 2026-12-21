@@ -13,7 +13,7 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 use crate::lexer::Lexer;
 use crate::index::{IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole};
 use crate::lint::{lint, LintConfig, LintIssue};
-use crate::perf_log::{event, ms};
+use crate::perf_log::{event, ms, trim_memory};
 use crate::parser::{
     format_parameters, type_ref_base_name, type_ref_display, Class, Declaration, Expression,
     Parameter, Parser, Program, Span, Statement, TypeRef,
@@ -253,7 +253,7 @@ fn defines_fingerprint(defines: &HashSet<String>) -> String {
     format!("{:016x}", hash)
 }
 
-const ENV_CACHE_LIMIT: usize = 16;
+const ENV_CACHE_LIMIT: usize = 2;
 
 struct EnvCacheState {
     generation: u64,
@@ -275,6 +275,27 @@ impl Default for EnvCacheState {
             hits: 0,
         }
     }
+}
+
+/// Drop every cached `GlobalEnvironment` variant (keeps the generation so the
+/// next analysis rebuilds the needed variant on demand). Logs when entries
+/// were actually released.
+fn clear_env_cache(env_cache: &Arc<Mutex<EnvCacheState>>, reason: &str) -> usize {
+    let mut state = env_cache.lock().unwrap();
+    let cleared = state.entries.len();
+    if cleared > 0 {
+        state.entries.clear();
+        state.conflicting_modules = None;
+        event(
+            "env.cache_clear",
+            serde_json::json!({
+                "reason": reason,
+                "entries_cleared": cleared,
+                "generation": state.generation,
+            }),
+        );
+    }
+    cleared
 }
 
 /// Return the cached `GlobalEnvironment` for the document (preferred-module
@@ -662,6 +683,11 @@ impl Backend {
                 return;
             };
             let overrides = collect_config_overrides(&documents);
+            // Release cached environments before building the new index: they
+            // belong to the old index generation and would otherwise stay alive
+            // together with both the old and the new symbol index.
+            clear_env_cache(&env_cache, "workspace_rebuild");
+            trim_memory("workspace_rebuild_before_build");
             let t = Instant::now();
             let built = tokio::task::spawn_blocking(move || {
                 build_workspace_and_index(&launch_cfg, &overrides, None)
@@ -713,6 +739,9 @@ impl Backend {
                 )
                 .await;
             }
+            // The old index and its environments are dropped now; return freed
+            // allocator arenas before logging the steady-state RSS.
+            trim_memory("workspace_rebuild");
             event(
                 "ws.rebuild",
                 serde_json::json!({
@@ -903,6 +932,9 @@ impl Backend {
                     &document_generation,
                 )
                 .await;
+            }
+            if env_changed {
+                trim_memory("reindex_env_changed");
             }
             event(
                 "reindex",
@@ -4477,6 +4509,7 @@ impl LanguageServer for Backend {
             let state = self.env_cache.lock().unwrap();
             (state.builds, state.hits)
         };
+        trim_memory("startup_ready");
         event(
             "startup.ready",
             serde_json::json!({
@@ -4564,6 +4597,11 @@ impl LanguageServer for Backend {
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri.to_string();
         self.documents.remove(&uri);
+        // No open documents left: drop cached GlobalEnvironments and return
+        // freed heap pages instead of keeping them for the whole idle period.
+        if self.documents.is_empty() && clear_env_cache(&self.env_cache, "no_open_documents") > 0 {
+            trim_memory("no_open_documents");
+        }
         if is_layout_uri(&uri) || is_config_cpp_uri(&uri) {
             return;
         }
