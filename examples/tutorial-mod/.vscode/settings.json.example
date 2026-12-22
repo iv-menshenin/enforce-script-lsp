@@ -1,0 +1,16 @@
+{
+  "enforceScriptLsp.serverPath": "/absolute/path/to/enforce-script-lsp",
+  "enforceScriptLsp.dependencyRoots": [
+    "/absolute/path/to/enforce-script-lsp/examples/tutorial-deps"
+  ],
+  "enforceScriptLsp.defaultDefines": ["FEATURE_NETWORK_RECONCILIATION"],
+  "enforceScriptLsp.serverDefines": ["SERVER"],
+  "enforceScriptLsp.clientDefines": [],
+  "enforceScriptLsp.activeProfile": "client",
+  "enforceScriptLsp.lintMaxConcat": 15,
+  "enforceScriptLsp.lintMaxLogical": 15,
+  "enforceScriptLsp.indexDependencyUsages": false,
+  "enforceScriptLsp.cacheEnabled": true,
+  "enforceScriptLsp.nonModdableClasses": [],
+  "enforceScriptLsp.unknownTypeSeverity": "warning"
+}

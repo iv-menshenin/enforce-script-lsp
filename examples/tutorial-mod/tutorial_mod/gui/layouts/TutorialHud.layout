@@ -1,0 +1,23 @@
+FrameWidgetClass TutorialRoot {
+	size 1 1
+	hexactsize 0
+	vexactsize 0
+	style "TutorialPanelStyle"
+	{
+		TextWidgetClass Title {
+			size 1 30
+			hexactsize 0
+			vexactsize 1
+			text "Tutorial"
+		}
+		PanelWidgetClass Panel {
+			size 1 1
+			hexactsize 0
+			vexactsize 0
+			scriptclass "TutorialHudHandler"
+			ScriptParamsClass {
+				m_Counter 3
+			}
+		}
+	}
+}

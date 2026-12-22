@@ -17,13 +17,16 @@ cargo test
 cargo run --release
 ```
 
+New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
+`examples/tutorial-mod` project.
+
 ## 📚 Documentation
 
-- **[Tutorial](TUTORIAL.md)** - Comprehensive guide to using and extending the LSP
-- **[Contributing](CONTRIBUTING.md)** - Guidelines for contributors
+- **[Tutorial](TUTORIAL.md)** - Step-by-step setup with `examples/tutorial-mod`, editor recipes (VS Code/Cursor, Neovim, Sublime Text, Helix, Vim), configuration reference and troubleshooting
+- **[Contributing](CONTRIBUTING.md)** - How to report issues and contribute changes
 - **[Syntax Reference](ENFORCE-SCRIPT-SYNTAX.md)** - Complete Enforce Script language specification
-- **[Implementation Details](IMPLEMENTATION.md)** - Architecture and design decisions
-- **[Developer Guide](AGENTS.md)** - Guide for AI agents and developers
+- **[Implementation Details](IMPLEMENTATION.md)** - Architecture overview, data flow and extension points
+- **[Developer Guide](AGENTS.md)** - Exhaustive developer/agent reference (modules, checks, conventions)
 
 ## Features
 
@@ -226,16 +229,39 @@ The compiled binary will be available at `target/release/enforce-script-lsp` (or
 
 The LSP server communicates over stdin/stdout following the Language Server Protocol specification.
 
-### VS Code Integration
+### VS Code / Cursor
 
-To use with VS Code, you'll need to create or update a VS Code extension that uses this LSP server. Example configuration:
+A local extension is included in `editor/vscode/` (language `enforcescript`, `.c` and
+`.layout` file associations, `enforceScriptLsp.*` settings, `Set Defines Profile`
+command):
 
-```json
-{
-  "command": "path/to/enforce-script-lsp",
-  "args": []
-}
+```bash
+code --install-extension editor/vscode/enforce-script-lsp-local-0.1.0.vsix
+# or: cursor --install-extension editor/vscode/enforce-script-lsp-local-0.1.0.vsix
 ```
+
+Then set at least `enforceScriptLsp.serverPath` (absolute path to the binary) and
+`enforceScriptLsp.dependencyRoots` in `.vscode/settings.json`. See
+[TUTORIAL.md](TUTORIAL.md) for the full settings reference and editor recipes for
+Neovim, Sublime Text, Helix and Vim.
+
+### CLI (`tools/lsp_query.py`)
+
+The repository ships a headless LSP client for diagnostics, hover/goto/references,
+symbols, completion, inlay hints, code actions and rename (dry-run by default). It
+reads `<root>/.vscode/settings.json` and `ENF_LSP_BIN` (default
+`/opt/enf-lsp/enforce-script-lsp`):
+
+```bash
+export ENF_LSP_BIN="$PWD/target/release/enforce-script-lsp"
+python3 tools/lsp_query.py --root examples/tutorial-mod \
+  diagnostics examples/tutorial-mod/tutorial_mod/Scripts/4_World/TutorialBroken.c
+python3 tools/lsp_query.py --root examples/tutorial-mod hover \
+  examples/tutorial-mod/tutorial_mod/Scripts/4_World/TutorialMod.c 76 12
+```
+
+See [TUTORIAL.md](TUTORIAL.md) for commands and expected results on the bundled
+`examples/tutorial-mod` fixture.
 
 ### OpenCode
 
@@ -246,7 +272,7 @@ In `opencode.jsonc`:
   "lsp": {
     "enforce-script": {
       "command": ["/path/to/enforce-script-lsp"],
-      "extensions": [".c"],
+      "extensions": [".c", ".layout"],
       "initialization": {
         "dependencyRoots": [
           "/path/to/DayZ/scripts",

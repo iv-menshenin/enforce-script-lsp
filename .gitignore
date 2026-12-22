@@ -2,3 +2,4 @@
 node_modules/
 
 __pycache__/
+/examples/tutorial-mod/.vscode/settings.json

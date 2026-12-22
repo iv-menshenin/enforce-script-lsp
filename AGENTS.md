@@ -12,7 +12,14 @@ enforce-script-lsp/
 ├── Cargo.toml              # Rust package manifest with dependencies
 ├── AGENTS.md               # This file - developer guide for AI agents
 ├── ENFORCE-SCRIPT-SYNTAX.md # Complete Enforce Script language specification
+├── TUTORIAL.md             # User tutorial: fixtures, editor recipes, config, troubleshooting
+├── CONTRIBUTING.md         # General contributor guide
+├── IMPLEMENTATION.md       # Short architecture overview and extension points
 ├── README.md               # User-facing documentation with quick start
+├── docs/                   # Research notes and calibration matrices (docs/research/)
+├── examples/tutorial-mod/  # Bundled tutorial fixture (+ examples/tutorial-deps/)
+├── editor/vscode/          # Local VS Code/Cursor extension (settings → initializationOptions)
+├── tools/                  # lsp_query.py (headless LSP CLI), perf_report.py
 └── src/
     ├── main.rs            # Entry point (~15 lines)
     ├── lexer.rs           # Tokenizer + preprocessor (#ifdef/#ifndef/#else/#endif)
