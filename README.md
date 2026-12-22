@@ -37,6 +37,8 @@ cargo run --release
   - nested generics (`map<string, ref array<int>>`), `[attr]` registration attributes,
     primitive types as objects/values (`string.Empty`, `!= int`), generic base classes,
     C-style and class casts, `.!`, compound assignments, `default` soft keyword;
+  - C-style array suffixes (`float arr[4]`, `out vector mat[3]`) wrap the declared type in
+    `TypeRef::Array`;
   - vanilla syntax tolerance (statements before first `switch` case, extra `;` in `for`,
     missing semicolons reported as warnings);
   - spans for declarations/names/types/expressions (used by navigation, hover, rename,
@@ -47,6 +49,22 @@ cargo run --release
     members, implicit `Class` root and derived-class cast hints.
   - Conservative type checking for initializers/assignments, call arguments and `return`
     (`Incompatible type` / `Incompatible parameter` / `Incompatible return type`).
+  - **Operator/type rules calibrated against DayZServer 1.30** (full matrix:
+    `docs/research/operator-matrix-2026-12-22/README.md`): `%` accepts only `int`/`bool`
+    operands, is rejected with `float` operand or in a `float` context (`Math.ModFloat(x, y)`
+    hint), and `%=`/unary `+` are syntax errors; `& | ^ << >>` require `int`/`bool` operands
+    and `int`/`bool`/`vector` contexts (`float` → `Unknown operator`); comparisons and
+    `&&`/`||` accept any operand types in `int`/`float`/`bool` contexts (`vector`/`string`
+    contexts → `Can't condition to non numeric type`); `+ - * /` treat `bool` as numeric,
+    `vector ± vector` → `IBV`, `vector * vector` → `IFBV`, `vector * float`/`int` literal →
+    `IBV` (`vector * int` variable is an error), `string + X` → `VS`; `~` is rejected in
+    `float`/`vector`/`string` contexts; `-string` → `Bad type`; scalar `vector` component
+    `v[i]` is `float` and valid only in a `float` context, compound/`++`/`--` on `v[i]` are
+    rejected, constant index `< 0`/`>= 3` is out of range, and C arrays of vectors
+    (`vector arr[4]`) are not mistaken for a scalar `vector`; compound `op=` is validated
+    (including engine ICE `enf_scriptcompiler.cpp:11363` for `float` bitwise compound and
+    `vector`/`string` `*= /= &= |= ^= <<= >>=`) on simple lvalues (`Identifier`/`MemberAccess`);
+    unknown/non-primitive/unindexed types stay silent.
   - `out`/`inout` lvalue checking and argument compatibility; `out`/`inout` into an `auto`
     variable infers its type from the parameter.
   - `auto` local/field inference from initializers.
@@ -158,8 +176,11 @@ cargo run --release
 
 - **Type checking is conservative**: unknown/unindexed types, generic template parameters in
   non-instantiated contexts, overloaded callables and `void` native parameters skip strict
-  checking; generic typedef aliases of containers are not unwrapped for LSP hover/completion
-  type resolution; `Bad type` is not diagnosed separately.
+  checking; operator/context rules follow the DayZServer 1.30 calibration matrix
+  (`docs/research/operator-matrix-2026-12-22/README.md`) — uncalibrated edge cases (e.g.
+  compound assignments on `array`/`map` elements, casts around `%`/`~`, nested `%` inside
+  larger expressions) stay silent; generic typedef aliases of containers are not unwrapped
+  for LSP hover/completion type resolution; `Bad type` is not diagnosed separately.
 - **`#ifdef` profiles**: only `client`/`server` profiles are supported; arbitrary define sets
   require CLI/settings overrides; `script_*.log` parsing for auto-defined macros is not
   implemented.

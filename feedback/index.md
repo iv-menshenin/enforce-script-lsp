@@ -4,7 +4,7 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **26 файлов фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **28 файлов фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
@@ -21,8 +21,11 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 в dependency root не собираются — `#ifdef`-ветка молча не проверяется), затем
 `classto-out-param-type-false-positive` (2026-12-20, ложный ERROR на `Class.CastTo` с
 `out Class`), затем `array-remove-swap-order-not-flagged` (2026-12-21, `array.Remove(0)` —
-swap-remove теряет порядок; добавлен lint).
-Все 26 файлов учтены в таблице ниже.
+swap-remove теряет порядок; добавлен lint), затем `percent-float-assignment-not-flagged`
+(2026-12-22, `%` в float-контексте — движковый `Unknown operator '%'`, диагностируется
+калибровкой), затем `operator-type-matrix-calibration` (2026-12-22, калибровка операторов
+Enforce: матрица `оператор × типы × контекст` на изолированном сервере).
+Все 28 файлов учтены в таблице ниже.
 
 > **Не баги инструмента (учтено в скиллах/доках):** `document-symbols`/`diagnostics` строго по
 > активному профилю (`#ifdef SERVER` без `--profile server` → пустой outline — это неверный
@@ -60,6 +63,8 @@ swap-remove теряет порядок; добавлен lint).
 - [2026-12-20-nested-dependency-defines-not-collected.md](2026-12-20-nested-dependency-defines-not-collected.md)
 - [2026-12-20-classto-out-param-type-false-positive.md](2026-12-20-classto-out-param-type-false-positive.md)
 - [2026-12-21-array-remove-swap-order-not-flagged.md](2026-12-21-array-remove-swap-order-not-flagged.md)
+- [2026-12-22-percent-float-assignment-not-flagged.md](2026-12-22-percent-float-assignment-not-flagged.md)
+- [2026-12-22-operator-type-matrix-calibration.md](2026-12-22-operator-type-matrix-calibration.md)
 
 ---
 
@@ -115,6 +120,8 @@ swap-remove теряет порядок; добавлен lint).
 | [classto-out-param-type-false-positive](2026-12-20-classto-out-param-type-false-positive.md) | ✅ Исправлено | `Class.CastTo(eAIBase ai, Object obj)` (`DM_BanditCampManager.c:582`, server) → ложный ERROR `Incompatible parameter 'to' (expected 'Class', got 'eAIBase')`. Причина — регрессия из `d02d325`: для `out` проверялась обратная совместимость (`var` принимает `param`), из-за чего `out Class to` с наследником `eAIBase` отклонялся. | `src/semantic.rs`: для `out`/`inout` восстановлено обычное направление `types_compatible(param, actual)` (как у обычных аргументов): `out Class` принимает любой наследник `Class`, `Class.CastTo(var, obj)` валиден; несовместимые `out int`/`out Player` по-прежнему ловятся. Unit-тест `test_class_castto_out_param_accepts_subtype_and_invalid_out_rejected`; проверено на `DM_BanditCampManager.c:582` (server) — 0 errors. |
 | [nested-dependency-defines-not-collected](2026-12-20-nested-dependency-defines-not-collected.md) | ✅ Исправлено | Причина: dependency `config.cpp` (`DayZExpansion/Hardline/Scripts/config.cpp`) парсился, но его `defines[]` применялись только по nearest-config от файла; `defines_for` не включал defines dependency-модулей глобально. | `src/workspace.rs`: `Workspace.dependency_defines` (union `defines[]` всех dependency-root конфигов) добавляется в `defines_for` для всех файлов, сохраняется в `derive_with_default_defines`; unit-тест `test_nested_dependency_config_defines_are_collected`. E2E: `tR_Custom/DM_OSD_QuestModule_Server.c --profile server` без `--define` теперь совпадает с прогоном с `--define EXPANSIONMODHARDLINE` (Hardline-ветка активна; 0 errors/0 warnings после также исправления дублей). |
 | [array-remove-swap-order-not-flagged](2026-12-21-array-remove-swap-order-not-flagged.md) | ✅ Исправлено | `array.Remove(index)` в Enforce — swap-remove (последний элемент встаёт на место удалённого): `m_ToastQueue.Remove(0)` в FIFO-очереди перемешивал тосты, LSP молчал. | `src/lint.rs`: warning `array-swap-remove-order` (id правила в `Diagnostic.code`): `recv.Remove(0)` → подсказка `RemoveOrdered(0)`; `recv.Remove(i)` внутри `foreach` по тому же массиву или `for` с `recv.Count()`/`recv.Size()` в условии → «while iterating» (без дубля head); `RemoveOrdered` не флагуется; inline-подавление `// lint:allow array-swap-remove-order` (строка комментария/следующая; список правил с точным id; для блочного комментария — закрывающая строка). +22 unit-теста (301 passed, 0 failed). E2E на pre-fix `HEAD~1`: `OSD_QuestToastTracker.c:70`, `OSD_QuestModule.c` client 6202/6212/6222 + server 2056, `ColdZeroHitBridge.c:43` (client, файл под `#ifndef SERVER`) → warning с `code="array-swap-remove-order"`; текущий HEAD (с `RemoveOrdered`) — 0 warnings. Ограничения: `for` — только `Count()`/`Size()` в условии (кэш `n = arr.Count()` не ловится); `while` не отслеживается (кроме `Remove(0)`); receivers только identifier/member-chain (`GetQueue()`, `super.arr` пропускаются). |
+| [percent-float-assignment-not-flagged](2026-12-22-percent-float-assignment-not-flagged.md) | ✅ Исправлено | `float phase; phase = botId % 60;` — `%` в float-контексте; LSP давал 0 warnings, компилятор DayZ — `Unknown operator '%'` (краш сервера). | `src/semantic.rs`: `%` валиден только для `int`/`bool`-операндов; float-операнд → `Unknown operator '%'` (+ `Math.ModFloat`), float-контекст (инициализатор/присваивание/`return`/аргумент) → `Unknown operator '%': engine compiler rejects '%' in float context` (+ `Math.ModFloat`), `%` в `vector`-контексте OK (`Z`), `%=` — parse error. Смежные правила W2–W5 (`vector[i]`, ICE compound, унарные, матрица контекстов) и фикс `vector arr[N]` в `parser.rs`. Unit-тесты: 360 passed, 0 failed, 1 ignored. E2E: pre-fix `HearthsideIndoorHeating.c:396` (server) → ERROR с подсказкой; old-vs-new по 383 `.c` `dayz-devaliada`: 0 новых diagnostics (client 63→63, server 65→65). Бинарник `/opt/enf-lsp/enforce-script-lsp` sha256 `183f6d27…`. |
+| [operator-type-matrix-calibration](2026-12-22-operator-type-matrix-calibration.md) | ✅ Калибровка + W1–W6 внедрены | Не баг, а исследование: 2262 кейса + W5 mini-calibration 780 кейсов (KNOWN-GOOD контексты, `=`/init, `v[0]`); 4 изолированных воркера, валидация одиночными прогонами (244 + 188, 0 расхождений по kind/тексту; 2 UB `~`-значения). | Полные таблицы: `docs/research/operator-matrix-2026-12-22/{README,summary,w5-contexts-summary,validation_summary,w5-contexts-validation}.md`; `docs/research/operator-usage.md`. В LSP внесены W1–W6 (см. `src/semantic.rs`/`parser.rs`, README/AGENTS): `%`-float, `vector[i]`, ICE compound, унарные, выравнивание type-checker по матрицам, `vector arr[N]`; E2E 0 новых diagnostics; деплой sha256 `183f6d27…`. |
 
 ---
 

@@ -63,6 +63,9 @@ enforce-script-lsp/
     (`Statement::Switch.pre_case_statements`) and extra `;` before `)` in `for (...; ...;;)`
   - Variable declarations with type inference (`auto`)
   - Template types (array<T>, map<K,V>), including nested generics (`map<string, ref array<int>>`)
+  - C-style array suffixes (`float arr[4]`, `out vector mat[3]`, `const string X[1]`) wrap the
+    declared type in `TypeRef::Array(inner, size)` (`consume_array_brackets`), so semantic
+    checks can distinguish arrays from scalar `vector`/`float`.
   - `[attr]` registration attributes, `(ClassName)expr`/`(Type){...}` casts, `.!` negated
     member access, compound assignment (`^=`), and the `default` soft keyword.
   - Tolerates incomplete code while the editor awaits completion: an incomplete member access
@@ -93,6 +96,38 @@ enforce-script-lsp/
     (`Incompatible parameter`, `Incompatible type`, `Incompatible return type`); `void` native
     parameters act as a wildcard; unknown/unindexed types, non-instantiated template parameters
     and overloaded callables are skipped
+  - Operator/type/context rules calibrated against DayZServer 1.30 (matrix:
+    `docs/research/operator-matrix-2026-12-22/README.md`, mini-calibration K1–K3:
+    `w5-contexts-summary.md`):
+    - operand validation (`binary_operand_info` / `binary_operand_error_message` in
+      `analyze_expression`): `%` only `int`/`bool`; `& | ^ << >>` only `int`/`bool`; comparisons
+      only `{int,float,bool}` / vector-vector / string-string; `+ - * /` per matrix (`bool` as
+      numeric, `vector ± vector`, `vector * vector`, `vector * float`, `vector * intLiteral`
+      — an int **variable** with `vector *` is an error — `string + X`; `&&`/`||` any types);
+    - context rules (`expression_context_outcome` + `context_allows_generic` at all 5 context
+      sites: field/local initializer, `=`, `return`, call argument): `%` float context,
+      numeric/bool arithmetic `IFBV`, `string+X` `VS`, `vector ± vector` `IBV` (`VectorLiteral`
+      operand only `V`), `vector * vector` `IFBV`, `vector * float/intLiteral` `IBV`, bitwise
+      `IBV` (`float` → `Unknown operator`), bool-result expressions (`comparisons`, `&&/||`,
+      `!`) `IFB` (`vector`/`string` → `Can't condition to non numeric type`), scalar vector
+      component `v[i]` only `float` context, `~` illegal in `float`/`vector`/`string` contexts
+      (any primitive operand, `int`/`bool` contexts OK), `-string` → `Bad type`; unknown /
+      non-primitive types stay silent; specific operand errors suppress duplicate context errors;
+    - compound assignments (`compound_assignment_error`, only simple `Identifier`/`MemberAccess`
+      lvalues; `array`/`map` index LHS skipped, scalar vector index handled by W2 checks):
+      `float` LHS with `&= |= ^= <<= >>=` and `vector`/`string` LHS with `*= /= &= |= ^= <<= >>=`
+      → `Engine Internal compiler error ... enf_scriptcompiler.cpp:11363`; bad RHS →
+      `Incompatible type in compound assignment`; `vector +=/-= vector`, `string += string` OK;
+      `int`/`bool` LHS bitwise-compound accepts float/bool RHS;
+    - scalar vector components (`expr_type_ref(Index)` for scalar `vector` → `float`; `TypeRef::Array`
+      and `array`/`set`/`map` templates are matched first; `rule_type_name` maps `TypeRef::Array`
+      to `"array"` so `vector arr[4]` is not a scalar vector): compound/`++`/`--` on `v[i]` →
+      `not supported with array accessor []` / `not supported on temporary values`, constant
+      index `< 0`/`>= 3` → `Subscript out of range`, dynamic index left silent;
+    - `%=` and unary `+` are parser errors (not in lexer/parser); message texts live in helper
+      functions (`percent_*_msg`, `bitwise_*_msg`, `compound_*_msg`, etc.);
+    - unit-test helper `analyze_errors` asserts `parser.get_errors().is_empty()` (no vacuous
+      syntax-error tests).
   - `out`/`inout` arguments must be assignable lvalues (`Identifier`/`MemberAccess`/`Index`,
     plus `this`/`null` accepted by Enforce); `out`/`inout` compatibility uses the same
     direction as regular arguments (`out Class to` accepts any class-derived lvalue, so

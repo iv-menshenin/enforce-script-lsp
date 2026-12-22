@@ -411,8 +411,182 @@ struct CallableInfo {
     parameters: Vec<Parameter>,
 }
 
+enum ContextOutcome {
+    Ok,
+    Error(String),
+    Generic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryOperandErrorKind {
+    PercentFloatOperand,
+    PercentNonIntBool,
+    BitwiseNonIntBool,
+    Comparison,
+    Operands,
+}
+
+struct BinaryOperandInfo {
+    left: Option<String>,
+    right: Option<String>,
+    error: Option<BinaryOperandErrorKind>,
+}
+
+fn percent_float_operand_msg(line: usize) -> String {
+    format!(
+        "Unknown operator '%': '%' does not support float operands; use Math.ModFloat(x, y) at line {}",
+        line
+    )
+}
+
+fn percent_float_context_msg(line: usize) -> String {
+    format!(
+        "Unknown operator '%': engine compiler rejects '%' in float context. Use Math.ModFloat(x, y) at line {}",
+        line
+    )
+}
+
+fn percent_non_int_bool_msg(line: usize) -> String {
+    format!(
+        "Unknown operator '%': '%' is only supported for int/bool operands at line {}",
+        line
+    )
+}
+
+fn bitwise_operand_msg(operator: &str, line: usize) -> String {
+    format!(
+        "Unknown operator '{}': only int/bool operands are supported at line {}",
+        operator, line
+    )
+}
+
+fn bitwise_float_context_msg(operator: &str, line: usize) -> String {
+    format!(
+        "Unknown operator '{}': engine compiler rejects '{}' in float context at line {}",
+        operator, operator, line
+    )
+}
+
+fn incompatible_comparison_msg(
+    operator: &str,
+    lhs: &str,
+    rhs: &str,
+    line: usize,
+) -> String {
+    format!(
+        "Incompatible comparison: '{}' is not supported between '{}' and '{}' at line {}",
+        operator, lhs, rhs, line
+    )
+}
+
+fn incompatible_operands_msg(operator: &str, lhs: &str, rhs: &str, line: usize) -> String {
+    format!(
+        "Incompatible operands for '{}': '{}' and '{}' at line {}",
+        operator, lhs, rhs, line
+    )
+}
+
+fn condition_non_numeric_msg(line: usize) -> String {
+    format!("Can't condition to non numeric type at line {}", line)
+}
+
+fn vector_component_context_msg(line: usize) -> String {
+    format!(
+        "Incompatible parameter: vector component can only be used in a 'float' context at line {}",
+        line
+    )
+}
+
+fn compound_ice_msg(operator: &str, lhs: &str, line: usize) -> String {
+    format!(
+        "Engine Internal compiler error on '{}': '{}' LHS is not supported (enf_scriptcompiler.cpp:11363) at line {}",
+        operator, lhs, line
+    )
+}
+
+fn compound_incompatible_msg(
+    operator: &str,
+    lhs: &str,
+    rhs: &str,
+    line: usize,
+) -> String {
+    format!(
+        "Incompatible type in compound assignment '{}': '{}' {} '{}' at line {}",
+        operator, lhs, operator, rhs, line
+    )
+}
+
+fn binary_operand_error_message(
+    operator: &str,
+    line: usize,
+    info: &BinaryOperandInfo,
+) -> Option<String> {
+    let kind = info.error?;
+    let lhs = info.left.as_deref().unwrap_or("?");
+    let rhs = info.right.as_deref().unwrap_or("?");
+    Some(match kind {
+        BinaryOperandErrorKind::PercentFloatOperand => percent_float_operand_msg(line),
+        BinaryOperandErrorKind::PercentNonIntBool => percent_non_int_bool_msg(line),
+        BinaryOperandErrorKind::BitwiseNonIntBool => bitwise_operand_msg(operator, line),
+        BinaryOperandErrorKind::Comparison => {
+            incompatible_comparison_msg(operator, lhs, rhs, line)
+        }
+        BinaryOperandErrorKind::Operands => {
+            incompatible_operands_msg(operator, lhs, rhs, line)
+        }
+    })
+}
+
+fn boolean_context_outcome(expected_base: &str, line: usize) -> ContextOutcome {
+    match expected_base {
+        "int" | "float" | "bool" => ContextOutcome::Ok,
+        "vector" | "string" => {
+            ContextOutcome::Error(condition_non_numeric_msg(line))
+        }
+        _ => ContextOutcome::Generic,
+    }
+}
+
 fn is_numeric_type(name: Option<&str>) -> bool {
-    matches!(name, Some("int") | Some("float"))
+    matches!(name, Some("int") | Some("float") | Some("bool"))
+}
+
+fn is_int_bool_type(name: &str) -> bool {
+    matches!(name, "int" | "bool")
+}
+
+fn is_operator_primitive_type(name: &str) -> bool {
+    matches!(name, "int" | "float" | "bool" | "vector" | "string")
+}
+
+fn is_primitive_type_name(name: &str) -> bool {
+    is_operator_primitive_type(name) || name == "void"
+}
+
+fn is_compound_assignment_operator(operator: &str) -> bool {
+    matches!(
+        operator,
+        "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+    )
+}
+
+fn is_bitwise_compound_assignment_operator(operator: &str) -> bool {
+    matches!(operator, "&=" | "|=" | "^=" | "<<=" | ">>=")
+}
+
+/// Constant integer index value, including a negative literal parsed as unary
+/// minus (`-1` → `Unary("-", IntLiteral(1))`).
+fn constant_int_value(expr: &Expression) -> Option<i64> {
+    match expr {
+        Expression::IntLiteral(value, _) => Some(*value),
+        Expression::Unary {
+            operator, operand, ..
+        } if operator == "-" => match operand.as_ref() {
+            Expression::IntLiteral(value, _) => Some(-*value),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Recursively substitute template parameters in a `TypeRef` using `map`
@@ -815,17 +989,24 @@ impl SemanticAnalyzer {
 
             // Analyze field initializer if present
             if let Some(init) = &field.initializer {
-                if !self.suppress_undefined
-                    && !matches!(field.type_ref, TypeRef::Auto)
-                    && let Some(actual) = &actual_type
-                    && !self.types_compatible(&field.type_ref, actual)
-                {
-                    self.errors.push(format!(
-                        "Incompatible type: cannot initialize '{}' with '{}' at line {}",
-                        type_ref_display(&field.type_ref),
-                        type_ref_display(actual),
-                        init.span().start.line
-                    ));
+                if !self.suppress_undefined {
+                    let run_generic = self.context_allows_generic(
+                        init,
+                        &field.type_ref,
+                        init.span().start.line,
+                    );
+                    if run_generic
+                        && !matches!(field.type_ref, TypeRef::Auto)
+                        && let Some(actual) = &actual_type
+                        && !self.types_compatible(&field.type_ref, actual)
+                    {
+                        self.errors.push(format!(
+                            "Incompatible type: cannot initialize '{}' with '{}' at line {}",
+                            type_ref_display(&field.type_ref),
+                            type_ref_display(actual),
+                            init.span().start.line
+                        ));
+                    }
                 }
                 let layout = self.expr_layout(init);
                 self.set_layout_binding_for_name(&field.name, layout);
@@ -965,17 +1146,24 @@ impl SemanticAnalyzer {
                     }
 
                     if let Some(init) = initializer {
-                        if !self.suppress_undefined
-                            && !matches!(type_ref, TypeRef::Auto)
-                            && let Some(actual) = &actual_type
-                            && !self.types_compatible(type_ref, actual)
-                        {
-                            self.errors.push(format!(
-                                "Incompatible type: cannot initialize '{}' with '{}' at line {}",
-                                type_ref_display(type_ref),
-                                type_ref_display(actual),
-                                init.span().start.line
-                            ));
+                        if !self.suppress_undefined {
+                            let run_generic = self.context_allows_generic(
+                                init,
+                                type_ref,
+                                init.span().start.line,
+                            );
+                            if run_generic
+                                && !matches!(type_ref, TypeRef::Auto)
+                                && let Some(actual) = &actual_type
+                                && !self.types_compatible(type_ref, actual)
+                            {
+                                self.errors.push(format!(
+                                    "Incompatible type: cannot initialize '{}' with '{}' at line {}",
+                                    type_ref_display(type_ref),
+                                    type_ref_display(actual),
+                                    init.span().start.line
+                                ));
+                            }
                         }
                         let layout = self.expr_layout(init);
                         self.set_layout_binding_for_name(name, layout);
@@ -1099,18 +1287,29 @@ impl SemanticAnalyzer {
             Statement::Return { value, .. } => {
                 if let Some(expr) = value {
                     self.analyze_expression(expr)?;
-                    if !self.suppress_undefined
-                        && let Some(expected) = self.current_return_type.clone()
-                        && type_ref_base_name(&expected) != "void"
-                        && let Some(actual) = self.expr_type_ref(expr)
-                        && !self.types_compatible(&expected, &actual)
-                    {
-                        self.errors.push(format!(
-                            "Incompatible return type: expected '{}', got '{}' at line {}",
-                            type_ref_display(&expected),
-                            type_ref_display(&actual),
-                            expr.span().start.line
-                        ));
+                    if !self.suppress_undefined {
+                        let expected = self.current_return_type.clone();
+                        let run_generic = match &expected {
+                            Some(expected) => self.context_allows_generic(
+                                expr,
+                                expected,
+                                expr.span().start.line,
+                            ),
+                            None => true,
+                        };
+                        if run_generic
+                            && let Some(expected) = &expected
+                            && type_ref_base_name(expected) != "void"
+                            && let Some(actual) = self.expr_type_ref(expr)
+                            && !self.types_compatible(expected, &actual)
+                        {
+                            self.errors.push(format!(
+                                "Incompatible return type: expected '{}', got '{}' at line {}",
+                                type_ref_display(expected),
+                                type_ref_display(&actual),
+                                expr.span().start.line
+                            ));
+                        }
                     }
                 }
             }
@@ -1164,28 +1363,95 @@ impl SemanticAnalyzer {
             } => {
                 self.analyze_expression(left)?;
                 self.analyze_expression(right)?;
+                if !self.suppress_undefined
+                    && let Some(message) = self.binary_operator_operand_error(expression)
+                {
+                    self.errors.push(message);
+                }
+                if !self.suppress_undefined && is_compound_assignment_operator(operator) {
+                    let is_vector_accessor = matches!(
+                        left.as_ref(),
+                        Expression::Index { object, .. }
+                            if self.is_vector_expr(object.as_ref())
+                    );
+                    if is_vector_accessor {
+                        self.errors.push(format!(
+                            "Operator '{}' not supported with array accessor [] (TODO) at line {}",
+                            operator, span.start.line
+                        ));
+                    } else if matches!(
+                        left.as_ref(),
+                        Expression::Identifier(_, _) | Expression::MemberAccess { .. }
+                    ) && let Some(message) =
+                        self.compound_assignment_error(left, operator, right, span.start.line)
+                    {
+                        self.errors.push(message);
+                    }
+                }
                 if operator == "=" {
                     if let Expression::Identifier(name, _) = left.as_ref() {
                         let layout = self.expr_layout(right);
                         self.set_layout_binding_for_name(name, layout);
                     }
                     if !self.suppress_undefined {
-                        if let (Some(expected), Some(actual)) =
-                            (self.expr_type_ref(left), self.expr_type_ref(right))
-                            && !self.types_compatible(&expected, &actual)
+                        let expected = self.expr_type_ref(left);
+                        let run_generic = match &expected {
+                            Some(expected) => self.context_allows_generic(
+                                right,
+                                expected,
+                                span.start.line,
+                            ),
+                            None => true,
+                        };
+                        if run_generic
+                            && let (Some(expected), Some(actual)) =
+                                (expected.as_ref(), self.expr_type_ref(right))
+                            && !self.types_compatible(expected, &actual)
                         {
                             self.errors.push(format!(
                                 "Incompatible type in assignment: cannot assign '{}' to '{}' at line {}",
                                 type_ref_display(&actual),
-                                type_ref_display(&expected),
+                                type_ref_display(expected),
                                 span.start.line
                             ));
                         }
                     }
                 }
             }
-            Expression::Unary { operand, .. } => {
+            Expression::Unary {
+                operator,
+                operand,
+                span,
+            } => {
                 self.analyze_expression(operand)?;
+                if !self.suppress_undefined
+                    && operator == "-"
+                    && self.expression_base_type_name(operand.as_ref()).as_deref()
+                        == Some("string")
+                {
+                    self.errors.push(format!(
+                        "Bad type: unary '-' is not supported on 'string' at line {}",
+                        span.start.line
+                    ));
+                }
+                // Calibration covered postfix `v[0]++/--`; prefix `++v[0]` is
+                // extrapolated from the same temporary-value rule.
+                if !self.suppress_undefined
+                    && let Expression::Index { object, .. } = operand.as_ref()
+                    && self.is_vector_expr(object.as_ref())
+                {
+                    if operator == "++" || operator == "post++" {
+                        self.errors.push(format!(
+                            "Operator '++' is not supported on temporary values (TODO) at line {}",
+                            span.start.line
+                        ));
+                    } else if operator == "--" || operator == "post--" {
+                        self.errors.push(format!(
+                            "Operator '--' is not supported on temporary values (TODO) at line {}",
+                            span.start.line
+                        ));
+                    }
+                }
             }
             Expression::Call {
                 callee, arguments, ..
@@ -1231,11 +1497,8 @@ impl SemanticAnalyzer {
                         let target_known = self.is_known_type(&target);
                         let actual_known = self.is_known_type(&actual);
                         let primitives = |t: &str| {
-                            matches!(
-                                t,
-                                "int" | "float" | "bool" | "string" | "vector" | "void" | "auto"
-                                    | "typename" | "null" | "func"
-                            )
+                            is_primitive_type_name(t)
+                                || matches!(t, "auto" | "typename" | "null" | "func")
                         };
                         if !primitives(&target)
                             && !primitives(&actual)
@@ -1290,9 +1553,30 @@ impl SemanticAnalyzer {
                     }
                 }
             }
-            Expression::Index { object, index, .. } => {
+            Expression::Index {
+                object,
+                index,
+                span,
+            } => {
                 self.analyze_expression(object)?;
                 self.analyze_expression(index)?;
+                if !self.suppress_undefined
+                    && self.is_vector_expr(object.as_ref())
+                    && let Some(value) = constant_int_value(index)
+                    && (value < 0 || value >= 3)
+                {
+                    if let Expression::Identifier(name, _) = object.as_ref() {
+                        self.errors.push(format!(
+                            "Subscript out of range on variable {} at line {}",
+                            name, span.start.line
+                        ));
+                    } else {
+                        self.errors.push(format!(
+                            "Subscript out of range on vector index at line {}",
+                            span.start.line
+                        ));
+                    }
+                }
             }
             Expression::New {
                 type_ref,
@@ -2201,6 +2485,10 @@ impl SemanticAnalyzer {
             Expression::TypeRef(t, _) => Some(t.clone()),
             Expression::Index { object, .. } => {
                 let object_type = self.expr_type_ref(object)?;
+                let object_type = self.resolve_type_alias(&object_type);
+                if matches!(&object_type, TypeRef::Primitive(name) if name == "vector") {
+                    return Some(TypeRef::Primitive("float".to_string()));
+                }
                 match object_type {
                     TypeRef::Template(name, args) if name == "array" || name == "set" => {
                         args.first().cloned()
@@ -2215,6 +2503,14 @@ impl SemanticAnalyzer {
             Expression::Unary { operator, operand, .. } => {
                 if operator == "!" {
                     Some(TypeRef::Primitive("bool".to_string()))
+                } else if operator == "~" {
+                    let operand_type = self.expr_type_ref(operand)?;
+                    let base = self.rule_type_name(&operand_type);
+                    if is_operator_primitive_type(&base) {
+                        Some(TypeRef::Primitive("int".to_string()))
+                    } else {
+                        Some(operand_type)
+                    }
                 } else {
                     self.expr_type_ref(operand)
                 }
@@ -2232,8 +2528,8 @@ impl SemanticAnalyzer {
                         Some(TypeRef::Primitive("bool".to_string()))
                     }
                     "+" => {
-                        let l = left_type.as_ref().map(type_ref_base_name);
-                        let r = right_type.as_ref().map(type_ref_base_name);
+                        let l = left_type.as_ref().map(|t| self.rule_type_name(t));
+                        let r = right_type.as_ref().map(|t| self.rule_type_name(t));
                         if l.as_deref() == Some("string") || r.as_deref() == Some("string") {
                             Some(TypeRef::Primitive("string".to_string()))
                         } else if l.as_deref() == Some("vector") || r.as_deref() == Some("vector") {
@@ -2250,8 +2546,8 @@ impl SemanticAnalyzer {
                         }
                     }
                     "-" | "*" | "/" | "%" => {
-                        let l = left_type.as_ref().map(type_ref_base_name);
-                        let r = right_type.as_ref().map(type_ref_base_name);
+                        let l = left_type.as_ref().map(|t| self.rule_type_name(t));
+                        let r = right_type.as_ref().map(|t| self.rule_type_name(t));
                         if operator != "%"
                             && (l.as_deref() == Some("vector") || r.as_deref() == Some("vector"))
                         {
@@ -2340,16 +2636,13 @@ impl SemanticAnalyzer {
         // Enforce treats bool as an int-like value: vanilla code passes ints
         // to bool parameters, returns bool from int-returning paths and
         // assigns int/bool interchangeably.
-        let numeric = |t: &str| t == "int" || t == "float" || t == "bool";
-        if numeric(&exp) && numeric(&act) {
+        if is_numeric_type(Some(exp.as_str())) && is_numeric_type(Some(act.as_str())) {
             return true;
         }
-        let primitive =
-            |t: &str| matches!(t, "int" | "float" | "bool" | "string" | "vector" | "void");
-        if primitive(&exp) && primitive(&act) {
+        if is_primitive_type_name(&exp) && is_primitive_type_name(&act) {
             return false;
         }
-        if primitive(&exp) || primitive(&act) {
+        if is_primitive_type_name(&exp) || is_primitive_type_name(&act) {
             // Unknown class/enum vs primitive: stay conservative.
             return true;
         }
@@ -2374,6 +2667,503 @@ impl SemanticAnalyzer {
         false
     }
 
+    /// Base type name for operator rules. Unlike `type_ref_base_name`, a C
+    /// array type (`TypeRef::Array`) stays "array" instead of collapsing to its
+    /// element type (`vector arr[4]` is an array, not a scalar vector).
+    fn rule_type_name(&self, ty: &TypeRef) -> String {
+        let resolved = self.resolve_type_alias(ty);
+        match &resolved {
+            TypeRef::Array(_, _) => "array".to_string(),
+            _ => type_ref_base_name(&resolved),
+        }
+    }
+
+    fn expression_base_type_name(&self, expr: &Expression) -> Option<String> {
+        self.expr_type_ref(expr)
+            .map(|ty| self.rule_type_name(&ty))
+    }
+
+    fn is_vector_expr(&self, expr: &Expression) -> bool {
+        let Some(ty) = self.expr_type_ref(expr) else {
+            return false;
+        };
+        let ty = self.resolve_type_alias(&ty);
+        matches!(&ty, TypeRef::Primitive(name) if name == "vector")
+    }
+
+    /// Validate a compound assignment (`+= -= *= /= &= |= ^= <<= >>=`) against
+    /// the DayZ 1.30 operator matrix. Called only for simple scalar lvalues
+    /// (Identifier/MemberAccess); Index and other lvalues are not calibrated
+    /// and stay silent. Unknown/non-primitive types stay silent.
+    fn compound_assignment_error(
+        &self,
+        left: &Expression,
+        operator: &str,
+        right: &Expression,
+        line: usize,
+    ) -> Option<String> {
+        let lhs = self.expression_base_type_name(left)?;
+        let rhs = self.expression_base_type_name(right)?;
+        if !is_operator_primitive_type(&lhs) || !is_operator_primitive_type(&rhs) {
+            return None;
+        }
+        let numeric_rhs = is_numeric_type(Some(rhs.as_str()));
+        let is_ice = match lhs.as_str() {
+            "int" | "bool" => {
+                if numeric_rhs {
+                    return None;
+                }
+                false
+            }
+            "float" => {
+                if numeric_rhs {
+                    if is_bitwise_compound_assignment_operator(operator) {
+                        true
+                    } else {
+                        return None;
+                    }
+                } else {
+                    false
+                }
+            }
+            "vector" => {
+                if rhs == "vector" {
+                    if operator == "+=" || operator == "-=" {
+                        return None;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            "string" => {
+                if rhs == "string" {
+                    if operator == "+=" {
+                        return None;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => return None,
+        };
+        if is_ice {
+            Some(compound_ice_msg(operator, &lhs, line))
+        } else {
+            Some(compound_incompatible_msg(operator, &lhs, &rhs, line))
+        }
+    }
+
+    /// Classify binary operator operands once for both operand validation and
+    /// context rules. `%` follows the W1 int/bool rule (a known invalid
+    /// primitive is flagged regardless of the other operand); other binary
+    /// operators stay silent for unknown/non-primitive/array operand types.
+    fn binary_operand_info(&self, expr: &Expression) -> BinaryOperandInfo {
+        let Expression::Binary {
+            left,
+            operator,
+            right,
+            ..
+        } = expr
+        else {
+            return BinaryOperandInfo {
+                left: None,
+                right: None,
+                error: None,
+            };
+        };
+
+        if operator == "%" {
+            let left_type = self.expression_base_type_name(left);
+            let right_type = self.expression_base_type_name(right);
+            let mut has_float = false;
+            let mut has_non_int_bool = false;
+            for ty in [&left_type, &right_type] {
+                if let Some(name) = ty
+                    && is_operator_primitive_type(name)
+                    && !is_int_bool_type(name)
+                {
+                    has_non_int_bool = true;
+                    if name == "float" {
+                        has_float = true;
+                    }
+                }
+            }
+            let error = if has_float {
+                Some(BinaryOperandErrorKind::PercentFloatOperand)
+            } else if has_non_int_bool {
+                Some(BinaryOperandErrorKind::PercentNonIntBool)
+            } else {
+                None
+            };
+            return BinaryOperandInfo {
+                left: left_type,
+                right: right_type,
+                error,
+            };
+        }
+
+        if matches!(operator.as_str(), "&&" | "||") {
+            return BinaryOperandInfo {
+                left: None,
+                right: None,
+                error: None,
+            };
+        }
+
+        let validated_op = matches!(
+            operator.as_str(),
+            "&" | "|" | "^" | "<<" | ">>" | "==" | "!=" | "<" | "<=" | ">" | ">="
+                | "+" | "-" | "*" | "/"
+        );
+        if !validated_op {
+            return BinaryOperandInfo {
+                left: None,
+                right: None,
+                error: None,
+            };
+        }
+
+        let left_type = self.expression_base_type_name(left);
+        let right_type = self.expression_base_type_name(right);
+        let error = if left_type.is_none() || right_type.is_none() {
+            None
+        } else {
+            let l = left_type.as_deref().unwrap_or("");
+            let r = right_type.as_deref().unwrap_or("");
+            if !is_operator_primitive_type(l) || !is_operator_primitive_type(r) {
+                None
+            } else {
+                match operator.as_str() {
+            "&" | "|" | "^" | "<<" | ">>" => {
+                if is_int_bool_type(l) && is_int_bool_type(r) {
+                    None
+                } else {
+                    Some(BinaryOperandErrorKind::BitwiseNonIntBool)
+                }
+            }
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                let numeric = is_numeric_type(Some(l)) && is_numeric_type(Some(r));
+                let same_vec = l == "vector" && r == "vector";
+                let same_str = l == "string" && r == "string";
+                if numeric || same_vec || same_str {
+                    None
+                } else {
+                    Some(BinaryOperandErrorKind::Comparison)
+                }
+            }
+            "+" => {
+                let numeric = is_numeric_type(Some(l)) && is_numeric_type(Some(r));
+                let vec_vec = l == "vector" && r == "vector";
+                let string_plus = l == "string" && is_operator_primitive_type(r);
+                if numeric || vec_vec || string_plus {
+                    None
+                } else {
+                    Some(BinaryOperandErrorKind::Operands)
+                }
+            }
+            "-" => {
+                let numeric = is_numeric_type(Some(l)) && is_numeric_type(Some(r));
+                let vec_vec = l == "vector" && r == "vector";
+                if numeric || vec_vec {
+                    None
+                } else {
+                    Some(BinaryOperandErrorKind::Operands)
+                }
+            }
+            "*" => {
+                let numeric = is_numeric_type(Some(l)) && is_numeric_type(Some(r));
+                let vec_vec = l == "vector" && r == "vector";
+                let vec_float = (l == "vector" && r == "float")
+                    || (l == "float" && r == "vector");
+                let vec_lit_int = (l == "vector"
+                    && r == "int"
+                    && constant_int_value(right).is_some())
+                    || (l == "int"
+                        && constant_int_value(left).is_some()
+                        && r == "vector");
+                if numeric || vec_vec || vec_float || vec_lit_int {
+                    None
+                } else {
+                    Some(BinaryOperandErrorKind::Operands)
+                }
+            }
+            "/" => {
+                let numeric = is_numeric_type(Some(l)) && is_numeric_type(Some(r));
+                if numeric {
+                    None
+                } else {
+                    Some(BinaryOperandErrorKind::Operands)
+                }
+            }
+                    _ => None,
+                }
+            }
+        };
+        BinaryOperandInfo {
+            left: left_type,
+            right: right_type,
+            error,
+        }
+    }
+
+    /// Format an operand-level binary error, if any. String formatting happens
+    /// only when the caller actually emits the diagnostic.
+    fn binary_operator_operand_error(&self, expr: &Expression) -> Option<String> {
+        let Expression::Binary {
+            operator, span, ..
+        } = expr
+        else {
+            return None;
+        };
+        let info = self.binary_operand_info(expr);
+        binary_operand_error_message(operator, span.start.line, &info)
+    }
+
+    /// Engine-specific context rules for an expression placed into a context
+    /// with expected type `expected` (assignment/init/return/argument).
+    fn expression_context_outcome(
+        &self,
+        expr: &Expression,
+        expected: &TypeRef,
+        line: usize,
+    ) -> ContextOutcome {
+        // Fast path: only Binary/Unary/Index can produce context rules.
+        if !matches!(
+            expr,
+            Expression::Binary { .. } | Expression::Unary { .. } | Expression::Index { .. }
+        ) {
+            return ContextOutcome::Generic;
+        }
+
+        // Operand-level errors already reported in analyze_expression must not
+        // be duplicated by a context diagnostic. Classify operands once and
+        // reuse the result below without formatting an error string.
+        let binary_info = if matches!(expr, Expression::Binary { .. }) {
+            Some(self.binary_operand_info(expr))
+        } else {
+            None
+        };
+        if let Some(info) = &binary_info {
+            if info.error.is_some() {
+                return ContextOutcome::Ok;
+            }
+        }
+
+        if let Expression::Unary { operator, operand, .. } = expr {
+            if operator == "-"
+                && self.expression_base_type_name(operand.as_ref()).as_deref()
+                    == Some("string")
+            {
+                return ContextOutcome::Ok;
+            }
+        }
+        if let Expression::Index { object, index, .. } = expr {
+            if self.is_vector_expr(object.as_ref())
+                && let Some(value) = constant_int_value(index)
+                && (value < 0 || value >= 3)
+            {
+                return ContextOutcome::Ok;
+            }
+        }
+
+        let expected_base = self.rule_type_name(expected);
+        if !is_operator_primitive_type(&expected_base) {
+            return ContextOutcome::Generic;
+        }
+
+        match expr {
+            Expression::Binary {
+                left,
+                operator,
+                right,
+                ..
+            } => {
+                let Some(info) = binary_info.as_ref() else {
+                    return ContextOutcome::Generic;
+                };
+                match operator.as_str() {
+                    "%" => {
+                        let valid_operands = info
+                            .left
+                            .as_deref()
+                            .is_some_and(is_int_bool_type)
+                            && info
+                                .right
+                                .as_deref()
+                                .is_some_and(is_int_bool_type);
+                        if !valid_operands {
+                            return ContextOutcome::Generic;
+                        }
+                        match expected_base.as_str() {
+                            "int" | "bool" | "vector" => ContextOutcome::Ok,
+                            "float" => {
+                                ContextOutcome::Error(percent_float_context_msg(line))
+                            }
+                            _ => ContextOutcome::Generic,
+                        }
+                    }
+                    "&" | "|" | "^" | "<<" | ">>" => {
+                        let both_int_bool = info
+                            .left
+                            .as_deref()
+                            .is_some_and(is_int_bool_type)
+                            && info
+                                .right
+                                .as_deref()
+                                .is_some_and(is_int_bool_type);
+                        if !both_int_bool {
+                            return ContextOutcome::Generic;
+                        }
+                        match expected_base.as_str() {
+                            "int" | "bool" | "vector" => ContextOutcome::Ok,
+                            "float" => ContextOutcome::Error(bitwise_float_context_msg(
+                                operator, line,
+                            )),
+                            _ => ContextOutcome::Generic,
+                        }
+                    }
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => {
+                        boolean_context_outcome(&expected_base, line)
+                    }
+                    "+" | "-" | "*" | "/" => {
+                        let (Some(l), Some(r)) =
+                            (info.left.as_deref(), info.right.as_deref())
+                        else {
+                            return ContextOutcome::Generic;
+                        };
+                        if !is_operator_primitive_type(l)
+                            || !is_operator_primitive_type(r)
+                        {
+                            return ContextOutcome::Generic;
+                        }
+                        if is_numeric_type(Some(l)) && is_numeric_type(Some(r)) {
+                            return match expected_base.as_str() {
+                                "int" | "float" | "bool" | "vector" => {
+                                    ContextOutcome::Ok
+                                }
+                                _ => ContextOutcome::Generic,
+                            };
+                        }
+                        match operator.as_str() {
+                            "+" if l == "string" => match expected_base.as_str() {
+                                "string" | "vector" => ContextOutcome::Ok,
+                                _ => ContextOutcome::Generic,
+                            },
+                            "+" | "-" if l == "vector" && r == "vector" => {
+                                let has_literal = matches!(
+                                    left.as_ref(),
+                                    Expression::VectorLiteral(_, _)
+                                ) || matches!(
+                                    right.as_ref(),
+                                    Expression::VectorLiteral(_, _)
+                                );
+                                if has_literal {
+                                    if expected_base == "vector" {
+                                        ContextOutcome::Ok
+                                    } else {
+                                        ContextOutcome::Generic
+                                    }
+                                } else {
+                                    match expected_base.as_str() {
+                                        "int" | "bool" | "vector" => ContextOutcome::Ok,
+                                        _ => ContextOutcome::Generic,
+                                    }
+                                }
+                            }
+                            "*" if l == "vector" && r == "vector" => {
+                                match expected_base.as_str() {
+                                    "int" | "float" | "bool" | "vector" => {
+                                        ContextOutcome::Ok
+                                    }
+                                    _ => ContextOutcome::Generic,
+                                }
+                            }
+                            "*" if (l == "vector" && r == "float")
+                                || (l == "float" && r == "vector") =>
+                            {
+                                match expected_base.as_str() {
+                                    "int" | "bool" | "vector" => ContextOutcome::Ok,
+                                    _ => ContextOutcome::Generic,
+                                }
+                            }
+                            "*" if (l == "vector" && r == "int")
+                                || (l == "int" && r == "vector") =>
+                            {
+                                match expected_base.as_str() {
+                                    "int" | "bool" | "vector" => ContextOutcome::Ok,
+                                    _ => ContextOutcome::Generic,
+                                }
+                            }
+                            _ => ContextOutcome::Generic,
+                        }
+                    }
+                    _ => ContextOutcome::Generic,
+                }
+            }
+            Expression::Unary { operator, operand, .. } => match operator.as_str() {
+                "!" => boolean_context_outcome(&expected_base, line),
+                "~" => {
+                    // Only a direct `~` expression is checked; casts
+                    // (`(float)~fa`) and nested arithmetic (`~fa + 1.0`) are
+                    // not calibrated and stay conservative.
+                    let Some(operand_type) =
+                        self.expression_base_type_name(operand.as_ref())
+                    else {
+                        return ContextOutcome::Generic;
+                    };
+                    if !is_operator_primitive_type(&operand_type) {
+                        return ContextOutcome::Generic;
+                    }
+                    match expected_base.as_str() {
+                        "int" | "bool" => ContextOutcome::Ok,
+                        "float" | "vector" | "string" => ContextOutcome::Error(format!(
+                            "'~' : illegal on operands of type '{}' at line {}",
+                            expected_base, line
+                        )),
+                        _ => ContextOutcome::Generic,
+                    }
+                }
+                _ => ContextOutcome::Generic,
+            },
+            Expression::Index { object, .. } => {
+                if !self.is_vector_expr(object.as_ref()) {
+                    return ContextOutcome::Generic;
+                }
+                match expected_base.as_str() {
+                    "float" => ContextOutcome::Ok,
+                    "int" | "bool" | "vector" | "string" => {
+                        ContextOutcome::Error(vector_component_context_msg(line))
+                    }
+                    _ => ContextOutcome::Generic,
+                }
+            }
+            _ => ContextOutcome::Generic,
+        }
+    }
+
+    /// Apply `expression_context_outcome` and return whether the generic
+    /// `types_compatible` check should still run.
+    fn context_allows_generic(
+        &mut self,
+        expr: &Expression,
+        expected: &TypeRef,
+        line: usize,
+    ) -> bool {
+        if self.suppress_undefined {
+            return false;
+        }
+        match self.expression_context_outcome(expr, expected, line) {
+            ContextOutcome::Generic => true,
+            ContextOutcome::Ok => false,
+            ContextOutcome::Error(message) => {
+                self.errors.push(message);
+                false
+            }
+        }
+    }
+
     fn check_call_arguments(&mut self, callee: &Expression, arguments: &[Expression]) {
         let Some(info) = self.callable_info(callee) else {
             return;
@@ -2382,6 +3172,11 @@ impl SemanticAnalyzer {
             let Some(param) = info.parameters.get(idx) else {
                 break;
             };
+            let run_generic = self.context_allows_generic(
+                argument,
+                &param.type_ref,
+                argument.span().start.line,
+            );
             if let Some(modifier) = param
                 .modifiers
                 .iter()
@@ -2422,7 +3217,7 @@ impl SemanticAnalyzer {
             // Enforce treats the declared parameter type as the accepting type
             // (`out Class to` accepts any class-derived variable, as used by
             // the `Class.CastTo(var, obj)` idiom).
-            if !self.types_compatible(&param.type_ref, &actual) {
+            if run_generic && !self.types_compatible(&param.type_ref, &actual) {
                 self.errors.push(format!(
                     "Incompatible parameter '{}' (expected '{}', got '{}') at line {}",
                     param.name,
@@ -2526,6 +3321,21 @@ mod tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
+
+    fn analyze_errors(code: &str) -> Vec<String> {
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        assert!(
+            parser.get_errors().is_empty(),
+            "parse errors: {:?}",
+            parser.get_errors()
+        );
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        analyzer.get_errors().to_vec()
+    }
 
     #[test]
     fn test_global_environment_has_member() {
@@ -4742,5 +5552,1457 @@ class Test {
             "out Player with an unrelated class must still be rejected: {:?}",
             errors
         );
+    }
+
+    #[test]
+    fn test_percent_int_operands_valid() {
+        let errors = analyze_errors("void Test() { int ia = 5; int ib = 2; int r = ia % ib; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_percent_bool_operands_valid() {
+        let errors = analyze_errors(
+            "void Test() { int ib = 2; bool ba = true; bool bb = false; bool r1 = ba % ib; bool r2 = ba % bb; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_percent_valid_operand_in_float_assignment_repro() {
+        let errors = analyze_errors(
+            "void Test() {\n    int ia = 5;\n    int ib = 2;\n    float phase = 0.0;\n    phase = ia % ib;\n}",
+        );
+        let percent_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("Unknown operator '%'"))
+            .collect();
+        assert_eq!(percent_errors.len(), 1, "{:?}", errors);
+        assert!(
+            percent_errors[0].contains("Math.ModFloat(x, y)"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_valid_operand_in_float_initializer_flagged() {
+        let errors =
+            analyze_errors("void Test() { int ia = 5; int ib = 2; float r = ia % ib; }");
+        let percent_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("Unknown operator '%'"))
+            .collect();
+        assert_eq!(percent_errors.len(), 1, "{:?}", errors);
+        assert!(
+            percent_errors[0].contains("Math.ModFloat(x, y)"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_valid_operand_in_float_field_initializer_flagged() {
+        let errors = analyze_errors("class T { float f = 7 % 3; }");
+        let percent_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("Unknown operator '%'"))
+            .collect();
+        assert_eq!(percent_errors.len(), 1, "{:?}", errors);
+        assert!(
+            percent_errors[0].contains("Math.ModFloat(x, y)"),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("class T { int f = 7 % 3; }");
+        assert!(
+            !errors.iter().any(|e| e.contains("Unknown operator '%'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_valid_operand_in_float_return_flagged() {
+        let errors = analyze_errors("float F(int ia, int ib) { return ia % ib; }");
+        let percent_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("Unknown operator '%'"))
+            .collect();
+        assert_eq!(percent_errors.len(), 1, "{:?}", errors);
+        assert!(
+            percent_errors[0].contains("Math.ModFloat(x, y)"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_valid_operand_in_float_argument_flagged() {
+        let errors = analyze_errors(
+            "void G(float v) {}\nvoid F(int ia, int ib) { G(ia % ib); }",
+        );
+        let percent_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("Unknown operator '%'"))
+            .collect();
+        assert_eq!(percent_errors.len(), 1, "{:?}", errors);
+        assert!(
+            percent_errors[0].contains("Math.ModFloat(x, y)"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_float_operands_flagged_once() {
+        let cases = [
+            "int r = ia % fb;",
+            "float r = fa % ib;",
+            "float r = fa % fb;",
+        ];
+        for stmt in cases {
+            let code = format!(
+                "void Test(int ia, int ib, float fa, float fb) {{ {} }}",
+                stmt
+            );
+            let errors = analyze_errors(&code);
+            let percent_errors: Vec<_> = errors
+                .iter()
+                .filter(|e| e.contains("Unknown operator '%'"))
+                .collect();
+            assert_eq!(
+                percent_errors.len(),
+                1,
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+            assert!(
+                percent_errors[0].contains("Math.ModFloat(x, y)"),
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+            assert!(
+                percent_errors[0].contains("does not support float operands")
+                    && !percent_errors[0].contains("float context"),
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_percent_string_vector_operands_flagged() {
+        let cases = ["int r = ia % sb;", "int r = ia % vb;"];
+        for stmt in cases {
+            let code = format!(
+                "void Test(int ia, string sb, vector vb) {{ {} }}",
+                stmt
+            );
+            let errors = analyze_errors(&code);
+            let percent_errors: Vec<_> = errors
+                .iter()
+                .filter(|e| e.contains("Unknown operator '%'"))
+                .collect();
+            assert_eq!(
+                percent_errors.len(),
+                1,
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+            assert!(
+                percent_errors[0].contains("only supported for int/bool operands"),
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_percent_unknown_operand_not_flagged() {
+        let cases = [
+            "void Test(int ia) { int r = ia % unknownVar; }",
+            "void Test(int ia) { int r = unknownVar % ia; }",
+        ];
+        for code in cases {
+            let errors = analyze_errors(code);
+            assert!(
+                !errors.iter().any(|e| e.contains("Unknown operator '%'")),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_percent_cast_in_float_context_not_flagged() {
+        let errors =
+            analyze_errors("void Test(int ia, int ib) { float r = (float)(ia % ib); }");
+        assert!(
+            !errors.iter().any(|e| e.contains("Unknown operator '%'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_bool_operand_in_float_context_flagged() {
+        let errors = analyze_errors("void Test(int ib, bool ba) { float r = ba % ib; }");
+        let percent_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("Unknown operator '%'"))
+            .collect();
+        assert_eq!(percent_errors.len(), 1, "{:?}", errors);
+        assert!(
+            percent_errors[0].contains("Math.ModFloat(x, y)"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_percent_errors_respect_suppress_undefined() {
+        let code =
+            "void Test(int ia, int ib) { float r = ia % ib; float f = ia % ib; }";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        analyzer.set_suppress_undefined(true);
+        let _ = analyzer.analyze(&program);
+        assert!(
+            !analyzer
+                .get_errors()
+                .iter()
+                .any(|e| e.contains("Unknown operator '%'")),
+            "{:?}",
+            analyzer.get_errors()
+        );
+    }
+
+    #[test]
+    fn test_percent_assign_is_parse_error() {
+        let code = "void Test() { int ia = 1; int ib = 2; ia %= ib; }";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let _ = parser.parse();
+        assert!(
+            !parser.get_errors().is_empty(),
+            "expected parse error for '%='"
+        );
+    }
+
+    #[test]
+    fn test_vector_component_compound_assignment_flagged() {
+        let ops = ["+=", "-=", "*=", "/=", "&=", "|=", "^=", "<<=", ">>="];
+        for op in ops {
+            let code = format!("void Test(vector v) {{ v[0] {} 1; }}", op);
+            let errors = analyze_errors(&code);
+            let expected = format!(
+                "Operator '{}' not supported with array accessor [] (TODO)",
+                op
+            );
+            assert_eq!(errors.len(), 1, "op: {}\nerrors: {:?}", op, errors);
+            assert!(errors[0].contains(&expected), "op: {}\nerrors: {:?}", op, errors);
+        }
+    }
+
+    #[test]
+    fn test_vector_component_increment_decrement_flagged() {
+        let cases = [
+            ("v[0]++;", "Operator '++' is not supported on temporary values (TODO)"),
+            ("v[0]--;", "Operator '--' is not supported on temporary values (TODO)"),
+            ("++v[0];", "Operator '++' is not supported on temporary values (TODO)"),
+            ("--v[0];", "Operator '--' is not supported on temporary values (TODO)"),
+        ];
+        for (stmt, expected) in cases {
+            let code = format!("void Test(vector v) {{ {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "stmt: {}\nerrors: {:?}", stmt, errors);
+            assert!(
+                errors[0].contains(expected),
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_vector_subscript_out_of_range_flagged() {
+        let cases = [
+            "float x = v[3];",
+            "float x = v[-1];",
+            "float x = v[100];",
+        ];
+        for stmt in cases {
+            let code = format!("void Test(vector v) {{ {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "stmt: {}\nerrors: {:?}", stmt, errors);
+            assert!(
+                errors[0].contains("Subscript out of range on variable v"),
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+        }
+
+        let errors = analyze_errors(
+            "class TT { vector m_V; void F() { float x = this.m_V[3]; } }",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Subscript out of range on vector index")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_vector_dynamic_index_not_flagged() {
+        let errors = analyze_errors("void Test(vector v) { int i = 3; float f = v[i]; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_vector_component_assignment_types() {
+        let errors = analyze_errors("void Test(vector v) { v[0] = \"1 2 3\"; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type in assignment")),
+            "{:?}",
+            errors
+        );
+
+        for stmt in ["v[0] = 5;", "v[0] = 5.5;", "v[0] = true;"] {
+            let code = format!("void Test(vector v) {{ {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert!(errors.is_empty(), "stmt: {}\nerrors: {:?}", stmt, errors);
+        }
+    }
+
+    #[test]
+    fn test_vector_component_binary_ops_and_percent() {
+        for stmt in [
+            "float r = v[0] + v[1];",
+            "bool r = v[0] < v[1];",
+            "bool r = v[0] == v[1];",
+        ] {
+            let code = format!("void Test(vector v) {{ {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert!(errors.is_empty(), "stmt: {}\nerrors: {:?}", stmt, errors);
+        }
+
+        let errors = analyze_errors("void Test(vector v) { int r = v[0] % v[1]; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("Unknown operator '%'"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_array_index_compound_not_vector_flagged() {
+        let errors = analyze_errors("void Test() { array<int> a; a[0] += 1; }");
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("not supported with array accessor")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_vector_component_float_roundtrip_not_flagged() {
+        let errors =
+            analyze_errors("void Test(vector v) { float x; x = v[0]; x += 1; v[0] = x; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_vector_component_typed_as_float() {
+        let errors = analyze_errors("void Test(vector v) { float r = v[0] + 1.5; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors("void Test(vector v) { float y = v[0]; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        // W5/K3 calibration: `v[0]` is valid only in a `float` context, not int.
+        let errors = analyze_errors("void Test(vector v) { int r = v[2]; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(errors[0].contains("vector component"), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_vector_typedef_alias_component_checks() {
+        let errors = analyze_errors(
+            "typedef vector VecAlias; void Test(VecAlias v) { float x = v[0]; v[0] += 1; }",
+        );
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("not supported with array accessor []"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_compound_assignment_int_lhs_valid() {
+        let stmts = [
+            "x += 2;",
+            "x -= 1.5;",
+            "x *= true;",
+            "x /= 2;",
+            "x &= 2.5;",
+            "x |= 1;",
+            "x ^= 1;",
+            "x <<= 1;",
+            "x >>= 1;",
+        ];
+        for stmt in stmts {
+            let code = format!("void Test() {{ int x = 1; {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert!(errors.is_empty(), "stmt: {}\nerrors: {:?}", stmt, errors);
+        }
+    }
+
+    #[test]
+    fn test_compound_assignment_bool_lhs_valid() {
+        let stmts = [
+            "b += 1;",
+            "b *= 2.5;",
+            "b &= 1;",
+            "b |= 1.5;",
+            "b ^= 1;",
+            "b <<= 1;",
+            "b >>= 1;",
+        ];
+        for stmt in stmts {
+            let code = format!("void Test() {{ bool b = true; {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert!(errors.is_empty(), "stmt: {}\nerrors: {:?}", stmt, errors);
+        }
+    }
+
+    #[test]
+    fn test_compound_assignment_float_lhs_valid() {
+        let stmts = ["f += 1;", "f -= true;", "f *= 2.5;", "f /= 2;"];
+        for stmt in stmts {
+            let code = format!("void Test() {{ float f = 1.0; {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert!(errors.is_empty(), "stmt: {}\nerrors: {:?}", stmt, errors);
+        }
+    }
+
+    #[test]
+    fn test_compound_assignment_vector_string_valid() {
+        let errors = analyze_errors(
+            "void Test() { vector v = \"1 2 3\"; vector w = \"4 5 6\"; v += w; v -= w; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors("void Test() { string s = \"a\"; s += \"b\"; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_compound_assignment_incompatible_types_flagged() {
+        let cases = [
+            "vector v; v += 1;",
+            "vector v; v += \"s\";",
+            "vector v; v *= 2;",
+            "string s; s += 1;",
+            "string s; s *= 2;",
+            "int x; vector v; x += v;",
+            "float f; vector v; f += v;",
+            "bool b; b += \"s\";",
+        ];
+        for body in cases {
+            let code = format!("void Test() {{ {} }}", body);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "body: {}\nerrors: {:?}", body, errors);
+            assert!(
+                errors[0].contains("Incompatible")
+                    && errors[0].contains("compound assignment"),
+                "body: {}\nerrors: {:?}",
+                body,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_compound_assignment_ice_cases_flagged() {
+        for op in ["&=", "|=", "^=", "<<=", ">>="] {
+            let code = format!("void Test() {{ float f = 1.0; f {} 1; }}", op);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "op: {}\nerrors: {:?}", op, errors);
+            assert!(
+                errors[0].contains("Internal compiler error"),
+                "op: {}\nerrors: {:?}",
+                op,
+                errors
+            );
+        }
+
+        for body in ["vector v; v *= v;", "string s; s *= s;"] {
+            let code = format!("void Test() {{ {} }}", body);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "body: {}\nerrors: {:?}", body, errors);
+            assert!(
+                errors[0].contains("Internal compiler error"),
+                "body: {}\nerrors: {:?}",
+                body,
+                errors
+            );
+        }
+
+        let errors = analyze_errors("void Test() { float f; vector v; f &= v; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("Incompatible")
+                && !errors[0].contains("Internal compiler error"),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test() { vector v; v *= 1; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("Incompatible")
+                && !errors[0].contains("Internal compiler error"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_compound_assignment_vector_accessor_w2_priority_no_duplicate() {
+        for stmt in ["v[0] += 1;", "v[0] &= 1;"] {
+            let code = format!("void Test(vector v) {{ {} }}", stmt);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "stmt: {}\nerrors: {:?}", stmt, errors);
+            assert!(
+                errors[0].contains("not supported with array accessor []")
+                    && !errors[0].contains("Internal compiler error"),
+                "stmt: {}\nerrors: {:?}",
+                stmt,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_compound_assignment_array_index_valid() {
+        let errors = analyze_errors("void Test() { array<int> a; a[0] += 1; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_compound_assignment_unknown_types_not_flagged() {
+        let cases = [
+            "void F() { unknownVar += 1; }",
+            "void F() { int x; x += unknownVar; }",
+        ];
+        for code in cases {
+            let errors = analyze_errors(code);
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| e.contains("Incompatible")
+                        || e.contains("Internal compiler error")),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_unary_minus_string_flagged() {
+        let errors = analyze_errors("void Test(string sa) { string r = -sa; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(errors[0].contains("Bad type"), "{:?}", errors);
+
+        let cases = [
+            "void Test(bool b) { bool r = -b; }",
+            "void Test(int i) { int r = -i; }",
+            "void Test(float f) { float r = -f; }",
+            "void Test(vector v) { vector r = -v; }",
+        ];
+        for code in cases {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+
+        let errors = analyze_errors("void Test() { int r = -unknownVar; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_tilde_context_errors() {
+        let cases = [
+            (
+                "void Test(float fa) { float r = ~fa; }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+            (
+                "void Test(int ia) { float r = ~ia; }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+            (
+                "void Test(vector va) { vector r = ~va; }",
+                "'~' : illegal on operands of type 'vector'",
+            ),
+            (
+                "void Test(string sa) { string r = ~sa; }",
+                "'~' : illegal on operands of type 'string'",
+            ),
+            (
+                "void Test(float fa) { float f; f = ~fa; }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+            (
+                "float F(float fa) { return ~fa; }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+            (
+                "void G(float v) {} void Test(float fa) { G(~fa); }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+            (
+                "class T { float f = ~1.5; }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+            (
+                "void Test(float fa) { float r = (~fa); }",
+                "'~' : illegal on operands of type 'float'",
+            ),
+        ];
+        for (code, expected) in cases {
+            let errors = analyze_errors(code);
+            assert_eq!(errors.len(), 1, "code: {}\nerrors: {:?}", code, errors);
+            assert!(
+                errors[0].contains(expected),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_tilde_context_not_flagged() {
+        let cases = [
+            "void Test(float fa) { int r = ~fa; }",
+            "void Test(vector va) { bool r = ~va; }",
+            "void Test(int ia) { bool r = ~ia; }",
+            "void Test(float fa) { float r = (float)~fa; }",
+            "void Test(float fa) { float r = ~fa + 1.0; }",
+            "void Test() { float r = ~unknownVar; }",
+        ];
+        for code in cases {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+    }
+
+    #[test]
+    fn test_unary_plus_is_parse_error() {
+        let code = "void F() { int ia = 5; int r = +ia; }";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let _ = parser.parse();
+        assert!(
+            !parser.get_errors().is_empty(),
+            "expected parse error for unary '+'"
+        );
+    }
+
+    #[test]
+    fn test_increment_decrement_string_vector_contexts() {
+        let valid = [
+            "string sa = \"a\"; string r = sa++;",
+            "string sa = \"a\"; string r = ++sa;",
+            "vector va = \"1 2 3\"; vector r = va--;",
+            "vector va = \"1 2 3\"; vector r = ++va;",
+        ];
+        for body in valid {
+            let code = format!("void Test() {{ {} }}", body);
+            let errors = analyze_errors(&code);
+            assert!(
+                errors.is_empty(),
+                "body: {}\nerrors: {:?}",
+                body,
+                errors
+            );
+        }
+
+        let invalid = [
+            "string sa = \"a\"; int r = sa++;",
+            "string sa = \"a\"; float r = sa--;",
+            "string sa = \"a\"; vector r = sa++;",
+            "vector va = \"1 2 3\"; int r = va++;",
+        ];
+        for body in invalid {
+            let code = format!("void Test() {{ {} }}", body);
+            let errors = analyze_errors(&code);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("Incompatible type: cannot initialize")),
+                "body: {}\nerrors: {:?}",
+                body,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_bool_arithmetic_and_string_context() {
+        let ok = [
+            "void Test() { int x = true + 1; }",
+            "void Test() { float f = true + 1.5; }",
+            "void Test() { bool b = true + true; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let errors = analyze_errors("void Test() { string s = true + 1; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type: cannot initialize 'string' with 'int'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_w5_logical_operators_context() {
+        let ok = [
+            "void Test(vector va, vector vb) { int r = va && vb; }",
+            "void Test(int ia, string sa) { bool r = sa || ia; }",
+            "void Test(int ia, string sa) { int r = sa || ia; }",
+            "void Test(vector va) { bool r = !va; }",
+            "void Test(string sa) { float r = !sa; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad = [
+            "void Test(int ia, int ib) { vector r = ia && ib; }",
+            "void Test(int ia, int ib) { string r = ia == ib; }",
+            "void Test(string sa) { string s = !sa; }",
+            "void Test(vector va) { vector r = !va; }",
+        ];
+        for code in bad {
+            let errors = analyze_errors(code);
+            assert_eq!(errors.len(), 1, "code: {}\nerrors: {:?}", code, errors);
+            assert!(
+                errors[0].contains("Can't condition to non numeric type"),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_comparisons() {
+        let ok = [
+            "void Test(vector va, vector vb) { bool r = va < vb; }",
+            "void Test(int ia, bool ba) { int r = ia == ba; }",
+            "void Test(bool ba, float fb) { bool r = ba < fb; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad = [
+            "void Test(vector va, int ia) { bool r = va == ia; }",
+            "void Test(string sa, int ia) { bool r = sa == ia; }",
+            "void Test(vector va, bool ba) { bool r = va < ba; }",
+            "void Test(string sa, int ia) { bool r = sa < ia; }",
+        ];
+        for code in bad {
+            let errors = analyze_errors(code);
+            assert_eq!(errors.len(), 1, "code: {}\nerrors: {:?}", code, errors);
+            assert!(
+                errors[0].contains("Incompatible comparison"),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_bitwise() {
+        let ok = [
+            "void Test(int ia, bool ba) { int r = ia & ba; }",
+            "void Test(bool ba, int ib) { bool r = ba << ib; }",
+            "void Test(int ia, int ib) { vector r = ia & ib; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let errors = analyze_errors("void Test(int ia, float fa) { int r = ia & fa; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains(
+                "Unknown operator '&': only int/bool operands are supported"
+            ),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(float fa, int ia) { int r = fa | ia; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains(
+                "Unknown operator '|': only int/bool operands are supported"
+            ),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(int ia, int ib) { float r = ia & ib; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains(
+                "Unknown operator '&': engine compiler rejects '&' in float context"
+            ),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(int ia, int ib) { string r = ia & ib; }");
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("Incompatible type: cannot initialize 'string' with 'int'"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_w5_arithmetic_operands_and_context() {
+        let ok = [
+            "void Test(int ia, int ib) { vector r = ia + ib; }",
+            "void Test(int ia, float fb) { float r = ia * fb; }",
+            "void Test(bool ba, int ib) { vector r = ba + ib; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+
+        let errors = analyze_errors("void Test(int ia, int ib) { string r = ia + ib; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type: cannot initialize 'string' with 'int'")),
+            "{:?}",
+            errors
+        );
+
+        let bad_ops = [
+            (
+                "void Test(vector va, int ib) { vector r = va + ib; }",
+                "Incompatible operands for '+'",
+            ),
+            (
+                "void Test(vector va, bool bb) { vector r = va * bb; }",
+                "Incompatible operands for '*'",
+            ),
+            (
+                "void Test(vector va, vector vb) { vector r = va / vb; }",
+                "Incompatible operands for '/'",
+            ),
+            (
+                "void Test(string sa) { string r = sa - \"x\"; }",
+                "Incompatible operands for '-'",
+            ),
+            (
+                "void Test(int ia, string sa) { int r = ia + sa; }",
+                "Incompatible operands for '+'",
+            ),
+        ];
+        for (code, expected) in bad_ops {
+            let errors = analyze_errors(code);
+            assert_eq!(errors.len(), 1, "code: {}\nerrors: {:?}", code, errors);
+            assert!(
+                errors[0].contains(expected),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_string_plus_contexts() {
+        let ok = [
+            "void Test(string sa, int ib) { string r = sa + ib; }",
+            "void Test(string sa, float fb) { string r = sa + fb; }",
+            "void Test(string sa, bool bb) { string r = sa + bb; }",
+            "void Test(string sa, vector vb) { string r = sa + vb; }",
+            "void Test(string sa, vector vb) { vector r = sa + vb; }",
+            "void Test(string sa, string sb) { vector r = sa + sb; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad = [
+            (
+                "void Test(string sa, int ib) { int r = sa + ib; }",
+                "Incompatible type: cannot initialize 'int' with 'string'",
+            ),
+            (
+                "void Test(string sa, int ib) { float r = sa + ib; }",
+                "Incompatible type: cannot initialize 'float' with 'string'",
+            ),
+            (
+                "void Test(string sa, int ib) { bool r = sa + ib; }",
+                "Incompatible type: cannot initialize 'bool' with 'string'",
+            ),
+        ];
+        for (code, expected) in bad {
+            let errors = analyze_errors(code);
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_vector_arithmetic_contexts() {
+        let ok = [
+            "void Test(vector va, vector vb) { int r = va + vb; }",
+            "void Test(vector va, vector vb) { bool r = va - vb; }",
+            "void Test(vector va, vector vb) { vector r = va + vb; }",
+            "void Test() { vector va = \"1 2 3\"; vector r = va + \"7 8 9\"; }",
+            "void Test() { vector va = \"1 2 3\"; vector r = va - \"7 8 9\"; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad = [
+            (
+                "void Test(vector va, vector vb) { float r = va + vb; }",
+                "Incompatible type: cannot initialize 'float' with 'vector'",
+            ),
+            (
+                "void Test(vector va, vector vb) { string r = va - vb; }",
+                "Incompatible type: cannot initialize 'string' with 'vector'",
+            ),
+            (
+                "void Test() { vector va = \"1 2 3\"; int r = va + \"7 8 9\"; }",
+                "Incompatible type: cannot initialize 'int' with 'vector'",
+            ),
+        ];
+        for (code, expected) in bad {
+            let errors = analyze_errors(code);
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_vector_mul_rules() {
+        let ok = [
+            "void Test(vector va, vector vb) { float r = va * vb; }",
+            "void Test(vector va, vector vb) { int r = va * vb; }",
+            "void Test(vector va, vector vb) { bool r = va * vb; }",
+            "void Test(vector va, vector vb) { vector r = va * vb; }",
+            "void Test(vector va, float fb) { int r = va * fb; }",
+            "void Test(vector va, float fb) { bool r = va * fb; }",
+            "void Test(vector va, float fb) { vector r = va * fb; }",
+            "void Test(float fa, vector vb) { int r = fa * vb; }",
+            "void Test(vector va) { vector r = va * 7; }",
+            "void Test(vector va) { int r = 7 * va; }",
+            "void Test(vector va) { bool r = va * 7; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad_ctx = [
+            (
+                "void Test(vector va, vector vb) { string r = va * vb; }",
+                "Incompatible type: cannot initialize 'string' with 'vector'",
+            ),
+            (
+                "void Test(vector va, float fb) { float r = va * fb; }",
+                "Incompatible type: cannot initialize 'float' with 'vector'",
+            ),
+            (
+                "void Test(float fa, vector vb) { float r = fa * vb; }",
+                "Incompatible type: cannot initialize 'float' with 'vector'",
+            ),
+            (
+                "void Test(vector va) { float r = va * 7; }",
+                "Incompatible type: cannot initialize 'float' with 'vector'",
+            ),
+            (
+                "void Test(vector va) { string r = 7 * va; }",
+                "Incompatible type: cannot initialize 'string' with 'vector'",
+            ),
+        ];
+        for (code, expected) in bad_ctx {
+            let errors = analyze_errors(code);
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+        for code in [
+            "void Test(vector va, int ib) { vector r = va * ib; }",
+            "void Test(vector va, int ib) { vector r = ib * va; }",
+        ] {
+            let errors = analyze_errors(code);
+            assert_eq!(errors.len(), 1, "code: {}\nerrors: {:?}", code, errors);
+            assert!(
+                errors[0].contains("Incompatible operands for '*'"),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_percent_vector_and_string_contexts() {
+        let errors = analyze_errors("void Test(int ia, int ib) { vector r = ia % ib; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors("void Test(int ia, int ib) { string r = ia % ib; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type: cannot initialize 'string' with 'int'")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(int ia, int ib) { float r = ia % ib; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Unknown operator '%'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_w5_tilde_all_primitive_contexts() {
+        let ok = [
+            "void Test(int ia) { int r = ~ia; }",
+            "void Test(int ia) { bool r = ~ia; }",
+            "void Test(float fa) { int r = ~fa; }",
+            "void Test(bool ba) { bool r = ~ba; }",
+            "void Test() { float r = ~unknownVar; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad = [
+            ("void Test(int ia) { float r = ~ia; }", "float"),
+            ("void Test(int ia) { vector r = ~ia; }", "vector"),
+            ("void Test(int ia) { string r = ~ia; }", "string"),
+            ("void Test(vector va) { vector r = ~va; }", "vector"),
+            ("void Test(float fa) { string r = ~fa; }", "string"),
+        ];
+        for (code, ctx) in bad {
+            let errors = analyze_errors(code);
+            assert_eq!(errors.len(), 1, "code: {}\nerrors: {:?}", code, errors);
+            let expected =
+                format!("'~' : illegal on operands of type '{}'", ctx);
+            assert!(
+                errors[0].contains(&expected),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_vector_component_contexts() {
+        let errors = analyze_errors("void Test(vector v) { float r = v[0]; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors("void Test(vector v) { float r = v[0] + v[1]; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let errors = analyze_errors("void Test(vector v) { int r = v[0] + v[1]; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        for ctx in ["int", "bool", "vector", "string"] {
+            let code = format!("void Test(vector v) {{ {} r = v[0]; }}", ctx);
+            let errors = analyze_errors(&code);
+            assert_eq!(errors.len(), 1, "ctx: {}\nerrors: {:?}", ctx, errors);
+            assert!(
+                errors[0].contains(
+                    "Incompatible parameter: vector component can only be used in a 'float' context"
+                ),
+                "ctx: {}\nerrors: {:?}",
+                ctx,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_w5_context_points_all() {
+        let errors = analyze_errors("class T { vector f = 1 + 2; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let errors = analyze_errors("class T { string f = 1 + 2; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type: cannot initialize 'string' with 'int'")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test() { vector r = 1 + 2; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let errors = analyze_errors("void Test() { string r = 1 + 2; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type: cannot initialize 'string' with 'int'")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test() { vector r; r = 1 + 2; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let errors = analyze_errors("void Test() { string r; r = 1 + 2; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type in assignment")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("vector F() { return 1 + 2; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let errors = analyze_errors(
+            "vector F(int ia, int ib) { return ia == ib; }",
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Can't condition to non numeric type")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void G(vector v) {} void Test() { G(1 + 2); }");
+        assert!(errors.is_empty(), "{:?}", errors);
+        let errors = analyze_errors(
+            "void G(vector v) {} void Test(int ia, int ib) { G(ia == ib); }",
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Can't condition to non numeric type")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_w5_simple_assign_k2_matrix() {
+        let cases = [
+            ("int", "7", true),
+            ("int", "7.5", true),
+            ("int", "true", true),
+            ("int", "va", false),
+            ("int", "sb", false),
+            ("float", "7", true),
+            ("float", "true", true),
+            ("float", "va", false),
+            ("bool", "2.5", true),
+            ("bool", "va", false),
+            ("vector", "va", true),
+            ("vector", "7", false),
+            ("vector", "true", false),
+            ("vector", "sb", false),
+            ("string", "sb", true),
+            ("string", "7", false),
+            ("string", "va", false),
+        ];
+        for (lhs, rhs, ok) in cases {
+            let init_val = match lhs {
+                "int" => "1",
+                "float" => "1.0",
+                "bool" => "true",
+                "vector" => "va",
+                "string" => "sb",
+                _ => unreachable!(),
+            };
+            let codes = [
+                format!(
+                    "void Test(vector va, string sb) {{ {} res = {}; }}",
+                    lhs, rhs
+                ),
+                format!(
+                    "void Test(vector va, string sb) {{ {} res; res = {}; }}",
+                    lhs, rhs
+                ),
+                format!(
+                    "void Test(vector va, string sb) {{ {} res = {}; res = {}; }}",
+                    lhs, init_val, rhs
+                ),
+            ];
+            for code in codes {
+                let errors = analyze_errors(&code);
+                if ok {
+                    assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+                } else {
+                    assert!(
+                        errors.iter().any(|e| {
+                            e.contains("Incompatible type: cannot initialize")
+                                || e.contains("Incompatible type in assignment")
+                        }),
+                        "code: {}\nerrors: {:?}",
+                        code,
+                        errors
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_w5_unary_minus_and_incdec_contexts() {
+        let ok = [
+            "void Test(int ia) { int r = -ia; }",
+            "void Test(int ia) { bool r = -ia; }",
+            "void Test(int ia) { float r = -ia; }",
+            "void Test(bool ba) { bool r = -ba; }",
+            "void Test(float fa) { int r = -fa; }",
+            "void Test(vector va) { vector r = -va; }",
+            "void Test(int ia) { int r = ia++; }",
+            "void Test(int ia) { float r = ++ia; }",
+            "void Test(int ia) { bool r = ia--; }",
+            "void Test(float fa) { int r = fa++; }",
+            "void Test(bool ba) { bool r = ++ba; }",
+            "void Test(vector va) { vector r = va++; }",
+            "void Test(string sa) { string r = sa++; }",
+        ];
+        for code in ok {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+        let bad = [
+            "void Test(int ia) { vector r = -ia; }",
+            "void Test(vector va) { int r = -va; }",
+            "void Test(vector va) { float r = -va; }",
+            "void Test(int ia) { vector r = ia++; }",
+            "void Test(vector va) { int r = va--; }",
+        ];
+        for code in bad {
+            let errors = analyze_errors(code);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("Incompatible type: cannot initialize")),
+                "code: {}\nerrors: {:?}",
+                code,
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn test_c_array_of_vectors_is_not_scalar_vector() {
+        let errors = analyze_errors(
+            "void Test(vector pos) { vector transform[4]; transform[3] = pos; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors(
+            "class vector { static float Dot(vector v1, vector v2) { return 0.0; } }\nvoid Test() { vector mat[3]; vector d; float x = vector.Dot(mat[0], d); }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors(
+            "void Test() { vector transform[4]; vector a = transform[0]; vector b = transform[0] + transform[1]; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_array_template_and_float_array_indexing() {
+        let errors = analyze_errors("void Test() { array<vector> vv; vector x = vv[0]; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors("void Test() { float arr[4]; arr[0] = 1.0; }");
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_scalar_vector_component_rules_still_apply() {
+        let errors = analyze_errors("void Test(vector v) { float x = v[3]; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Subscript out of range")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(vector v) { int r = v[0]; }");
+        assert!(
+            errors.iter().any(|e| e.contains("vector component")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(vector v) { v[0] += 1; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("not supported with array accessor")),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors("void Test(vector v) { v[0] = \"1 2 3\"; }");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Incompatible type in assignment")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_compound_assignment_non_plain_lvalue_skipped() {
+        let cases = [
+            "void Test() { array<float> a; a[0] &= 1; }",
+            "void Test(vector b) { array<vector> a; a[0] *= b; }",
+            "void Test() { map<string, float> m; m[\"k\"] &= 1; }",
+        ];
+        for code in cases {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+    }
+
+    #[test]
+    fn test_operator_rules_resolve_typedef_aliases() {
+        let errors = analyze_errors(
+            "typedef float F; void Test(int ia, int ib) { F r = ia % ib; }",
+        );
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("Unknown operator '%'")
+                && errors[0].contains("float context"),
+            "{:?}",
+            errors
+        );
+
+        let errors = analyze_errors(
+            "typedef int TInt; void Test(TInt ia, TInt ib) { int r = ia % ib; TInt x = ia & ib; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors(
+            "typedef float F; void Test(F fa, int ia) { int r = fa + ia; }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors(
+            "typedef float F; void Test(F fa) { float r = ~fa; }",
+        );
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("'~' : illegal on operands of type 'float'"),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_operator_rules_ignore_non_primitives() {
+        let cases = [
+            "class Obj {} void Test(Obj obj) { int r = obj % 2; }",
+            "class Obj {} void Test(Obj obj) { bool r = obj == null; }",
+            "void Test() { int r = null + 1; }",
+        ];
+        for code in cases {
+            let errors = analyze_errors(code);
+            assert!(errors.is_empty(), "code: {}\nerrors: {:?}", code, errors);
+        }
+    }
+
+    #[test]
+    fn test_vector_component_context_points() {
+        let cases = [
+            (
+                "field",
+                "class T { vector v; int r = v[0]; }",
+            ),
+            (
+                "assignment",
+                "void Test(vector v) { int r; r = v[0]; }",
+            ),
+            ("return", "int F(vector v) { return v[0]; }"),
+            (
+                "argument",
+                "void G(int x) {} void Test(vector v) { G(v[0]); }",
+            ),
+        ];
+        for (name, code) in cases {
+            let errors = analyze_errors(code);
+            assert_eq!(
+                errors.len(),
+                1,
+                "{}: {}\nerrors: {:?}",
+                name,
+                code,
+                errors
+            );
+            assert!(
+                errors[0].contains("vector component"),
+                "{}: {}\nerrors: {:?}",
+                name,
+                code,
+                errors
+            );
+        }
     }
 }

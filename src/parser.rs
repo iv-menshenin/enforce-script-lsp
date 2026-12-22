@@ -672,23 +672,36 @@ impl Parser {
         }
     }
 
-    /// Consume an optional array size after a name: `[N]` or `[]`
-    /// (e.g. `float arr[4];`). No-op when there is no `[`.
-    fn consume_array_brackets(&mut self) -> Result<(), String> {
+    /// Consume an optional array suffix after a declared name: `[N]` or `[]`
+    /// (e.g. `float arr[4];`) and wrap the declared type in `TypeRef::Array`.
+    /// No-op when there is no `[`.
+    fn consume_array_brackets(&mut self, type_ref: TypeRef) -> Result<TypeRef, String> {
         if !self.match_token(&[TokenType::LeftBracket]) {
-            return Ok(());
+            return Ok(type_ref);
         }
-        if let Some(token) = self.current_opt() {
-            match &token.token_type {
-                // size is an int literal `[4]` or a constant `[ZERO_PAD_SIZE]`.
-                TokenType::IntLiteral(_) | TokenType::Identifier(_) => {
-                    self.advance();
+        let size = if !self.check(&TokenType::RightBracket) {
+            if let Some(token) = self.current_opt() {
+                match &token.token_type {
+                    // size is an int literal `[4]` or a constant `[ZERO_PAD_SIZE]`.
+                    TokenType::IntLiteral(n) => {
+                        let n = *n as usize;
+                        self.advance();
+                        Some(n)
+                    }
+                    TokenType::Identifier(_) => {
+                        self.advance();
+                        None
+                    }
+                    _ => None,
                 }
-                _ => {}
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         self.consume(&TokenType::RightBracket, "Expected ']' after '['")?;
-        Ok(())
+        Ok(TypeRef::Array(Box::new(type_ref), size))
     }
 
     /// Consume a class name: usually an identifier, but in `1_core` the primitive
@@ -821,7 +834,7 @@ impl Parser {
         let name_span = token_span(self.previous().unwrap());
 
         // Array field: `float arr[4];` or `float arr[];`
-        self.consume_array_brackets()?;
+        let type_ref = self.consume_array_brackets(type_ref)?;
 
         // Check if it's a method (has parentheses)
         if self.check(&TokenType::LeftParen) {
@@ -1031,7 +1044,7 @@ impl Parser {
         let name_span = token_span(self.previous().unwrap());
 
         // Array variable: `const string X[1] = ...` (the `[N]` follows the name).
-        self.consume_array_brackets()?;
+        let type_ref = self.consume_array_brackets(type_ref)?;
 
         // A following '(' marks a function; otherwise it's a module-level variable
         // (e.g. `static const string DM_BOTORAMA_VERSION = "3.521";`).
@@ -1065,7 +1078,7 @@ impl Parser {
             let name_span = token_span(self.previous().unwrap());
 
             // Array parameter: `out vector mat[3]`, `float arr[]`.
-            self.consume_array_brackets()?;
+            let type_ref = self.consume_array_brackets(type_ref)?;
 
             let default_value = if self.match_token(&[TokenType::Assign]) {
                 Some(self.parse_expression()?)
@@ -1283,7 +1296,7 @@ impl Parser {
             let name_span = token_span(self.previous().unwrap());
 
             // Array variable: `float arr[4];`
-            self.consume_array_brackets()?;
+            let type_ref = self.consume_array_brackets(type_ref)?;
 
             // Default-constructor call: `Type name();`
             // (e.g. `array<ref RaycastRVResult> results();`).
