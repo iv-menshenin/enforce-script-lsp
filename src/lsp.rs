@@ -1,6 +1,6 @@
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, RwLock};
@@ -12,9 +12,9 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 use crate::lexer::Lexer;
 use crate::index::{
-    has_preprocessor_directives, identity_for_callable, mentions_any_define, IndexedSymbol,
-    IndexedUsage, ScopeView, SymbolIndex, UsageRole, PROFILE_BOTH, PROFILE_CLIENT,
-    PROFILE_SERVER,
+    has_preprocessor_directives, identity_for_callable, mentions_any_define, DeclarationKind,
+    IndexedSymbol, IndexedUsage, MemberRelation, ScopeView, SymbolIndex, UsageRole, PROFILE_BOTH,
+    PROFILE_CLIENT, PROFILE_SERVER,
 };
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms, trim_memory};
@@ -187,6 +187,7 @@ fn build_workspace_and_index(
 }
 
 const PROFILE_COMMAND: &str = "enforceScriptLsp.setDefinesProfile";
+const WORKSPACE_SYMBOLS_COMMAND: &str = "enforceScriptLsp.workspaceSymbols";
 
 /// RAII timer for interactive LSP requests (`request` event on drop).
 /// Carries a snapshot of document/index state and optional trace fields
@@ -2415,24 +2416,341 @@ fn class_to_document_symbol(class: &Class) -> DocumentSymbol {
     }
 }
 
-fn workspace_symbols(index: &SymbolIndex, query: &str) -> Vec<SymbolInformation> {
-    let query = query.trim().to_lowercase();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolScopeFilter {
+    All,
+    Root,
+    Deps,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceSymbolQuery {
+    query: String,
+    scope: SymbolScopeFilter,
+    class: Option<String>,
+    container: Option<String>,
+    module: Option<String>,
+    exact: bool,
+    kind: Option<SymbolKind>,
+    limit: usize,
+}
+
+impl WorkspaceSymbolQuery {
+    fn default_search(query: impl Into<String>) -> Self {
+        WorkspaceSymbolQuery {
+            query: query.into(),
+            scope: SymbolScopeFilter::All,
+            class: None,
+            container: None,
+            module: None,
+            exact: false,
+            kind: None,
+            limit: WORKSPACE_SYMBOL_LIMIT,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WorkspaceSymbolEntry {
+    info: SymbolInformation,
+    origin: &'static str,
+    module: String,
+    relation: Option<&'static str>,
+    declaration: Option<&'static str>,
+    depth: usize,
+}
+
+struct WorkspaceSymbolResult {
+    entries: Vec<WorkspaceSymbolEntry>,
+    hint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceSymbolSite {
+    origin: &'static str,
+    module: String,
+    module_key: Option<String>,
+}
+
+struct WorkspaceSymbolClassifier<'a> {
+    index: &'a SymbolIndex,
+    workspace: Option<&'a Workspace>,
+    sites: HashMap<String, WorkspaceSymbolSite>,
+}
+
+impl<'a> WorkspaceSymbolClassifier<'a> {
+    fn new(index: &'a SymbolIndex, workspace: Option<&'a Workspace>) -> Self {
+        WorkspaceSymbolClassifier {
+            index,
+            workspace,
+            sites: HashMap::new(),
+        }
+    }
+
+    fn site(&mut self, uri: &str) -> WorkspaceSymbolSite {
+        if let Some(site) = self.sites.get(uri) {
+            return site.clone();
+        }
+        let site = workspace_symbol_site(self.index, self.workspace, uri);
+        self.sites.insert(uri.to_string(), site.clone());
+        site
+    }
+}
+
+fn workspace_symbol_dependency_roots<'a>(
+    index: &'a SymbolIndex,
+    workspace: Option<&'a Workspace>,
+) -> &'a [PathBuf] {
+    match workspace {
+        Some(ws) => ws.dependency_roots.as_slice(),
+        None => index.dependency_roots(),
+    }
+}
+
+fn first_relative_dir_component(rel: &Path) -> Option<String> {
+    let parent = rel.parent()?;
+    parent.components().find_map(|component| match component {
+        std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+        _ => None,
+    })
+}
+
+fn dependency_fallback_module_name(
+    roots: &[PathBuf],
+    path: Option<&Path>,
+    module_key: Option<&Path>,
+) -> String {
+    let base = module_key.or(path);
+    if let Some(base) = base {
+        for root in roots {
+            if let Ok(rel) = base.strip_prefix(root) {
+                if let Some(first) = first_relative_dir_component(&rel) {
+                    return first;
+                }
+                if let Some(name) = root.file_name() {
+                    return name.to_string_lossy().into_owned();
+                }
+            }
+        }
+        if let Some(name) = base.parent().and_then(|dir| dir.file_name()) {
+            return name.to_string_lossy().into_owned();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn project_fallback_module_name(module_key: Option<&str>) -> String {
+    module_key
+        .and_then(|key| Path::new(key).parent())
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn workspace_symbol_site(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    uri: &str,
+) -> WorkspaceSymbolSite {
+    let path = uri_path_buf(uri);
+    let module_key = module_key_for_uri(index, workspace, uri);
+    let is_dep = match workspace {
+        Some(ws) => {
+            path.as_deref().is_some_and(|p| ws.is_dependency_path(p))
+                || module_key
+                    .as_deref()
+                    .is_some_and(|key| ws.is_dependency_path(Path::new(key)))
+        }
+        None => index.is_dependency_uri(uri),
+    };
+    let roots = workspace_symbol_dependency_roots(index, workspace);
+    let module = match workspace {
+        Some(ws) => match module_key.as_deref() {
+            Some(key) => ws.module_display_name(key),
+            None if is_dep => dependency_fallback_module_name(roots, path.as_deref(), None),
+            None => project_fallback_module_name(None),
+        },
+        None => match module_key.as_deref() {
+            Some(key) if is_dep => {
+                dependency_fallback_module_name(roots, path.as_deref(), Some(Path::new(key)))
+            }
+            Some(key) => project_fallback_module_name(Some(key)),
+            None if is_dep => dependency_fallback_module_name(roots, path.as_deref(), None),
+            None => project_fallback_module_name(None),
+        },
+    };
+    let origin = if is_dep { "dep" } else { "project" };
+    WorkspaceSymbolSite {
+        origin,
+        module,
+        module_key,
+    }
+}
+
+fn workspace_symbol_module_key_matches(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    module_key: &str,
+    filter: &str,
+) -> bool {
+    let wanted = filter.trim();
+    if wanted.is_empty() {
+        return true;
+    }
+    if let Some(ws) = workspace
+        && ws.module_matches_name(module_key, wanted)
+    {
+        return true;
+    }
+    let module_path = Path::new(module_key);
+    let roots = workspace_symbol_dependency_roots(index, workspace);
+    let is_dep = match workspace {
+        Some(ws) => ws.is_dependency_path(module_path),
+        None => roots.iter().any(|root| module_path.starts_with(root)),
+    };
+    let display = match workspace {
+        Some(ws) => ws.module_display_name(module_key),
+        None if is_dep => dependency_fallback_module_name(roots, None, Some(module_path)),
+        None => project_fallback_module_name(Some(module_key)),
+    };
+    let wanted_lower = wanted.to_lowercase();
+    if display.to_lowercase() == wanted_lower {
+        return true;
+    }
+    module_path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .is_some_and(|name| name.to_string_lossy().to_lowercase() == wanted_lower)
+}
+
+fn workspace_symbol_site_module_matches(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    site: &WorkspaceSymbolSite,
+    uri: &str,
+    filter: &str,
+) -> bool {
+    let wanted = filter.trim();
+    if wanted.is_empty() {
+        return true;
+    }
+    if let Some(key) = site.module_key.as_deref()
+        && workspace_symbol_module_key_matches(index, workspace, key, wanted)
+    {
+        return true;
+    }
+    let wanted_lower = wanted.to_lowercase();
+    if site.module.to_lowercase() == wanted_lower {
+        return true;
+    }
+    if site.module_key.is_none()
+        && let Some(path) = uri_path_buf(uri)
+        && let Some(dir_name) = path.parent().and_then(|dir| dir.file_name())
+        && dir_name.to_string_lossy().to_lowercase() == wanted_lower
+    {
+        return true;
+    }
+    false
+}
+
+fn workspace_symbol_match_quality(name_lower: &str, query_lower: &str) -> Option<u8> {
+    if query_lower.is_empty() {
+        return Some(2);
+    }
+    if name_lower == query_lower {
+        Some(0)
+    } else if name_lower.starts_with(query_lower) {
+        Some(1)
+    } else if name_lower.contains(query_lower) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn workspace_symbol_origin_rank(origin: &str) -> u8 {
+    if origin == "project" { 0 } else { 1 }
+}
+
+fn workspace_symbol_scope_matches(scope: SymbolScopeFilter, origin_rank: u8) -> bool {
+    match scope {
+        SymbolScopeFilter::All => true,
+        SymbolScopeFilter::Root => origin_rank == 0,
+        SymbolScopeFilter::Deps => origin_rank == 1,
+    }
+}
+
+fn build_workspace_symbol_entry(
+    index: &SymbolIndex,
+    occ: &IndexedSymbol,
+    site: WorkspaceSymbolSite,
+    relation: Option<&'static str>,
+    declaration: Option<&'static str>,
+    depth: usize,
+) -> Option<(WorkspaceSymbolEntry, String)> {
+    let sym = &occ.symbol;
+    let Ok(url) = Url::parse(&occ.uri) else {
+        return None;
+    };
+    let range_span = index
+        .name_span_for_symbol(&occ.uri, sym)
+        .unwrap_or_else(|| sym.span.clone());
+    #[allow(deprecated)]
+    let info = SymbolInformation {
+        name: sym.name.clone(),
+        kind: semantic_kind_to_lsp(&sym.kind),
+        tags: None,
+        deprecated: None,
+        location: Location {
+            uri: url,
+            range: span_to_range(&range_span),
+        },
+        container_name: sym.parent.clone(),
+    };
+    let entry = WorkspaceSymbolEntry {
+        info,
+        origin: site.origin,
+        module: site.module,
+        relation,
+        declaration,
+        depth,
+    };
+    Some((entry, sym.name.to_lowercase()))
+}
+
+fn workspace_symbol_global_entries(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    scope: &ModuleScope,
+    profile: u8,
+    query: &WorkspaceSymbolQuery,
+    classifier: &mut WorkspaceSymbolClassifier,
+) -> Vec<WorkspaceSymbolEntry> {
+    let query_lower = query.query.trim().to_lowercase();
+    if query.exact && query_lower.is_empty() {
+        return Vec::new();
+    }
+    let container_lower = query
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
+    let module_filter = query
+        .module
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let mut seen: HashSet<(String, usize, usize, String)> = HashSet::new();
-    let mut items: Vec<(u8, String, String, SymbolInformation)> = Vec::new();
+    let mut ranked: Vec<(u8, u8, String, WorkspaceSymbolEntry)> = Vec::new();
     for (name, occs) in &index.by_name {
-        let lower = name.to_lowercase();
-        if !query.is_empty() && !lower.contains(&query) {
+        let Some(quality) = workspace_symbol_match_quality(&name.to_lowercase(), &query_lower)
+        else {
+            continue;
+        };
+        if query.exact && quality != 0 {
             continue;
         }
-        let rank = if query.is_empty() {
-            2u8
-        } else if lower == query {
-            0
-        } else if lower.starts_with(&query) {
-            1
-        } else {
-            2
-        };
         for occ in occs {
             let sym = &occ.symbol;
             if matches!(sym.kind, SymbolKind::Parameter) {
@@ -2443,6 +2761,38 @@ fn workspace_symbols(index: &SymbolIndex, query: &str) -> Vec<SymbolInformation>
             if sym.kind == SymbolKind::EnumVariant && sym.parent.is_none() {
                 continue;
             }
+            if let Some(kind) = &query.kind
+                && sym.kind != *kind
+            {
+                continue;
+            }
+            if let Some(container_lower) = container_lower.as_deref()
+                && !sym
+                    .parent
+                    .as_deref()
+                    .is_some_and(|parent| parent.to_lowercase() == container_lower)
+            {
+                continue;
+            }
+            if !index.symbol_visible(occ, scope, profile) {
+                continue;
+            }
+            let site = classifier.site(&occ.uri);
+            let origin_rank = workspace_symbol_origin_rank(site.origin);
+            if !workspace_symbol_scope_matches(query.scope, origin_rank) {
+                continue;
+            }
+            if let Some(filter) = module_filter
+                && !workspace_symbol_site_module_matches(
+                    index,
+                    workspace,
+                    &site,
+                    &occ.uri,
+                    filter,
+                )
+            {
+                continue;
+            }
             if !seen.insert((
                 occ.uri.clone(),
                 sym.span.start.offset,
@@ -2451,44 +2801,488 @@ fn workspace_symbols(index: &SymbolIndex, query: &str) -> Vec<SymbolInformation>
             )) {
                 continue;
             }
-            let Ok(url) = Url::parse(&occ.uri) else {
+            let Some((entry, lower)) =
+                build_workspace_symbol_entry(index, occ, site, None, None, 0)
+            else {
                 continue;
             };
-            let range_span = index
-                .name_span_for_symbol(&occ.uri, sym)
-                .unwrap_or_else(|| sym.span.clone());
-            #[allow(deprecated)]
-            let info = SymbolInformation {
-                name: sym.name.clone(),
-                kind: semantic_kind_to_lsp(&sym.kind),
-                tags: None,
-                deprecated: None,
-                location: Location {
-                    uri: url,
-                    range: span_to_range(&range_span),
-                },
-                container_name: sym.parent.clone(),
-            };
-            items.push((rank, lower.clone(), sym.name.clone(), info));
+            ranked.push((quality, origin_rank, lower, entry));
         }
     }
-    items.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.location.uri.as_str().cmp(b.3.location.uri.as_str()))
-            .then_with(|| {
-                (a.3.location.range.start.line, a.3.location.range.start.character).cmp(&(
-                    b.3.location.range.start.line,
-                    b.3.location.range.start.character,
-                ))
-            })
+    ranked.sort_by(|a, b| {
+        (
+            a.0,
+            a.1,
+            a.2.as_str(),
+            a.3.info.name.as_str(),
+            a.3.info.location.uri.as_str(),
+            a.3.info.location.range.start.line,
+            a.3.info.location.range.start.character,
+        )
+            .cmp(&(
+                b.0,
+                b.1,
+                b.2.as_str(),
+                b.3.info.name.as_str(),
+                b.3.info.location.uri.as_str(),
+                b.3.info.location.range.start.line,
+                b.3.info.location.range.start.character,
+            ))
     });
-    items
+    ranked
         .into_iter()
-        .take(WORKSPACE_SYMBOL_LIMIT)
-        .map(|(_, _, _, info)| info)
+        .take(query.limit)
+        .map(|row| row.3)
         .collect()
+}
+
+fn workspace_symbol_hierarchy_search(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    global_scope: &ModuleScope,
+    profile: u8,
+    query: &WorkspaceSymbolQuery,
+    class_part: &str,
+    member_query: &str,
+    classifier: &mut WorkspaceSymbolClassifier,
+) -> WorkspaceSymbolResult {
+    let module_filter = query
+        .module
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(canonical) = index.resolve_class_name_in_scope(class_part, global_scope, profile)
+    else {
+        return WorkspaceSymbolResult {
+            entries: Vec::new(),
+            hint: Some(workspace_symbol_class_not_found_hint(
+                class_part.trim(),
+                module_filter,
+            )),
+        };
+    };
+    let declaring_modules = index.class_declaring_modules(&canonical, global_scope, profile);
+    let module_scopes: Vec<ModuleScope> = if declaring_modules.is_empty() {
+        if module_filter.is_some() {
+            return WorkspaceSymbolResult {
+                entries: Vec::new(),
+                hint: Some(workspace_symbol_class_not_found_hint(
+                    &canonical,
+                    module_filter,
+                )),
+            };
+        }
+        vec![global_scope.clone()]
+    } else {
+        let mut selected = Vec::new();
+        for module in declaring_modules {
+            if let Some(filter) = module_filter
+                && !workspace_symbol_module_key_matches(index, workspace, &module, filter)
+            {
+                continue;
+            }
+            selected.push(module);
+        }
+        if selected.is_empty() {
+            return WorkspaceSymbolResult {
+                entries: Vec::new(),
+                hint: Some(workspace_symbol_class_not_found_hint(
+                    &canonical,
+                    module_filter,
+                )),
+            };
+        }
+        selected
+            .into_iter()
+            .map(|module| match workspace {
+                Some(ws) => ws.symbol_query_scope_for_module(&module),
+                None => global_scope.clone(),
+            })
+            .collect()
+    };
+    let member_lower = member_query.trim().to_lowercase();
+    let mut seen: HashSet<(String, usize, usize, String, Option<String>)> = HashSet::new();
+    let mut ranked: Vec<(u8, usize, u8, u8, String, WorkspaceSymbolEntry)> = Vec::new();
+    for scope in &module_scopes {
+        for hit in index.class_member_hierarchy_hits(&canonical, scope, profile) {
+            let sym = &hit.occ.symbol;
+            let Some(quality) = workspace_symbol_match_quality(&sym.name.to_lowercase(), &member_lower)
+            else {
+                continue;
+            };
+            if query.exact && !member_lower.is_empty() && quality != 0 {
+                continue;
+            }
+            if let Some(kind) = &query.kind
+                && sym.kind != *kind
+            {
+                continue;
+            }
+            let site = classifier.site(&hit.occ.uri);
+            let origin_rank = workspace_symbol_origin_rank(site.origin);
+            if !workspace_symbol_scope_matches(query.scope, origin_rank) {
+                continue;
+            }
+            if let Some(filter) = module_filter
+                && !workspace_symbol_site_module_matches(
+                    index,
+                    workspace,
+                    &site,
+                    &hit.occ.uri,
+                    filter,
+                )
+            {
+                continue;
+            }
+            if !seen.insert((
+                hit.occ.uri.clone(),
+                sym.span.start.offset,
+                sym.span.end.offset,
+                sym.name.clone(),
+                sym.parent.clone(),
+            )) {
+                continue;
+            }
+            let relation = match hit.relation {
+                MemberRelation::Origin => "origin",
+                MemberRelation::Parent => "parent",
+            };
+            let declaration = match hit.declaration {
+                DeclarationKind::Inherit => "inherit",
+                DeclarationKind::Modded => "modded",
+            };
+            let declaration_rank = match hit.declaration {
+                DeclarationKind::Inherit => 0u8,
+                DeclarationKind::Modded => 1u8,
+            };
+            let Some((entry, lower)) =
+                build_workspace_symbol_entry(
+                    index,
+                    &hit.occ,
+                    site,
+                    Some(relation),
+                    Some(declaration),
+                    hit.depth,
+                )
+            else {
+                continue;
+            };
+            ranked.push((
+                quality,
+                hit.depth,
+                declaration_rank,
+                origin_rank,
+                lower,
+                entry,
+            ));
+        }
+    }
+    ranked.sort_by(|a, b| {
+        (
+            a.0,
+            a.1,
+            a.2,
+            a.3,
+            a.4.as_str(),
+            a.5.info.name.as_str(),
+            a.5.info.location.uri.as_str(),
+            a.5.info.location.range.start.line,
+            a.5.info.location.range.start.character,
+        )
+            .cmp(&(
+                b.0,
+                b.1,
+                b.2,
+                b.3,
+                b.4.as_str(),
+                b.5.info.name.as_str(),
+                b.5.info.location.uri.as_str(),
+                b.5.info.location.range.start.line,
+                b.5.info.location.range.start.character,
+            ))
+    });
+    let entries: Vec<WorkspaceSymbolEntry> = ranked
+        .into_iter()
+        .take(query.limit)
+        .map(|row| row.5)
+        .collect();
+    let hint = if entries.is_empty() {
+        Some(workspace_symbol_member_not_found_hint(
+            &canonical,
+            member_query,
+        ))
+    } else {
+        None
+    };
+    WorkspaceSymbolResult { entries, hint }
+}
+
+fn workspace_symbol_search(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    profile: u8,
+    query: &WorkspaceSymbolQuery,
+) -> WorkspaceSymbolResult {
+    let scope = match workspace {
+        Some(ws) => ws.global_scope(),
+        None => index.global_scope(),
+    };
+    let query_text = query.query.trim();
+    let class_field = query
+        .class
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let container_field = query
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mut classifier = WorkspaceSymbolClassifier::new(index, workspace);
+    let class_qualified =
+        class_field.is_some() || (container_field.is_none() && query_text.contains('.'));
+    if !class_qualified {
+        let entries = workspace_symbol_global_entries(
+            index,
+            workspace,
+            &scope,
+            profile,
+            query,
+            &mut classifier,
+        );
+        return WorkspaceSymbolResult {
+            entries,
+            hint: None,
+        };
+    }
+    let (class_part, member_query) = if let Some(class_name) = class_field {
+        match query_text.split_once('.') {
+            Some((_, member_part)) => (class_name.to_string(), member_part.trim().to_string()),
+            None => (class_name.to_string(), query_text.to_string()),
+        }
+    } else {
+        match query_text.split_once('.') {
+            Some((class_part, member_part)) => {
+                (class_part.trim().to_string(), member_part.trim().to_string())
+            }
+            None => (String::new(), query_text.to_string()),
+        }
+    };
+    workspace_symbol_hierarchy_search(
+        index,
+        workspace,
+        &scope,
+        profile,
+        query,
+        &class_part,
+        &member_query,
+        &mut classifier,
+    )
+}
+
+fn workspace_symbols(index: &SymbolIndex, query: &str) -> Vec<SymbolInformation> {
+    let query = WorkspaceSymbolQuery::default_search(query);
+    workspace_symbol_search(index, None, PROFILE_BOTH, &query)
+        .entries
+        .into_iter()
+        .map(|entry| entry.info)
+        .collect()
+}
+
+fn workspace_symbol_class_not_found_hint(
+    class_name: &str,
+    module_filter: Option<&str>,
+) -> String {
+    match module_filter {
+        Some(module) => {
+            format!("Класс '{class_name}' не найден в выбранном scope/module '{module}'.")
+        }
+        None => format!("Класс '{class_name}' не найден в выбранном scope/module."),
+    }
+}
+
+fn workspace_symbol_member_not_found_hint(class_name: &str, member_query: &str) -> String {
+    let member_trimmed = member_query.trim();
+    let member = if member_trimmed.is_empty() {
+        "<Member>"
+    } else {
+        member_trimmed
+    };
+    if class_name.eq_ignore_ascii_case("Class") {
+        format!(
+            "{member} не объявлен в Class (включая modded Class). Для глобального поиска: symbols {member} --exact [--scope root|deps]; для точного класса: symbols {member} --container <ClassName>; для override-семейства: implementation."
+        )
+    } else {
+        format!(
+            "{member} не объявлен в {class_name} (включая modded {class_name} и предков). Для глобального поиска: symbols {member} --exact [--scope root|deps]; для точного класса: symbols {member} --container {class_name}; для override-семейства: implementation."
+        )
+    }
+}
+
+fn parse_workspace_symbol_string_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> std::result::Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("'{key}' must be a string")),
+    }
+}
+
+fn parse_workspace_symbol_optional_name(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> std::result::Result<Option<String>, String> {
+    let Some(value) = parse_workspace_symbol_string_field(object, key)? else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("'{key}' must not be empty"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_workspace_symbol_scope(raw: &str) -> std::result::Result<SymbolScopeFilter, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "all" => Ok(SymbolScopeFilter::All),
+        "root" => Ok(SymbolScopeFilter::Root),
+        "deps" => Ok(SymbolScopeFilter::Deps),
+        other => Err(format!(
+            "unknown scope '{other}' (expected all, root or deps)"
+        )),
+    }
+}
+
+fn parse_workspace_symbol_kind(raw: &str) -> std::result::Result<SymbolKind, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "class" => Ok(SymbolKind::Class),
+        "enum" => Ok(SymbolKind::Enum),
+        "function" => Ok(SymbolKind::Function),
+        "method" => Ok(SymbolKind::Method),
+        "field" => Ok(SymbolKind::Field),
+        "variable" => Ok(SymbolKind::Variable),
+        "enumvariant" => Ok(SymbolKind::EnumVariant),
+        other => Err(format!(
+            "unknown kind '{other}' (expected class, enum, function, method, field, variable or enumvariant)"
+        )),
+    }
+}
+
+fn parse_workspace_symbol_limit(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<usize, String> {
+    let Some(value) = object.get("limit") else {
+        return Ok(WORKSPACE_SYMBOL_LIMIT);
+    };
+    if value.is_null() {
+        return Ok(WORKSPACE_SYMBOL_LIMIT);
+    }
+    let Some(number) = value.as_i64() else {
+        return Err("'limit' must be an integer".to_string());
+    };
+    if number < 0 {
+        return Err("'limit' must not be negative".to_string());
+    }
+    if number == 0 {
+        return Ok(WORKSPACE_SYMBOL_LIMIT);
+    }
+    if number > WORKSPACE_SYMBOL_MAX_LIMIT as i64 {
+        return Err(format!(
+            "'limit' must not exceed {WORKSPACE_SYMBOL_MAX_LIMIT}"
+        ));
+    }
+    Ok(number as usize)
+}
+
+fn parse_workspace_symbol_query(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<WorkspaceSymbolQuery, String> {
+    let empty = serde_json::Map::new();
+    let object = match value {
+        None | Some(serde_json::Value::Null) => &empty,
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => return Err("workspaceSymbols argument must be a JSON object".to_string()),
+    };
+    let query = match object.get("query") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(value)) => value.trim().to_string(),
+        Some(_) => return Err("'query' must be a string".to_string()),
+    };
+    let scope = match parse_workspace_symbol_string_field(object, "scope")? {
+        None => SymbolScopeFilter::All,
+        Some(raw) => parse_workspace_symbol_scope(&raw)?,
+    };
+    let class = parse_workspace_symbol_optional_name(object, "class")?;
+    let container = parse_workspace_symbol_optional_name(object, "container")?;
+    let module = parse_workspace_symbol_optional_name(object, "module")?;
+    if class.is_some() && container.is_some() {
+        return Err("'class' and 'container' cannot be used together".to_string());
+    }
+    if let Some(class_name) = class.as_deref()
+        && let Some((class_part, _)) = query.split_once('.')
+        && !class_part.trim().eq_ignore_ascii_case(class_name)
+    {
+        return Err(format!(
+            "query class '{}' does not match 'class' '{}'",
+            class_part.trim(),
+            class_name
+        ));
+    }
+    let exact = match object.get("exact") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => return Err("'exact' must be a boolean".to_string()),
+    };
+    let kind = match parse_workspace_symbol_string_field(object, "kind")? {
+        None => None,
+        Some(raw) => Some(parse_workspace_symbol_kind(&raw)?),
+    };
+    let limit = parse_workspace_symbol_limit(object)?;
+    Ok(WorkspaceSymbolQuery {
+        query,
+        scope,
+        class,
+        container,
+        module,
+        exact,
+        kind,
+        limit,
+    })
+}
+
+fn workspace_symbol_entry_json(entry: WorkspaceSymbolEntry) -> serde_json::Value {
+    let uri = entry.info.location.uri.to_string();
+    let range = entry.info.location.range;
+    let name = entry.info.name.clone();
+    let kind = entry.info.kind;
+    let container_name = entry.info.container_name.clone();
+    serde_json::json!({
+        "name": name,
+        "kind": kind,
+        "containerName": container_name,
+        "location": {
+            "uri": uri,
+            "range": range,
+        },
+        "origin": entry.origin,
+        "module": entry.module,
+        "relation": entry.relation,
+        "declaration": entry.declaration,
+    })
+}
+
+fn workspace_symbol_response_json(result: WorkspaceSymbolResult) -> serde_json::Value {
+    let symbols: Vec<serde_json::Value> = result
+        .entries
+        .into_iter()
+        .map(workspace_symbol_entry_json)
+        .collect();
+    serde_json::json!({
+        "symbols": symbols,
+        "hint": result.hint,
+    })
 }
 
 fn span_to_range(span: &crate::parser::Span) -> Range {
@@ -4044,6 +4838,7 @@ fn find_member_in_hierarchy_skip_uri<'a>(
 }
 
 const WORKSPACE_SYMBOL_LIMIT: usize = 200;
+const WORKSPACE_SYMBOL_MAX_LIMIT: usize = 1000;
 
 fn semantic_kind_to_lsp(kind: &SymbolKind) -> tower_lsp::lsp_types::SymbolKind {
     match kind {
@@ -5485,8 +6280,6 @@ fn build_rename_edit_with_workspace(
         return Err(message);
     }
 
-    let target_module = target_module_for_uri(index, workspace_ref, uri);
-
     // Renaming a method must also rename overrides in derived classes: their
     // usages resolve to `m:<Derived>:<method>` identities. Include those
     // identities only for classes that actually declare the method.
@@ -5743,7 +6536,10 @@ impl LanguageServer for Backend {
                 type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 execute_command_provider: Some(ExecuteCommandOptions {
-                    commands: vec![PROFILE_COMMAND.to_string()],
+                    commands: vec![
+                        PROFILE_COMMAND.to_string(),
+                        WORKSPACE_SYMBOLS_COMMAND.to_string(),
+                    ],
                     work_done_progress_options: Default::default(),
                 }),
                 rename_provider: Some(OneOf::Right(RenameOptions {
@@ -6053,6 +6849,32 @@ impl LanguageServer for Backend {
             };
             let ok = self.set_defines_profile(&profile).await;
             return Ok(Some(serde_json::Value::Bool(ok)));
+        }
+        if params.command == WORKSPACE_SYMBOLS_COMMAND {
+            let query = match parse_workspace_symbol_query(params.arguments.first()) {
+                Ok(query) => query,
+                Err(message) => {
+                    return Err(tower_lsp::jsonrpc::Error::invalid_params(message));
+                }
+            };
+            let mut log = self.request_log("workspace_symbol", String::new());
+            log.insert("command", serde_json::json!("workspaceSymbols"));
+            log.insert("query", serde_json::json!(query.query));
+            let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+            let result = {
+                let workspace_guard = self.workspace.read().unwrap();
+                let workspace_ref = workspace_guard.as_ref();
+                let index_guard = self.symbol_index.read().unwrap();
+                let Some(index) = index_guard.as_ref() else {
+                    return Ok(Some(serde_json::json!({
+                        "symbols": [],
+                        "hint": null,
+                    })));
+                };
+                workspace_symbol_search(index, workspace_ref, active_profile, &query)
+            };
+            log.insert("result_count", serde_json::json!(result.entries.len()));
+            return Ok(Some(workspace_symbol_response_json(result)));
         }
         Ok(None)
     }
@@ -6420,12 +7242,28 @@ impl LanguageServer for Backend {
         &self,
         params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
-        let _log = self.request_log("workspace_symbol", String::new());
+        let mut log = self.request_log("workspace_symbol", String::new());
+        log.insert("query", serde_json::json!(params.query));
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        Ok(Some(workspace_symbols(index, &params.query)))
+        let query = WorkspaceSymbolQuery::default_search(params.query.trim());
+        let result = workspace_symbol_search(index, workspace_ref, active_profile, &query);
+        log.insert(
+            "result_count",
+            serde_json::json!(result.entries.len()),
+        );
+        Ok(Some(
+            result
+                .entries
+                .into_iter()
+                .map(|entry| entry.info)
+                .collect(),
+        ))
     }
 
     async fn goto_implementation(
@@ -10603,5 +11441,843 @@ class Test {
         )
         .expect_err("dependency-root symbol rename must be refused");
         assert!(err.contains("dependency roots"), "{err}");
+    }
+
+    fn symbol_search_query(query: &str) -> WorkspaceSymbolQuery {
+        WorkspaceSymbolQuery::default_search(query)
+    }
+
+    fn symbol_search_with(
+        query: &str,
+        class: Option<&str>,
+        container: Option<&str>,
+        module: Option<&str>,
+    ) -> WorkspaceSymbolQuery {
+        let mut parsed = symbol_search_query(query);
+        parsed.class = class.map(str::to_string);
+        parsed.container = container.map(str::to_string);
+        parsed.module = module.map(str::to_string);
+        parsed
+    }
+
+    fn symbol_workspace(configs: &[(&str, &[&str])], dep_roots: &[&str]) -> Workspace {
+        let entries: Vec<(&str, &[&str], &[&str])> = configs
+            .iter()
+            .map(|(config, deps)| (*config, *deps, &[] as &[&str]))
+            .collect();
+        dup_workspace(&entries, dep_roots)
+    }
+
+    fn index_symbol_module_file(
+        index: &mut SymbolIndex,
+        module: &str,
+        path: &str,
+        code: &str,
+    ) -> String {
+        let uri = dup_uri(path);
+        index.index_text_with_options(
+            &uri,
+            code,
+            &HashSet::new(),
+            true,
+            Some(module.to_string()),
+        );
+        uri
+    }
+
+    fn symbol_entry_tuples(
+        entries: &[WorkspaceSymbolEntry],
+    ) -> Vec<(String, String, String, String, String, String)> {
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.info.name.clone(),
+                    entry.info.container_name.clone().unwrap_or_default(),
+                    entry.module.clone(),
+                    entry.origin.to_string(),
+                    entry.relation.unwrap_or("").to_string(),
+                    entry.declaration.unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn symbol_class_fixture() -> (Workspace, SymbolIndex) {
+        let mod_a = "/proj/src/mods/OneShotDevaliada/config.cpp";
+        let mod_b = "/proj/src/mods/tR_Custom/config.cpp";
+        let ws = symbol_workspace(&[(mod_a, &[]), (mod_b, &[mod_a])], &["/dep"]);
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        index_symbol_module_file(
+            &mut index,
+            "/dep/config.cpp",
+            "/dep/enscript.c",
+            "class Class\n{\n    static Class Cast(Class from) { return from; }\n    void MethodA() {}\n}\nclass ExpansionZone\n{\n    void Check() {}\n}\n",
+        );
+        index_symbol_module_file(
+            &mut index,
+            mod_a,
+            "/proj/src/mods/OneShotDevaliada/4_World/OSD_ObjectiveDispatch.c",
+            "class OSD_Base\n{\n    void BaseMethod() {}\n    void Check() {}\n}\nclass OSD_ObjectiveDispatch extends OSD_Base\n{\n    void Check() {}\n    void CHECK_BACKWARD_OK() {}\n    int m_Field;\n}\nclass ItemBase\n{\n}\nclass PlayerBase extends ItemBase\n{\n}\n",
+        );
+        index_symbol_module_file(
+            &mut index,
+            mod_b,
+            "/proj/src/mods/tR_Custom/4_World/BanditCamp/OSD_ObjectiveDispatch_BanditCamp.c",
+            "modded class OSD_ObjectiveDispatch\n{\n    override void Check() {}\n}\n",
+        );
+        index.resolve_identities();
+        (ws, index)
+    }
+
+    #[test]
+    fn test_workspace_symbols_project_first_and_match_quality() {
+        let ws = symbol_workspace(&[("/proj/src/mods/ModA/config.cpp", &[])], &["/dep"]);
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        let dep_uri = index_symbol_module_file(
+            &mut index,
+            "/dep/config.cpp",
+            "/dep/scripts/Check.c",
+            "class Check {}\n",
+        );
+        let project_uri = index_symbol_module_file(
+            &mut index,
+            "/proj/src/mods/ModA/config.cpp",
+            "/proj/src/mods/ModA/4_World/Check.c",
+            "class Check {}\nclass CheckPrefix {}\nclass MyCheck {}\n",
+        );
+
+        let result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Check"),
+        );
+        let summary: Vec<(String, String, &'static str)> = result
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.info.name.clone(),
+                    entry.info.location.uri.to_string(),
+                    entry.origin,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary[0],
+            ("Check".to_string(), project_uri.clone(), "project")
+        );
+        assert_eq!(summary[1], ("Check".to_string(), dep_uri.clone(), "dep"));
+        assert_eq!(summary[2].0, "CheckPrefix");
+        assert_eq!(summary[3].0, "MyCheck");
+        assert!(result.hint.is_none());
+        assert_eq!(result.entries[0].module, "ModA");
+        assert_eq!(result.entries[1].module, "dep");
+    }
+
+    #[test]
+    fn test_workspace_symbols_limit_applies_after_filters_and_ranking() {
+        let ws = symbol_workspace(&[("/proj/src/mods/ModA/config.cpp", &[])], &["/dep"]);
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        let mut dep_code = String::new();
+        for index_value in 0..250 {
+            dep_code.push_str(&format!("class CheckDep{index_value} {{}}\n"));
+        }
+        index_symbol_module_file(
+            &mut index,
+            "/dep/config.cpp",
+            "/dep/scripts/Many.c",
+            &dep_code,
+        );
+        let project_uri = index_symbol_module_file(
+            &mut index,
+            "/proj/src/mods/ModA/config.cpp",
+            "/proj/src/mods/ModA/4_World/Check.c",
+            "class Check {}\n",
+        );
+
+        let result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Check"),
+        );
+        assert_eq!(result.entries.len(), WORKSPACE_SYMBOL_LIMIT);
+        assert_eq!(result.entries[0].info.name, "Check");
+        assert_eq!(result.entries[0].info.location.uri.to_string(), project_uri);
+        assert_eq!(result.entries[0].origin, "project");
+
+        let mut limited = symbol_search_query("Check");
+        limited.limit = 5;
+        let limited_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &limited);
+        assert_eq!(limited_result.entries.len(), 5);
+        assert_eq!(limited_result.entries[0].info.name, "Check");
+        assert_eq!(limited_result.entries[0].origin, "project");
+
+        let mut root_only = symbol_search_query("Check");
+        root_only.scope = SymbolScopeFilter::Root;
+        let root_result = workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &root_only);
+        assert_eq!(root_result.entries.len(), 1);
+        assert_eq!(
+            root_result.entries[0].info.location.uri.to_string(),
+            project_uri
+        );
+    }
+
+    #[test]
+    fn test_workspace_symbols_class_method_hierarchy_and_filters() {
+        let (ws, index) = symbol_class_fixture();
+
+        let dispatch = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("OSD_ObjectiveDispatch.Check"),
+        );
+        let dispatch_tuples = symbol_entry_tuples(&dispatch.entries);
+        let expected_exact = vec![
+            (
+                "Check".to_string(),
+                "OSD_ObjectiveDispatch".to_string(),
+                "OneShotDevaliada".to_string(),
+                "project".to_string(),
+                "origin".to_string(),
+                "inherit".to_string(),
+            ),
+            (
+                "Check".to_string(),
+                "OSD_ObjectiveDispatch".to_string(),
+                "tR_Custom".to_string(),
+                "project".to_string(),
+                "origin".to_string(),
+                "modded".to_string(),
+            ),
+            (
+                "Check".to_string(),
+                "OSD_Base".to_string(),
+                "OneShotDevaliada".to_string(),
+                "project".to_string(),
+                "parent".to_string(),
+                "inherit".to_string(),
+            ),
+        ];
+        assert_eq!(dispatch_tuples.len(), 4, "{:?}", dispatch_tuples);
+        assert_eq!(&dispatch_tuples[..3], expected_exact.as_slice());
+        assert_eq!(
+            dispatch_tuples[3],
+            (
+                "CHECK_BACKWARD_OK".to_string(),
+                "OSD_ObjectiveDispatch".to_string(),
+                "OneShotDevaliada".to_string(),
+                "project".to_string(),
+                "origin".to_string(),
+                "inherit".to_string(),
+            )
+        );
+        assert!(dispatch.hint.is_none());
+
+        let mut exact_dispatch_query = symbol_search_query("OSD_ObjectiveDispatch.Check");
+        exact_dispatch_query.exact = true;
+        let exact_dispatch = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &exact_dispatch_query,
+        );
+        assert_eq!(
+            symbol_entry_tuples(&exact_dispatch.entries),
+            expected_exact
+        );
+
+        let class_check = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Class.Check"),
+        );
+        assert!(class_check.entries.is_empty());
+        assert_eq!(
+            class_check.hint.as_deref(),
+            Some("Check не объявлен в Class (включая modded Class). Для глобального поиска: symbols Check --exact [--scope root|deps]; для точного класса: symbols Check --container <ClassName>; для override-семейства: implementation.")
+        );
+
+        let other_missing = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("OSD_ObjectiveDispatch.NoSuch"),
+        );
+        assert!(other_missing.entries.is_empty());
+        assert_eq!(
+            other_missing.hint.as_deref(),
+            Some("NoSuch не объявлен в OSD_ObjectiveDispatch (включая modded OSD_ObjectiveDispatch и предков). Для глобального поиска: symbols NoSuch --exact [--scope root|deps]; для точного класса: symbols NoSuch --container OSD_ObjectiveDispatch; для override-семейства: implementation.")
+        );
+
+        let missing_class = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("NoSuchClass.Check"),
+        );
+        assert!(missing_class.entries.is_empty());
+        assert_eq!(
+            missing_class.hint.as_deref(),
+            Some("Класс 'NoSuchClass' не найден в выбранном scope/module.")
+        );
+
+        let item_cast = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("ItemBase.Cast"),
+        );
+        assert_eq!(
+            symbol_entry_tuples(&item_cast.entries),
+            vec![(
+                "Cast".to_string(),
+                "Class".to_string(),
+                "dep".to_string(),
+                "dep".to_string(),
+                "parent".to_string(),
+                "inherit".to_string(),
+            )]
+        );
+
+        let player_cast = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("Cast", Some("PlayerBase"), None, None),
+        );
+        assert_eq!(
+            symbol_entry_tuples(&player_cast.entries),
+            vec![(
+                "Cast".to_string(),
+                "Class".to_string(),
+                "dep".to_string(),
+                "dep".to_string(),
+                "parent".to_string(),
+                "inherit".to_string(),
+            )]
+        );
+
+        let all_members = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("", Some("OSD_ObjectiveDispatch"), None, None),
+        );
+        let all_tuples = symbol_entry_tuples(&all_members.entries);
+        assert!(all_tuples.iter().any(|tuple| {
+            tuple.0 == "Cast"
+                && tuple.1 == "Class"
+                && tuple.3 == "dep"
+                && tuple.4 == "parent"
+                && tuple.5 == "inherit"
+        }));
+        assert!(all_tuples
+            .iter()
+            .any(|tuple| tuple.0 == "BaseMethod" && tuple.1 == "OSD_Base"));
+        assert!(all_tuples
+            .iter()
+            .any(|tuple| tuple.0 == "m_Field" && tuple.1 == "OSD_ObjectiveDispatch"));
+
+        let mut container_query =
+            symbol_search_with("Check", None, Some("OSD_ObjectiveDispatch"), None);
+        container_query.exact = true;
+        let container_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &container_query,
+        );
+        let container_tuples = symbol_entry_tuples(&container_result.entries);
+        assert_eq!(container_tuples.len(), 2, "{:?}", container_tuples);
+        assert!(container_tuples
+            .iter()
+            .all(|tuple| tuple.1 == "OSD_ObjectiveDispatch"));
+        assert!(container_tuples
+            .iter()
+            .all(|tuple| tuple.4.is_empty() && tuple.5.is_empty()));
+        assert!(container_result
+            .entries
+            .iter()
+            .all(|entry| entry.relation.is_none() && entry.declaration.is_none()));
+
+        let mut exact_query = symbol_search_query("Check");
+        exact_query.exact = true;
+        let exact_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &exact_query);
+        assert!(!exact_result.entries.is_empty());
+        assert!(exact_result
+            .entries
+            .iter()
+            .all(|entry| entry.info.name == "Check"));
+
+        let mut exact_empty = symbol_search_query("");
+        exact_empty.exact = true;
+        let exact_empty_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &exact_empty);
+        assert!(exact_empty_result.entries.is_empty());
+
+        let mut kind_query = symbol_search_with("", Some("OSD_ObjectiveDispatch"), None, None);
+        kind_query.kind = Some(SymbolKind::Method);
+        let methods_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &kind_query);
+        assert!(!methods_result.entries.is_empty());
+        assert!(methods_result
+            .entries
+            .iter()
+            .all(|entry| entry.info.kind == tower_lsp::lsp_types::SymbolKind::METHOD));
+        assert!(methods_result
+            .entries
+            .iter()
+            .all(|entry| entry.info.name != "m_Field"));
+
+        let mut module_a_query = symbol_search_with(
+            "OSD_ObjectiveDispatch.Check",
+            None,
+            None,
+            Some("OneShotDevaliada"),
+        );
+        module_a_query.exact = true;
+        let module_a_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &module_a_query,
+        );
+        let module_a_tuples = symbol_entry_tuples(&module_a_result.entries);
+        assert_eq!(module_a_tuples.len(), 2, "{:?}", module_a_tuples);
+        assert!(module_a_tuples
+            .iter()
+            .all(|tuple| tuple.2 == "OneShotDevaliada"));
+
+        let module_b_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("OSD_ObjectiveDispatch.Check", None, None, Some("tR_Custom")),
+        );
+        assert_eq!(
+            symbol_entry_tuples(&module_b_result.entries),
+            vec![(
+                "Check".to_string(),
+                "OSD_ObjectiveDispatch".to_string(),
+                "tR_Custom".to_string(),
+                "project".to_string(),
+                "origin".to_string(),
+                "modded".to_string(),
+            )]
+        );
+
+        let global_module_a = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("Check", None, None, Some("OneShotDevaliada")),
+        );
+        assert!(global_module_a
+            .entries
+            .iter()
+            .all(|entry| entry.module == "OneShotDevaliada"));
+
+        let missing_module = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with(
+                "Check",
+                Some("OSD_ObjectiveDispatch"),
+                None,
+                Some("NoSuchModule"),
+            ),
+        );
+        assert!(missing_module.entries.is_empty());
+        assert!(missing_module
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("NoSuchModule")));
+
+        let expansion_zone = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("ExpansionZone.Check"),
+        );
+        assert_eq!(expansion_zone.entries.len(), 1);
+        assert_eq!(expansion_zone.entries[0].origin, "dep");
+        assert_eq!(expansion_zone.entries[0].module, "dep");
+
+        let mut root_only = symbol_search_query("Check");
+        root_only.scope = SymbolScopeFilter::Root;
+        let root_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &root_only);
+        assert!(!root_result.entries.is_empty());
+        assert!(root_result
+            .entries
+            .iter()
+            .all(|entry| entry.origin == "project"));
+
+        let mut deps_only = symbol_search_query("Check");
+        deps_only.scope = SymbolScopeFilter::Deps;
+        let deps_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &deps_only);
+        assert_eq!(deps_result.entries.len(), 1);
+        assert_eq!(deps_result.entries[0].info.name, "Check");
+        assert_eq!(
+            deps_result.entries[0].info.container_name.as_deref(),
+            Some("ExpansionZone")
+        );
+    }
+
+    #[test]
+    fn test_workspace_symbols_duplicate_class_candidates_and_container() {
+        let mod_a = "/proj/src/mods/ModA/config.cpp";
+        let mod_b = "/proj/src/mods/ModB/config.cpp";
+        let ws = symbol_workspace(&[(mod_a, &[]), (mod_b, &[])], &[]);
+        let mut index = SymbolIndex::default();
+        index_symbol_module_file(
+            &mut index,
+            mod_a,
+            "/proj/src/mods/ModA/4_World/DupA.c",
+            "class BaseA\n{\n    void ParentMethod() {}\n}\nclass Dup extends BaseA\n{\n    void Method() {}\n}\n",
+        );
+        index_symbol_module_file(
+            &mut index,
+            mod_b,
+            "/proj/src/mods/ModB/4_World/DupB.c",
+            "class BaseB\n{\n    void OtherParent() {}\n}\nclass Dup extends BaseB\n{\n    void Method() {}\n    void Extra() {}\n}\n",
+        );
+
+        let method_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Dup.Method"),
+        );
+        let method_tuples = symbol_entry_tuples(&method_result.entries);
+        assert_eq!(method_tuples.len(), 3, "{:?}", method_tuples);
+        assert_eq!(method_tuples[0].0, "Method");
+        assert_eq!(method_tuples[1].0, "Method");
+        assert!(method_tuples[..2]
+            .iter()
+            .any(|tuple| tuple.2 == "ModA" && tuple.4 == "origin" && tuple.5 == "inherit"));
+        assert!(method_tuples[..2]
+            .iter()
+            .any(|tuple| tuple.2 == "ModB" && tuple.4 == "origin" && tuple.5 == "inherit"));
+        assert_eq!(
+            method_tuples[2],
+            (
+                "ParentMethod".to_string(),
+                "BaseA".to_string(),
+                "ModA".to_string(),
+                "project".to_string(),
+                "parent".to_string(),
+                "inherit".to_string(),
+            )
+        );
+
+        let mut exact_method_query = symbol_search_query("Dup.Method");
+        exact_method_query.exact = true;
+        let exact_method = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &exact_method_query,
+        );
+        let exact_method_tuples = symbol_entry_tuples(&exact_method.entries);
+        assert_eq!(exact_method_tuples.len(), 2, "{:?}", exact_method_tuples);
+        assert!(exact_method_tuples
+            .iter()
+            .any(|tuple| tuple.0 == "Method"
+                && tuple.2 == "ModA"
+                && tuple.4 == "origin"
+                && tuple.5 == "inherit"));
+        assert!(exact_method_tuples
+            .iter()
+            .any(|tuple| tuple.0 == "Method"
+                && tuple.2 == "ModB"
+                && tuple.4 == "origin"
+                && tuple.5 == "inherit"));
+
+        let mut narrowed_query = symbol_search_with("Dup.Method", None, None, Some("ModA"));
+        narrowed_query.exact = true;
+        let narrowed = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &narrowed_query,
+        );
+        let narrowed_tuples = symbol_entry_tuples(&narrowed.entries);
+        assert_eq!(narrowed_tuples.len(), 1, "{:?}", narrowed_tuples);
+        assert_eq!(narrowed_tuples[0].0, "Method");
+        assert_eq!(narrowed_tuples[0].2, "ModA");
+
+        let parent_a = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("ParentMethod", Some("Dup"), None, None),
+        );
+        let parent_a_tuples = symbol_entry_tuples(&parent_a.entries);
+        assert_eq!(parent_a_tuples.len(), 1, "{:?}", parent_a_tuples);
+        assert_eq!(parent_a_tuples[0].1, "BaseA");
+        assert_eq!(parent_a_tuples[0].2, "ModA");
+        assert_eq!(parent_a_tuples[0].4, "parent");
+
+        let parent_b = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("OtherParent", Some("Dup"), None, None),
+        );
+        let parent_b_tuples = symbol_entry_tuples(&parent_b.entries);
+        assert_eq!(parent_b_tuples.len(), 1, "{:?}", parent_b_tuples);
+        assert_eq!(parent_b_tuples[0].1, "BaseB");
+        assert_eq!(parent_b_tuples[0].2, "ModB");
+
+        let container = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_with("", None, Some("Dup"), None),
+        );
+        let container_tuples = symbol_entry_tuples(&container.entries);
+        assert_eq!(container_tuples.len(), 3, "{:?}", container_tuples);
+        assert!(container_tuples.iter().all(|tuple| tuple.1 == "Dup"));
+        assert!(container_tuples
+            .iter()
+            .any(|tuple| tuple.0 == "Extra" && tuple.2 == "ModB"));
+        assert!(container_tuples
+            .iter()
+            .all(|tuple| tuple.0 != "ParentMethod" && tuple.0 != "OtherParent"));
+    }
+
+    #[test]
+    fn test_parse_workspace_symbol_query_validation() {
+        let defaults = parse_workspace_symbol_query(None).unwrap();
+        assert_eq!(defaults.query, "");
+        assert_eq!(defaults.scope, SymbolScopeFilter::All);
+        assert!(defaults.class.is_none());
+        assert!(defaults.container.is_none());
+        assert!(defaults.module.is_none());
+        assert!(!defaults.exact);
+        assert!(defaults.kind.is_none());
+        assert_eq!(defaults.limit, WORKSPACE_SYMBOL_LIMIT);
+
+        let value = serde_json::json!({
+            "query": " Check ",
+            "scope": "ROOT",
+            "class": " OSD_ObjectiveDispatch ",
+            "exact": true,
+            "kind": "Method",
+            "module": " OneShotDevaliada ",
+            "limit": 5,
+        });
+        let parsed = parse_workspace_symbol_query(Some(&value)).unwrap();
+        assert_eq!(parsed.query, "Check");
+        assert_eq!(parsed.scope, SymbolScopeFilter::Root);
+        assert_eq!(parsed.class.as_deref(), Some("OSD_ObjectiveDispatch"));
+        assert_eq!(parsed.module.as_deref(), Some("OneShotDevaliada"));
+        assert!(parsed.exact);
+        assert_eq!(parsed.kind, Some(SymbolKind::Method));
+        assert_eq!(parsed.limit, 5);
+
+        let matching_class_query = serde_json::json!({
+            "query": "osd_objectivedispatch.check",
+            "class": "OSD_ObjectiveDispatch",
+        });
+        assert!(parse_workspace_symbol_query(Some(&matching_class_query)).is_ok());
+
+        let zero_limit = serde_json::json!({"limit": 0});
+        assert_eq!(
+            parse_workspace_symbol_query(Some(&zero_limit))
+                .unwrap()
+                .limit,
+            WORKSPACE_SYMBOL_LIMIT
+        );
+        let max_limit = serde_json::json!({"limit": 1000});
+        assert_eq!(
+            parse_workspace_symbol_query(Some(&max_limit))
+                .unwrap()
+                .limit,
+            1000
+        );
+
+        let invalid_cases = vec![
+            serde_json::json!({"class": "A", "container": "B"}),
+            serde_json::json!({"class": "A", "query": "B.M"}),
+            serde_json::json!({"scope": "unknown"}),
+            serde_json::json!({"scope": ""}),
+            serde_json::json!({"kind": "parameter"}),
+            serde_json::json!({"kind": "constructor"}),
+            serde_json::json!({"limit": 1001}),
+            serde_json::json!({"limit": -1}),
+            serde_json::json!({"limit": 1.5}),
+            serde_json::json!({"limit": "5"}),
+            serde_json::json!({"class": ""}),
+            serde_json::json!({"container": "  "}),
+            serde_json::json!({"module": ""}),
+            serde_json::json!({"query": 123}),
+            serde_json::json!({"exact": "yes"}),
+            serde_json::json!("not-an-object"),
+        ];
+        for value in invalid_cases {
+            assert!(
+                parse_workspace_symbol_query(Some(&value)).is_err(),
+                "expected error for {value}"
+            );
+        }
+
+        let kinds = [
+            ("class", SymbolKind::Class),
+            ("enum", SymbolKind::Enum),
+            ("function", SymbolKind::Function),
+            ("method", SymbolKind::Method),
+            ("field", SymbolKind::Field),
+            ("variable", SymbolKind::Variable),
+            ("enumvariant", SymbolKind::EnumVariant),
+        ];
+        for (raw, expected) in kinds {
+            let value = serde_json::json!({"kind": raw});
+            assert_eq!(
+                parse_workspace_symbol_query(Some(&value)).unwrap().kind,
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn test_workspace_symbols_profile_visibility() {
+        let mod_a = "/proj/src/mods/ModA/config.cpp";
+        let ws = symbol_workspace(&[(mod_a, &[])], &[]);
+        let uri = dup_uri("/proj/src/mods/ModA/4_World/Profile.c");
+        let code = "class ProfileClass\n{\n    void Common() {}\n#ifdef SERVER\n    void ServerOnly() {}\n#endif\n#ifndef SERVER\n    void ClientOnly() {}\n#endif\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let profiles = vec![(empty, PROFILE_CLIENT), (server, PROFILE_SERVER)];
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(&uri, code, &profiles, true, Some(mod_a.to_string()));
+        index.resolve_identities();
+
+        let client_server_only = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_CLIENT,
+            &symbol_search_query("ServerOnly"),
+        );
+        assert!(client_server_only.entries.is_empty());
+        let server_server_only = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_SERVER,
+            &symbol_search_query("ServerOnly"),
+        );
+        assert_eq!(server_server_only.entries.len(), 1);
+        assert_eq!(server_server_only.entries[0].info.name, "ServerOnly");
+
+        let client_only = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_CLIENT,
+            &symbol_search_query("ClientOnly"),
+        );
+        assert_eq!(client_only.entries.len(), 1);
+        let server_client_only = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_SERVER,
+            &symbol_search_query("ClientOnly"),
+        );
+        assert!(server_client_only.entries.is_empty());
+
+        let client_hierarchy = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_CLIENT,
+            &symbol_search_query("ProfileClass.ServerOnly"),
+        );
+        assert!(client_hierarchy.entries.is_empty());
+        assert!(client_hierarchy.hint.is_some());
+        let server_hierarchy = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_SERVER,
+            &symbol_search_query("ProfileClass.ServerOnly"),
+        );
+        assert_eq!(server_hierarchy.entries.len(), 1);
+        assert_eq!(server_hierarchy.entries[0].info.name, "ServerOnly");
+        assert_eq!(server_hierarchy.entries[0].relation, Some("origin"));
+        assert_eq!(server_hierarchy.entries[0].declaration, Some("inherit"));
+    }
+
+    #[test]
+    fn test_workspace_symbols_json_shapes() {
+        let (ws, index) = symbol_class_fixture();
+
+        let standard = workspace_symbols(&index, "Check");
+        assert!(!standard.is_empty());
+        let standard_json = serde_json::to_value(&standard[0]).unwrap();
+        let standard_object = standard_json.as_object().unwrap();
+        for field in ["origin", "module", "relation", "declaration", "hint"] {
+            assert!(
+                !standard_object.contains_key(field),
+                "unexpected {field} in standard symbol"
+            );
+        }
+        assert!(standard_object.contains_key("name"));
+        assert!(standard_object.contains_key("kind"));
+        assert!(standard_object.contains_key("location"));
+
+        let global_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Check"),
+        );
+        let global_json = workspace_symbol_response_json(global_result);
+        let first = &global_json["symbols"][0];
+        assert_eq!(first["name"], "Check");
+        assert!(first["kind"].is_number());
+        assert!(first["origin"].is_string());
+        assert!(first["module"].is_string());
+        assert!(first["relation"].is_null());
+        assert!(first["declaration"].is_null());
+        assert!(first["location"]["uri"].is_string());
+        assert!(first["location"]["range"]["start"]["line"].is_number());
+        assert!(global_json["hint"].is_null());
+
+        let hierarchy_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("PlayerBase.Cast"),
+        );
+        let hierarchy_json = workspace_symbol_response_json(hierarchy_result);
+        let cast = &hierarchy_json["symbols"][0];
+        assert_eq!(cast["name"], "Cast");
+        assert_eq!(cast["containerName"], "Class");
+        assert_eq!(cast["origin"], "dep");
+        assert_eq!(cast["module"], "dep");
+        assert_eq!(cast["relation"], "parent");
+        assert_eq!(cast["declaration"], "inherit");
+
+        let empty_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Class.Check"),
+        );
+        let empty_json = workspace_symbol_response_json(empty_result);
+        assert!(empty_json["symbols"].as_array().unwrap().is_empty());
+        assert!(empty_json["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("не объявлен в Class")));
     }
 }

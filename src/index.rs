@@ -1466,6 +1466,30 @@ impl SymbolIndex {
             .cloned()
     }
 
+    /// Dependency-root directories known to the index (vanilla/Expansion/...).
+    pub fn dependency_roots(&self) -> &[PathBuf] {
+        &self.dependency_roots
+    }
+
+    /// Whether a file URI belongs to a dependency root (its file path or its
+    /// owning module config path lies under one of `dependency_roots`).
+    pub fn is_dependency_uri(&self, uri: &str) -> bool {
+        if let Some(path) = uri_to_path(uri)
+            && self
+                .dependency_roots
+                .iter()
+                .any(|root| path.starts_with(root))
+        {
+            return true;
+        }
+        self.preferred_module_for_uri(uri).is_some_and(|module| {
+            let module_path = Path::new(&module);
+            self.dependency_roots
+                .iter()
+                .any(|root| module_path.starts_with(root))
+        })
+    }
+
     /// Whether `dependency` is a direct or transitive dependency of `module`
     /// (`requiredAddons[]` chain).
     pub(crate) fn is_transitive_dependency_of(&self, module: &str, dependency: &str) -> bool {
@@ -7129,5 +7153,28 @@ mod class_hierarchy_tests {
         assert!(index
             .class_declaring_modules("NoSuch", &scope_a, PROFILE_BOTH)
             .is_empty());
+    }
+
+    #[test]
+    fn dependency_uri_classification_and_roots() {
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        index_file(
+            &mut index,
+            "file:///dep/scripts/Vanilla.c",
+            "class Vanilla {}\n",
+            "/dep/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "class A {}\n",
+            "/modA/config.cpp",
+        );
+        assert_eq!(index.dependency_roots().len(), 1);
+        assert_eq!(index.dependency_roots()[0], PathBuf::from("/dep"));
+        assert!(index.is_dependency_uri("file:///dep/scripts/Vanilla.c"));
+        assert!(index.is_dependency_uri("file:///dep/other/NoModule.c"));
+        assert!(!index.is_dependency_uri("file:///modA/A.c"));
     }
 }
