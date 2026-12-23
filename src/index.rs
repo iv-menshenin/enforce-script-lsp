@@ -11,7 +11,7 @@ use crate::parser::{
     Parser, Program, Span, Statement, TypeRef,
 };
 use crate::semantic::{GlobalEnvironment, Symbol, SymbolKind};
-use crate::workspace::Workspace;
+use crate::workspace::{ModuleScope, Workspace};
 
 /// Visibility profile bitmasks: declarations parsed with the client define set
 /// are visible only in the client profile, server-branch declarations only in
@@ -173,6 +173,9 @@ pub struct SymbolIndex {
     /// Indexed file URI → owning module key (`config.cpp` path). Used to
     /// prefer same-module declarations when classes are duplicated across mods.
     module_by_uri: HashMap<String, String>,
+    /// Dependency-root directories (vanilla/Expansion/...): files under these
+    /// roots are visible to every scope with `all_dependency_roots`.
+    dependency_roots: Vec<PathBuf>,
     /// Per-file hash of declarations relevant to `GlobalEnvironment` (types,
     /// members, parameters, class parents, module key — not body/spans except
     /// class declaration positions). Used to keep the env cache valid across
@@ -333,6 +336,7 @@ impl SymbolIndex {
         let Some(first) = workspaces.first() else {
             return index;
         };
+        index.dependency_roots = first.dependency_roots.clone();
 
         // Sort roots/dirs so indexing (and therefore duplicate-name precedence)
         // is deterministic across runs and processes.
@@ -631,6 +635,216 @@ impl SymbolIndex {
         map.get(class).cloned().flatten()
     }
 
+    /// Full scope over every module known to the index plus all dependency
+    /// roots; used when no workspace model is available.
+    #[allow(dead_code)] // used by scope-aware navigation (next step)
+    pub fn global_scope(&self) -> ModuleScope {
+        ModuleScope {
+            modules: self
+                .module_by_uri
+                .values()
+                .cloned()
+                .collect::<HashSet<String>>(),
+            all_dependency_roots: true,
+        }
+    }
+
+    fn module_visible_in_scope(&self, module: &str, scope: &ModuleScope) -> bool {
+        if scope.modules.contains(module) {
+            return true;
+        }
+        scope.all_dependency_roots
+            && self
+                .dependency_roots
+                .iter()
+                .any(|root| Path::new(module).starts_with(root))
+    }
+
+    /// Whether a file URI is visible in `scope`: files under a dependency root
+    /// are visible iff `scope.all_dependency_roots`; other files follow their
+    /// owning `config.cpp` module; files outside any `config.cpp` and non-file
+    /// URIs stay visible (full-scope fallback).
+    pub fn uri_visible_in_scope(&self, uri: &str, scope: &ModuleScope) -> bool {
+        let Some(path) = uri_to_path(uri) else {
+            return true;
+        };
+        if self
+            .dependency_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
+            return scope.all_dependency_roots;
+        }
+        if let Some(module) = self.module_by_uri.get(uri) {
+            return self.module_visible_in_scope(module, scope);
+        }
+        let canonical = url::Url::from_file_path(&path)
+            .ok()
+            .map(|url| url.to_string());
+        if let Some(module) = canonical
+            .as_deref()
+            .and_then(|canonical_uri| self.module_by_uri.get(canonical_uri))
+        {
+            return self.module_visible_in_scope(module, scope);
+        }
+        true
+    }
+
+    /// Whether an indexed occurrence is visible in `scope` and `profile`.
+    pub fn symbol_visible(
+        &self,
+        occ: &IndexedSymbol,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> bool {
+        occ.visible_in_profile(profile) && self.uri_visible_in_scope(&occ.uri, scope)
+    }
+
+    /// Whether an indexed usage is visible in `scope` and `profile`.
+    #[allow(dead_code)] // used by scope-aware find-references (next step)
+    pub fn usage_visible(
+        &self,
+        usage: &IndexedUsage,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> bool {
+        usage.visible_in_profile(profile) && self.uri_visible_in_scope(&usage.uri, scope)
+    }
+
+    /// Occurrences of `name` visible in `scope` and `profile`.
+    pub fn lookup_in_scope(
+        &self,
+        name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<&IndexedSymbol> {
+        self.lookup(name)
+            .iter()
+            .filter(|occ| self.symbol_visible(occ, scope, profile))
+            .collect()
+    }
+
+    fn uri_visible_cached(
+        &self,
+        uri: &str,
+        scope: &ModuleScope,
+        visibility: &mut HashMap<String, bool>,
+    ) -> bool {
+        if let Some(&visible) = visibility.get(uri) {
+            return visible;
+        }
+        let visible = self.uri_visible_in_scope(uri, scope);
+        visibility.insert(uri.to_string(), visible);
+        visible
+    }
+
+    fn class_parent_entry_in_scope(
+        &self,
+        class: &str,
+        scope: &ModuleScope,
+        profile: u8,
+        visibility: &mut HashMap<String, bool>,
+    ) -> Option<Option<String>> {
+        let Some(entries) = self.class_ops_by_name.get(class) else {
+            return self.class_parents.get(class).cloned();
+        };
+        let mut visible_entries: Vec<&ClassOpEntry> = entries
+            .iter()
+            .filter(|entry| {
+                profile_matches(entry.profile_mask, profile)
+                    && self.uri_visible_cached(&entry.uri, scope, visibility)
+            })
+            .collect();
+        if visible_entries.is_empty() {
+            return None;
+        }
+        visible_entries.sort_by(|a, b| a.uri.cmp(&b.uri));
+        let mut effective: Option<Option<String>> = None;
+        for entry in visible_entries {
+            match &entry.op {
+                ClassParentOp::Class {
+                    extends, is_modded, ..
+                } => {
+                    if *is_modded && extends.is_none() {
+                        if effective.is_none() {
+                            effective = Some(None);
+                        }
+                    } else {
+                        effective = Some(extends.clone());
+                    }
+                }
+                ClassParentOp::Alias { target, .. } => {
+                    if effective.is_none() {
+                        effective = Some(Some(target.clone()));
+                    }
+                }
+            }
+        }
+        effective
+    }
+
+    /// Effective parent of `class` considering only declarations visible in
+    /// `scope` and `profile`. Returns `None` when the class is not declared in
+    /// the visible scope/profile; a visible class without a parent is `None`
+    /// as well (use `class_decl_parents_in_scope` for per-declaration data).
+    pub fn class_parent_in_scope(
+        &self,
+        class: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Option<String> {
+        let mut visibility = HashMap::new();
+        self.class_parent_entry_in_scope(class, scope, profile, &mut visibility)
+            .flatten()
+    }
+
+    /// `(uri, parent)` class declarations of `class_name` visible in `scope`
+    /// and `profile` (`PROFILE_BOTH` matches every declaration).
+    pub fn class_decl_parents_in_scope(
+        &self,
+        class_name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<(String, Option<String>)> {
+        let mut visibility = HashMap::new();
+        let mut result = Vec::new();
+        let Some(decls) = self.class_decl_parents.get(class_name) else {
+            return result;
+        };
+        for decl in decls {
+            if profile != PROFILE_BOTH && !profile_matches(decl.profiles, profile) {
+                continue;
+            }
+            if !self.uri_visible_cached(&decl.uri, scope, &mut visibility) {
+                continue;
+            }
+            result.push((decl.uri.clone(), decl.parent.clone()));
+        }
+        result
+    }
+
+    fn class_decl_parent_for_uri_in_scope(
+        &self,
+        class_name: &str,
+        uri: &str,
+        scope: &ModuleScope,
+        profile: u8,
+        visibility: &mut HashMap<String, bool>,
+    ) -> Option<Option<String>> {
+        let Some(decls) = self.class_decl_parents.get(class_name) else {
+            return None;
+        };
+        for decl in decls {
+            if decl.uri == uri
+                && (profile == PROFILE_BOTH || profile_matches(decl.profiles, profile))
+                && self.uri_visible_cached(&decl.uri, scope, visibility)
+            {
+                return Some(decl.parent.clone());
+            }
+        }
+        None
+    }
+
     /// Whether a script class with this name exists in the index.
     pub fn class_exists(&self, name: &str) -> bool {
         self.lookup(name)
@@ -671,9 +885,10 @@ impl SymbolIndex {
 
     /// Derive the cross-file environment (globals + class hierarchy + members)
     /// used to resolve identifiers outside the current file.
-    #[allow(dead_code)] // used by tests and bulk tooling; LSP uses environment_for_uri
+    #[allow(dead_code)] // used by tests and bulk tooling; LSP uses environment_for_scope
     pub fn environment(&self) -> GlobalEnvironment {
-        self.environment_with_preferred_module(None)
+        let scope = self.global_scope();
+        self.environment_with_scope(None, &scope, PROFILE_BOTH)
     }
 
     /// Hash of the file's environment-relevant declarations (see
@@ -808,6 +1023,11 @@ impl SymbolIndex {
         deps: HashMap<String, HashSet<String>>,
     ) {
         self.module_dependencies = deps;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dependency_roots_for_test(&mut self, roots: Vec<PathBuf>) {
+        self.dependency_roots = roots;
     }
 
     /// Usages whose resolved identity equals `identity` (requires fresh
@@ -1199,19 +1419,33 @@ impl SymbolIndex {
     /// Cross-file environment for a specific document URI, preferring
     /// declarations from the same module (`config.cpp`) as that document when
     /// two mods define a class with the same name.
-    #[allow(dead_code)] // test/tooling API; the LSP uses `environment_for_preferred_module`
+    #[allow(dead_code)] // test/tooling API; the LSP uses `environment_for_scope`
     pub fn environment_for_uri(&self, uri: &str) -> GlobalEnvironment {
         let preferred = self.preferred_module_for_uri(uri);
-        self.environment_with_preferred_module(preferred.as_deref())
+        let scope = self.global_scope();
+        self.environment_with_scope(preferred.as_deref(), &scope, PROFILE_BOTH)
     }
 
-    /// Shared, immutable environment for the given preferred module (used by
-    /// the LSP environment cache; `Arc` avoids cloning ~100k symbols per doc).
+    /// Shared, immutable environment for the given preferred module over the
+    /// full index scope (used by tests/tooling).
     pub fn environment_for_preferred_module(
         &self,
         preferred: Option<&str>,
     ) -> Arc<GlobalEnvironment> {
-        Arc::new(self.environment_with_preferred_module(preferred))
+        let scope = self.global_scope();
+        Arc::new(self.environment_with_scope(preferred, &scope, PROFILE_BOTH))
+    }
+
+    /// Shared, immutable environment restricted to the declarations visible
+    /// in `scope` and `profile`. `preferred_module` breaks ties between
+    /// duplicate plain classes that are both visible.
+    pub fn environment_for_scope(
+        &self,
+        preferred: Option<&str>,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Arc<GlobalEnvironment> {
+        Arc::new(self.environment_with_scope(preferred, scope, profile))
     }
 
     fn transitive_module_dependencies(&self, module: &str) -> HashSet<String> {
@@ -1234,20 +1468,24 @@ impl SymbolIndex {
         result
     }
 
-    fn environment_with_preferred_module(
+    fn environment_with_scope(
         &self,
         preferred_module: Option<&str>,
+        scope: &ModuleScope,
+        profile: u8,
     ) -> GlobalEnvironment {
         let dependency_modules: HashSet<String> = preferred_module
             .map(|module| self.transitive_module_dependencies(module))
             .unwrap_or_default();
+        let mut visibility: HashMap<String, bool> = HashMap::new();
         let mut env = GlobalEnvironment::default();
         let mut names: Vec<&String> = self.by_name.keys().collect();
         names.sort();
 
         // Conflicting plain class declarations with the same name (e.g. two
-        // mods in a monorepo): choose the declaration from the preferred
-        // module (or deterministically by URI), and only let its file and
+        // mods in a monorepo): among the declarations visible in `scope` and
+        // `profile`, choose the one from the preferred module (or
+        // deterministically by URI), and only let its file and visible
         // `modded class` extensions contribute members.
         let mut class_allowed_uris: HashMap<String, HashSet<String>> = HashMap::new();
         let mut chosen_class_uris: HashMap<String, String> = HashMap::new();
@@ -1256,7 +1494,10 @@ impl SymbolIndex {
             let class_occs: Vec<&IndexedSymbol> = occs
                 .iter()
                 .filter(|o| {
-                    o.symbol.kind == SymbolKind::Class && o.symbol.parent.is_none()
+                    o.symbol.kind == SymbolKind::Class
+                        && o.symbol.parent.is_none()
+                        && o.visible_in_profile(profile)
+                        && self.uri_visible_cached(&o.uri, scope, &mut visibility)
                 })
                 .collect();
             if class_occs.is_empty() {
@@ -1308,7 +1549,13 @@ impl SymbolIndex {
 
         for name in names {
             let occs = &self.by_name[name];
-            let mut sorted_occs: Vec<&IndexedSymbol> = occs.iter().collect();
+            let mut sorted_occs: Vec<&IndexedSymbol> = occs
+                .iter()
+                .filter(|occ| {
+                    occ.visible_in_profile(profile)
+                        && self.uri_visible_cached(&occ.uri, scope, &mut visibility)
+                })
+                .collect();
             sorted_occs.sort_by(|a, b| {
                 (&a.uri, a.symbol.span.start.line, a.symbol.span.start.column)
                     .cmp(&(&b.uri, b.symbol.span.start.line, b.symbol.span.start.column))
@@ -1391,19 +1638,75 @@ impl SymbolIndex {
                 }
             }
         }
-        env.class_parents = self.class_parents.clone();
-        env.class_template_params = self.class_template_params.clone();
-        env.type_aliases = self.type_aliases.clone();
-        for (name, chosen_uri) in &chosen_class_uris {
-            if let Some(parent) = self
-                .class_decl_parents
-                .get(name)
-                .and_then(|decls| decls.iter().find(|decl| &decl.uri == chosen_uri))
-                .map(|decl| decl.parent.clone())
+
+        let mut class_parents: HashMap<String, Option<String>> = HashMap::new();
+        let mut parent_names: Vec<&String> = self.class_parents.keys().collect();
+        for name in self.class_ops_by_name.keys() {
+            if !self.class_parents.contains_key(name) {
+                parent_names.push(name);
+            }
+        }
+        parent_names.sort();
+        parent_names.dedup();
+        for name in parent_names {
+            if let Some(parent) =
+                self.class_parent_entry_in_scope(name, scope, profile, &mut visibility)
             {
+                class_parents.insert(name.clone(), parent);
+            }
+        }
+        env.class_parents = class_parents;
+        for (name, chosen_uri) in &chosen_class_uris {
+            if let Some(parent) = self.class_decl_parent_for_uri_in_scope(
+                name,
+                chosen_uri,
+                scope,
+                profile,
+                &mut visibility,
+            ) {
                 env.class_parents.insert(name.clone(), parent);
             }
         }
+
+        let mut template_params = self.class_template_params.clone();
+        for (name, entries) in &self.template_params_by_name {
+            let mut visible_entries: Vec<&(String, Vec<String>)> = entries
+                .iter()
+                .filter(|entry| {
+                    self.uri_visible_cached(entry.0.as_str(), scope, &mut visibility)
+                })
+                .collect();
+            visible_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            match visible_entries.last() {
+                Some((_, params)) => {
+                    template_params.insert(name.clone(), params.clone());
+                }
+                None => {
+                    template_params.remove(name);
+                }
+            }
+        }
+        env.class_template_params = template_params;
+
+        let mut type_aliases = self.type_aliases.clone();
+        for (name, entries) in &self.type_aliases_by_name {
+            let mut visible_entries: Vec<&(String, TypeRef)> = entries
+                .iter()
+                .filter(|entry| {
+                    self.uri_visible_cached(entry.0.as_str(), scope, &mut visibility)
+                })
+                .collect();
+            visible_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            match visible_entries.last() {
+                Some((_, ty)) => {
+                    type_aliases.insert(name.clone(), ty.clone());
+                }
+                None => {
+                    type_aliases.remove(name);
+                }
+            }
+        }
+        env.type_aliases = type_aliases;
         env
     }
 
@@ -5323,5 +5626,239 @@ class X
         let env = index.environment();
         assert_eq!(env.class_parents.get("TStringArray").cloned().flatten().as_deref(), Some("array"));
         assert_eq!(env.class_template_params.get("Box"), Some(&vec!["T".to_string()]));
+    }
+}
+
+#[cfg(test)]
+mod scope_environment_tests {
+    use super::*;
+
+    fn scope(modules: &[&str], all_dependency_roots: bool) -> ModuleScope {
+        ModuleScope {
+            modules: modules.iter().map(|m| (*m).to_string()).collect(),
+            all_dependency_roots,
+        }
+    }
+
+    fn index_file(index: &mut SymbolIndex, uri: &str, code: &str, module: &str) {
+        let empty: HashSet<String> = HashSet::new();
+        index.index_text_with_options(
+            uri,
+            code,
+            &empty,
+            true,
+            Some(module.to_string()),
+        );
+    }
+
+    fn profile_sets() -> Vec<(HashSet<String>, u8)> {
+        let client: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        vec![(client, PROFILE_CLIENT), (server, PROFILE_SERVER)]
+    }
+
+    #[test]
+    fn environment_for_scope_hides_invisible_module_symbols() {
+        let mut index = SymbolIndex::default();
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "class AClass { int aField; }\nvoid AGlobal() {}\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/B.c",
+            "class BClass { int bField; }\nvoid BGlobal() {}\n",
+            "/modB/config.cpp",
+        );
+        let scope = scope(&["/modA/config.cpp"], true);
+        let env = index.environment_for_scope(Some("/modA/config.cpp"), &scope, PROFILE_BOTH);
+        assert!(env.globals.contains("AClass"));
+        assert!(env.globals.contains("AGlobal"));
+        assert!(!env.globals.contains("BClass"));
+        assert!(!env.globals.contains("BGlobal"));
+        assert!(
+            env.class_members
+                .get("AClass")
+                .is_some_and(|members| members.contains("aField"))
+        );
+        assert!(env.class_members.get("BClass").is_none());
+        assert!(!env.all_members.contains("bField"));
+        assert_eq!(index.lookup_in_scope("AClass", &scope, PROFILE_BOTH).len(), 1);
+        assert!(index.lookup_in_scope("BClass", &scope, PROFILE_BOTH).is_empty());
+        assert!(index.uri_visible_in_scope("file:///modA/A.c", &scope));
+        assert!(!index.uri_visible_in_scope("file:///modB/B.c", &scope));
+    }
+
+    #[test]
+    fn environment_for_scope_selects_profile_branch_and_members() {
+        let code = "#ifdef SERVER\nclass Man : ManBase { void ServerOnly() {} }\n#else\nclass Man : InventoryBase { void ClientOnly() {} }\n#endif\n";
+        let uri = "file:///mod/Man.c";
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(
+            uri,
+            code,
+            &profile_sets(),
+            true,
+            Some("/mod/config.cpp".to_string()),
+        );
+        let scope = scope(&["/mod/config.cpp"], true);
+
+        let server = index.environment_for_scope(None, &scope, PROFILE_SERVER);
+        assert_eq!(
+            server.class_parents.get("Man"),
+            Some(&Some("ManBase".to_string()))
+        );
+        assert!(
+            server
+                .class_members
+                .get("Man")
+                .is_some_and(|m| m.contains("ServerOnly"))
+        );
+        assert!(
+            !server
+                .class_members
+                .get("Man")
+                .is_some_and(|m| m.contains("ClientOnly"))
+        );
+
+        let client = index.environment_for_scope(None, &scope, PROFILE_CLIENT);
+        assert_eq!(
+            client.class_parents.get("Man"),
+            Some(&Some("InventoryBase".to_string()))
+        );
+        assert!(
+            client
+                .class_members
+                .get("Man")
+                .is_some_and(|m| m.contains("ClientOnly"))
+        );
+        assert!(
+            !client
+                .class_members
+                .get("Man")
+                .is_some_and(|m| m.contains("ServerOnly"))
+        );
+
+        assert_eq!(
+            index
+                .class_parent_in_scope("Man", &scope, PROFILE_SERVER)
+                .as_deref(),
+            Some("ManBase")
+        );
+        assert_eq!(
+            index
+                .class_parent_in_scope("Man", &scope, PROFILE_CLIENT)
+                .as_deref(),
+            Some("InventoryBase")
+        );
+    }
+
+    #[test]
+    fn environment_for_scope_includes_dependency_roots_and_visible_modded_only() {
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        index_file(
+            &mut index,
+            "file:///dep/vanilla/4_World/Dep.c",
+            "class DepBase { int baseField; }\nclass DepOnly { int depOnlyField; }\nclass Dup { int depField; }\n",
+            "/dep/vanilla/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "modded class DepBase { int modField; }\nclass Dup { int aField; }\nmodded class Dup { int aMod; }\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/B.c",
+            "class Dup { int bField; }\nmodded class Dup { int bMod; }\n",
+            "/modB/config.cpp",
+        );
+        let vis = scope(&["/modA/config.cpp"], true);
+        let env = index.environment_for_scope(Some("/modA/config.cpp"), &vis, PROFILE_BOTH);
+        assert!(
+            env.class_members
+                .get("DepBase")
+                .is_some_and(|m| m.contains("baseField") && m.contains("modField"))
+        );
+        assert!(
+            env.class_members
+                .get("Dup")
+                .is_some_and(|m| m.contains("aField") && m.contains("aMod"))
+        );
+        assert!(
+            !env.class_members.get("Dup").is_some_and(|m| {
+                m.contains("depField") || m.contains("bField") || m.contains("bMod")
+            })
+        );
+
+        let no_dep_scope = scope(&["/modA/config.cpp"], false);
+        assert!(!index.uri_visible_in_scope("file:///dep/vanilla/4_World/Dep.c", &no_dep_scope));
+        let no_dep_env =
+            index.environment_for_scope(Some("/modA/config.cpp"), &no_dep_scope, PROFILE_BOTH);
+        assert!(!no_dep_env.globals.contains("DepOnly"));
+        assert!(!no_dep_env.types.contains("DepOnly"));
+        assert!(
+            no_dep_env
+                .class_members
+                .get("DepBase")
+                .is_some_and(|m| m.contains("modField") && !m.contains("baseField"))
+        );
+        assert!(
+            no_dep_env
+                .class_members
+                .get("Dup")
+                .is_some_and(|m| m.contains("aField") && !m.contains("depField"))
+        );
+    }
+
+    #[test]
+    fn class_parent_in_scope_respects_profile_and_uri_visibility() {
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(
+            "file:///modA/A.c",
+            "#ifdef SERVER\nclass X : ServerBase {}\n#else\nclass X : ClientBase {}\n#endif\n",
+            &profile_sets(),
+            true,
+            Some("/modA/config.cpp".to_string()),
+        );
+        index_file(
+            &mut index,
+            "file:///modB/B.c",
+            "class X : BBase {}\n",
+            "/modB/config.cpp",
+        );
+        let scope_a = scope(&["/modA/config.cpp"], true);
+        let scope_both = scope(&["/modA/config.cpp", "/modB/config.cpp"], true);
+        assert_eq!(
+            index
+                .class_parent_in_scope("X", &scope_a, PROFILE_SERVER)
+                .as_deref(),
+            Some("ServerBase")
+        );
+        assert_eq!(
+            index
+                .class_parent_in_scope("X", &scope_a, PROFILE_CLIENT)
+                .as_deref(),
+            Some("ClientBase")
+        );
+        assert_eq!(
+            index.class_decl_parents_in_scope("X", &scope_a, PROFILE_CLIENT),
+            vec![(
+                "file:///modA/A.c".to_string(),
+                Some("ClientBase".to_string())
+            )]
+        );
+        let decls_both = index.class_decl_parents_in_scope("X", &scope_both, PROFILE_CLIENT);
+        assert_eq!(decls_both.len(), 2, "{:?}", decls_both);
+        assert_eq!(
+            index
+                .class_parent_in_scope("X", &scope_both, PROFILE_CLIENT)
+                .as_deref(),
+            Some("BBase")
+        );
     }
 }
