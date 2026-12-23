@@ -158,6 +158,13 @@ enforce-script-lsp/
     builtins; `Unknown type 'X' at line N (did you mean 'Y'?)` (case-insensitive/exact edit
     distance); severity via `UnknownTypeSeverity` (`warning` default, `error`, `off`), gated on
     configured dependency roots (`set_check_unknown_types`)
+  - `Expression::Super` resolution uses `current_class_super_target_is_self` (saved/restored
+    in `analyze_class`, true for `modded class X` without explicit `extends`) instead of
+    `symbol_table.lookup(current)`: a constructor named like the class lives in the class
+    scope and would shadow the class symbol, misclassifying `modded` and resolving `super`
+    to the parent (`ManBase`) instead of the origin class. Use the same rule as
+    `index.rs::resolve_object_type("super")` (modded without `extends` → origin X; modded
+    with explicit `extends` / normal class → parent).
   - `modded class` checks (`modded_class_diagnostics` in `lsp.rs`): engine classes
     (`DEFAULT_NON_MODDABLE_CLASSES` + `nonModdableClasses`) → ERROR `Engine class 'X' cannot be modded`;
     script module inferred from path segment (`1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`)
@@ -245,6 +252,17 @@ in-memory `usage_names_by_method` map, `super.Method` → base/plain declaration
 limitation: usages whose receiver has no resolved `object_name` (chained calls like
 `GetGame().GetWorkspace().CreateWidgets(...)`, casts on literals) are not in the index
 usages/call hierarchy.
+
+`remove_file`/`apply_file_data` keep in-memory per-name declaration maps
+(`class_ops_by_name`, `template_params_by_name`, `type_aliases_by_name` with URI reverse
+indexes) built from `FileIndexData.class_parent_ops`/`class_template_params`/`type_aliases`
+(no cache format change): removing or reindexing one file recomputes effective
+`class_parents`/`class_template_params`/`type_aliases` from the remaining declarations in
+deterministic URI order (`recompute_class_parent`: `modded` without `extends` only inserts
+`None` if absent; plain classes and explicit `extends` overwrite; aliases insert if absent).
+This prevents a reindexed `modded class X` from erasing `class X : Parent` declared in
+another file (startup pending-edit path). `apply_file_data` replaces the same URI's
+contributions idempotently.
 
 ### 5.1 Persistent dependency cache (`src/cache.rs`)
 Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params,

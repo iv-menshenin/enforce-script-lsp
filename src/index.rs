@@ -160,9 +160,34 @@ pub struct SymbolIndex {
     /// module config path → module config paths of its `requiredAddons[]`
     /// (from Workspace; used to pick dependency-module duplicates).
     module_dependencies: HashMap<String, HashSet<String>>,
+    /// Per-name class/alias parent operations for all indexed files. In-memory
+    /// only (not part of the persistent dependency cache); used to recompute
+    /// the effective `class_parents` when one of several files declaring the
+    /// same class is removed/reindexed.
+    class_ops_by_name: HashMap<String, Vec<ClassOpEntry>>,
+    /// Per-name generic template-parameter declarations `(uri, params)`, used
+    /// to restore `class_template_params` when another file sharing the class
+    /// name (e.g. `modded class Box`) is removed/reindexed.
+    template_params_by_name: HashMap<String, Vec<(String, Vec<String>)>>,
+    /// Per-name typedef alias declarations `(uri, underlying type)`, used to
+    /// restore `type_aliases` on remove/reindex of another declaration.
+    type_aliases_by_name: HashMap<String, Vec<(String, TypeRef)>>,
+    /// URI → class/alias names contributed by that file's `class_parent_ops`
+    /// (fast reverse lookup for `apply_file_data`/`remove_file`).
+    class_op_names_by_uri: HashMap<String, HashSet<String>>,
+    /// URI → names with generic template parameters.
+    template_params_names_by_uri: HashMap<String, HashSet<String>>,
+    /// URI → typedef alias names.
+    type_alias_names_by_uri: HashMap<String, HashSet<String>>,
     /// Set when a file is re-indexed: `by_identity` is out of date and must be
     /// recomputed before find-references reads it.
     by_identity_stale: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ClassOpEntry {
+    uri: String,
+    op: ClassParentOp,
 }
 
 /// File URI → local path (if the URI is a `file://` URL).
@@ -1641,7 +1666,7 @@ pub(crate) struct FileIndexData {
     pub(crate) local_defs: Vec<LocalDef>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) enum ClassParentOp {
     /// `class X : Parent` / `modded class X ...`.
     Class {
@@ -2342,23 +2367,172 @@ impl SymbolIndex {
         }
     }
 
+    /// Effective `class_parents[name]` reduced from all remaining per-file
+    /// class/alias ops, in deterministic URI order (mirrors `apply_file_data`:
+    /// `modded` without `extends` only inserts `None` if absent; plain classes
+    /// and explicit `extends` overwrite; aliases insert only if absent).
+    fn recompute_class_parent(&mut self, name: &str) {
+        if !self.class_ops_by_name.contains_key(name) {
+            self.class_parents.remove(name);
+            return;
+        }
+        let effective = {
+            let Some(entries) = self.class_ops_by_name.get_mut(name) else {
+                return;
+            };
+            entries.sort_by(|a, b| a.uri.cmp(&b.uri));
+            let mut effective: Option<Option<String>> = None;
+            for entry in entries.iter() {
+                match &entry.op {
+                    ClassParentOp::Class {
+                        extends, is_modded, ..
+                    } => {
+                        if *is_modded && extends.is_none() {
+                            if effective.is_none() {
+                                effective = Some(None);
+                            }
+                        } else {
+                            effective = Some(extends.clone());
+                        }
+                    }
+                    ClassParentOp::Alias { target, .. } => {
+                        if effective.is_none() {
+                            effective = Some(Some(target.clone()));
+                        }
+                    }
+                }
+            }
+            effective
+        };
+        match effective {
+            Some(parent) => {
+                self.class_parents.insert(name.to_string(), parent);
+            }
+            None => {
+                self.class_parents.remove(name);
+            }
+        }
+    }
+
+    fn recompute_template_params(&mut self, name: &str) {
+        if !self.template_params_by_name.contains_key(name) {
+            self.class_template_params.remove(name);
+            return;
+        }
+        let effective = {
+            let Some(entries) = self.template_params_by_name.get_mut(name) else {
+                return;
+            };
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.last().map(|(_, params)| params.clone())
+        };
+        match effective {
+            Some(params) => {
+                self.class_template_params.insert(name.to_string(), params);
+            }
+            None => {
+                self.class_template_params.remove(name);
+            }
+        }
+    }
+
+    fn recompute_type_alias(&mut self, name: &str) {
+        if !self.type_aliases_by_name.contains_key(name) {
+            self.type_aliases.remove(name);
+            return;
+        }
+        let effective = {
+            let Some(entries) = self.type_aliases_by_name.get_mut(name) else {
+                return;
+            };
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.last().map(|(_, ty)| ty.clone())
+        };
+        match effective {
+            Some(ty) => {
+                self.type_aliases.insert(name.to_string(), ty);
+            }
+            None => {
+                self.type_aliases.remove(name);
+            }
+        }
+    }
+
+    fn remove_uri_from_class_ops(&mut self, uri: &str) -> HashSet<String> {
+        let Some(names) = self.class_op_names_by_uri.remove(uri) else {
+            return HashSet::new();
+        };
+        for name in &names {
+            let empty = match self.class_ops_by_name.get_mut(name) {
+                Some(entries) => {
+                    entries.retain(|entry| entry.uri != uri);
+                    entries.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.class_ops_by_name.remove(name);
+            }
+        }
+        names
+    }
+
+    fn remove_uri_from_template_params(&mut self, uri: &str) -> HashSet<String> {
+        let Some(names) = self.template_params_names_by_uri.remove(uri) else {
+            return HashSet::new();
+        };
+        for name in &names {
+            let empty = match self.template_params_by_name.get_mut(name) {
+                Some(entries) => {
+                    entries.retain(|entry| entry.0 != uri);
+                    entries.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.template_params_by_name.remove(name);
+            }
+        }
+        names
+    }
+
+    fn remove_uri_from_type_aliases(&mut self, uri: &str) -> HashSet<String> {
+        let Some(names) = self.type_alias_names_by_uri.remove(uri) else {
+            return HashSet::new();
+        };
+        for name in &names {
+            let empty = match self.type_aliases_by_name.get_mut(name) {
+                Some(entries) => {
+                    entries.retain(|entry| entry.0 != uri);
+                    entries.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.type_aliases_by_name.remove(name);
+            }
+        }
+        names
+    }
+
     /// Drop every symbol/usage/local-type this file contributed, and mark
-    /// `by_identity` stale (it depends on the whole project).
+    /// `by_identity` stale (it depends on the whole project). Class parents,
+    /// template parameters and typedef aliases are recomputed from remaining
+    /// declarations of the same name in other files (a `modded class X` from
+    /// one file must not erase `class X : Parent` from another file).
     pub fn remove_file(&mut self, uri: &str) {
-        // Classes declared here must leave `class_parents`.
-        let classes: Vec<String> = self
-            .by_name
-            .iter()
-            .filter(|(_, occs)| {
-                occs.iter()
-                    .any(|o| o.uri == uri && o.symbol.kind == SymbolKind::Class)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        for c in classes {
-            self.class_parents.remove(&c);
-            self.class_template_params.remove(&c);
-            self.type_aliases.remove(&c);
+        let mut affected_parents = self.remove_uri_from_class_ops(uri);
+        let affected_templates = self.remove_uri_from_template_params(uri);
+        let affected_aliases = self.remove_uri_from_type_aliases(uri);
+        // Defensive: also recompute any class name whose symbol this file
+        // contributed, even if it had no class_parent_ops entry.
+        for (name, occs) in &self.by_name {
+            if occs
+                .iter()
+                .any(|o| o.uri == uri && o.symbol.kind == SymbolKind::Class)
+            {
+                affected_parents.insert(name.clone());
+            }
         }
 
         for occs in self.by_name.values_mut() {
@@ -2389,6 +2563,16 @@ impl SymbolIndex {
         }
         self.class_decl_parents.retain(|_, v| !v.is_empty());
 
+        for name in affected_parents {
+            self.recompute_class_parent(&name);
+        }
+        for name in affected_templates {
+            self.recompute_template_params(&name);
+        }
+        for name in affected_aliases {
+            self.recompute_type_alias(&name);
+        }
+
         self.by_identity.clear();
         self.by_identity_stale = true;
     }
@@ -2403,23 +2587,33 @@ impl SymbolIndex {
         if let Some(module) = data.module {
             self.module_by_uri.insert(uri.clone(), module);
         }
+        // Re-applying the same URI replaces its previous contributions to the
+        // per-name declaration maps (recompute below is idempotent).
+        let mut affected_parents = self.remove_uri_from_class_ops(&uri);
+        let mut affected_templates = self.remove_uri_from_template_params(&uri);
+        let mut affected_aliases = self.remove_uri_from_type_aliases(&uri);
+        for decls in self.class_decl_parents.values_mut() {
+            decls.retain(|(decl_uri, _)| decl_uri != &uri);
+        }
+        self.class_decl_parents.retain(|_, v| !v.is_empty());
+
         for op in data.class_parent_ops {
-            match op {
-                ClassParentOp::Class {
-                    name,
-                    extends,
-                    is_modded,
-                } => {
-                    if is_modded && extends.is_none() {
-                        self.class_parents.entry(name).or_insert(None);
-                    } else {
-                        self.class_parents.insert(name, extends);
-                    }
-                }
-                ClassParentOp::Alias { name, target } => {
-                    self.class_parents.entry(name).or_insert(Some(target));
-                }
-            }
+            let name = match &op {
+                ClassParentOp::Class { name, .. } => name.clone(),
+                ClassParentOp::Alias { name, .. } => name.clone(),
+            };
+            affected_parents.insert(name.clone());
+            self.class_op_names_by_uri
+                .entry(uri.clone())
+                .or_default()
+                .insert(name.clone());
+            self.class_ops_by_name
+                .entry(name)
+                .or_default()
+                .push(ClassOpEntry {
+                    uri: uri.clone(),
+                    op,
+                });
         }
         for (name, extends) in data.class_decl_parents {
             let entries = self.class_decl_parents.entry(name).or_default();
@@ -2429,10 +2623,35 @@ impl SymbolIndex {
             }
         }
         for (name, params) in data.class_template_params {
-            self.class_template_params.insert(name, params);
+            affected_templates.insert(name.clone());
+            self.template_params_names_by_uri
+                .entry(uri.clone())
+                .or_default()
+                .insert(name.clone());
+            self.template_params_by_name
+                .entry(name)
+                .or_default()
+                .push((uri.clone(), params));
         }
         for (name, ty) in data.type_aliases {
-            self.type_aliases.insert(name, ty);
+            affected_aliases.insert(name.clone());
+            self.type_alias_names_by_uri
+                .entry(uri.clone())
+                .or_default()
+                .insert(name.clone());
+            self.type_aliases_by_name
+                .entry(name)
+                .or_default()
+                .push((uri.clone(), ty));
+        }
+        for name in affected_parents {
+            self.recompute_class_parent(&name);
+        }
+        for name in affected_templates {
+            self.recompute_template_params(&name);
+        }
+        for name in affected_aliases {
+            self.recompute_type_alias(&name);
         }
         for symbol in data.symbols {
             self.insert(&uri, symbol);
@@ -3918,6 +4137,244 @@ class Derived extends Base
             }),
             "expected stored.GetHealth() through override family, got {:?}",
             incoming
+        );
+    }
+}
+
+#[cfg(test)]
+mod class_parent_recompute_tests {
+    use super::SymbolIndex;
+    use std::collections::HashSet;
+
+    fn apply(index: &mut SymbolIndex, uri: &str, code: &str, module: &str) {
+        let empty: HashSet<String> = HashSet::new();
+        index.index_text_with_options(uri, code, &empty, true, Some(module.to_string()));
+    }
+
+    #[test]
+    fn modded_reindex_preserves_origin_parent() {
+        let base_uri = "file:///exp/4_World/eAIBase.c";
+        let mod_uri = "file:///osd/4_World/OSD_QuestBotNpc.c";
+        let base_code = "class eAIBase : PlayerBase {}\n";
+        let mod_code = "modded class eAIBase { void M() {} }\n";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, base_uri, base_code, "exp");
+        apply(&mut index, mod_uri, mod_code, "osd");
+        assert_eq!(
+            index.class_parents.get("eAIBase"),
+            Some(&Some("PlayerBase".to_string()))
+        );
+
+        // Reindex the modded file (remove + apply), like startup pending edit.
+        index.remove_file(mod_uri);
+        assert_eq!(
+            index.class_parents.get("eAIBase"),
+            Some(&Some("PlayerBase".to_string()))
+        );
+        apply(&mut index, mod_uri, mod_code, "osd");
+        assert_eq!(
+            index.class_parents.get("eAIBase"),
+            Some(&Some("PlayerBase".to_string()))
+        );
+        assert_eq!(
+            index.environment().class_parents.get("eAIBase"),
+            Some(&Some("PlayerBase".to_string()))
+        );
+        assert_eq!(
+            index.class_decl_parent_in_uri("eAIBase", base_uri),
+            Some(Some("PlayerBase".to_string()))
+        );
+        assert!(index.class_decl_parent_in_uri("eAIBase", mod_uri).is_some());
+    }
+
+    #[test]
+    fn several_modded_files_and_explicit_extends() {
+        let base_uri = "file:///a/base.c";
+        let mod1_uri = "file:///b/mod1.c";
+        let mod2_uri = "file:///c/mod2.c";
+        let mod3_uri = "file:///d/mod3.c";
+        let base_code = "class X : P {}\n";
+        let mod_code = "modded class X { void M() {} }\n";
+        let mod_extends_code = "class Y {}\nmodded class X extends Y { void M2() {} }\n";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, base_uri, base_code, "m");
+        apply(&mut index, mod1_uri, mod_code, "m");
+        apply(&mut index, mod2_uri, mod_code, "m");
+        apply(&mut index, mod3_uri, mod_extends_code, "m");
+        // Explicit `extends Y` overwrites the origin's `P` in URI order.
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("Y".to_string()))
+        );
+
+        index.remove_file(mod3_uri);
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P".to_string()))
+        );
+        apply(&mut index, mod3_uri, mod_extends_code, "m");
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("Y".to_string()))
+        );
+
+        // Repeated remove/reindex stays stable.
+        index.remove_file(mod3_uri);
+        index.remove_file(mod3_uri);
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P".to_string()))
+        );
+        apply(&mut index, mod3_uri, mod_extends_code, "m");
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("Y".to_string()))
+        );
+    }
+
+    #[test]
+    fn removing_plain_base_leaves_modded_none_or_removes_key() {
+        let base_uri = "file:///a/base.c";
+        let mod_uri = "file:///b/mod.c";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, base_uri, "class X : P {}\n", "m");
+        apply(&mut index, mod_uri, "modded class X { void M() {} }\n", "m");
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P".to_string()))
+        );
+
+        index.remove_file(base_uri);
+        // Only `modded class X` remains: full merge gives `None`.
+        assert_eq!(index.class_parents.get("X"), Some(&None));
+
+        index.remove_file(mod_uri);
+        assert!(!index.class_parents.contains_key("X"));
+    }
+
+    #[test]
+    fn duplicate_plain_classes_recompute_remaining_parent() {
+        let a_uri = "file:///a/X.c";
+        let c_uri = "file:///c/X.c";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, a_uri, "class X : P1 {}\n", "ma");
+        apply(&mut index, c_uri, "class X : P2 {}\n", "mc");
+        // URI order: C overwrites A.
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P2".to_string()))
+        );
+        index.remove_file(a_uri);
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P2".to_string()))
+        );
+        index.remove_file(c_uri);
+        assert!(!index.class_parents.contains_key("X"));
+
+        let mut index = SymbolIndex::default();
+        apply(&mut index, a_uri, "class X : P1 {}\n", "ma");
+        apply(&mut index, c_uri, "class X : P2 {}\n", "mc");
+        index.remove_file(c_uri);
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P1".to_string()))
+        );
+        index.remove_file(a_uri);
+        assert!(!index.class_parents.contains_key("X"));
+    }
+
+    #[test]
+    fn template_params_and_type_aliases_survive_other_declaration_removal() {
+        let box_uri = "file:///a/Box.c";
+        let mod_uri = "file:///b/Mod.c";
+        let mut index = SymbolIndex::default();
+        apply(
+            &mut index,
+            box_uri,
+            "class Box<Class T> { T Value; }\n",
+            "m",
+        );
+        apply(
+            &mut index,
+            mod_uri,
+            "modded class Box { void M() {} }\n",
+            "m",
+        );
+        assert_eq!(
+            index.class_template_params.get("Box"),
+            Some(&vec!["T".to_string()])
+        );
+
+        index.remove_file(mod_uri);
+        assert_eq!(
+            index.class_template_params.get("Box"),
+            Some(&vec!["T".to_string()])
+        );
+        apply(
+            &mut index,
+            mod_uri,
+            "modded class Box { void M() {} }\n",
+            "m",
+        );
+        assert_eq!(
+            index.class_template_params.get("Box"),
+            Some(&vec!["T".to_string()])
+        );
+
+        index.remove_file(box_uri);
+        assert!(!index.class_template_params.contains_key("Box"));
+
+        // Type aliases: last URI wins, removal restores the remaining one.
+        let alias_a = "file:///a/Alias.c";
+        let alias_c = "file:///c/Alias.c";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, alias_a, "typedef array<string> TStrings;\n", "ma");
+        apply(&mut index, alias_c, "typedef array<int> TStrings;\n", "mc");
+        assert_eq!(
+            index
+                .type_aliases
+                .get("TStrings")
+                .map(crate::parser::type_ref_display),
+            Some("array<int>".to_string())
+        );
+        index.remove_file(alias_c);
+        assert_eq!(
+            index
+                .type_aliases
+                .get("TStrings")
+                .map(crate::parser::type_ref_display),
+            Some("array<string>".to_string())
+        );
+        index.remove_file(alias_a);
+        assert!(!index.type_aliases.contains_key("TStrings"));
+    }
+
+    #[test]
+    fn remove_file_clears_new_in_memory_maps() {
+        let base_uri = "file:///a/base.c";
+        let mod_uri = "file:///b/mod.c";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, base_uri, "class X : P {}\n", "m");
+        apply(&mut index, mod_uri, "modded class X { void M() {} }\n", "m");
+        assert!(!index.class_ops_by_name.is_empty());
+
+        index.remove_file(base_uri);
+        index.remove_file(mod_uri);
+        assert!(index.class_ops_by_name.is_empty());
+        assert!(index.template_params_by_name.is_empty());
+        assert!(index.type_aliases_by_name.is_empty());
+        assert!(index.class_op_names_by_uri.is_empty());
+        assert!(index.template_params_names_by_uri.is_empty());
+        assert!(index.type_alias_names_by_uri.is_empty());
+        assert!(!index.class_decl_parents.contains_key("X"));
+        assert!(!index.class_parents.contains_key("X"));
+
+        // Reapply after a double remove works from a clean state.
+        apply(&mut index, base_uri, "class X : P {}\n", "m");
+        assert_eq!(
+            index.class_parents.get("X"),
+            Some(&Some("P".to_string()))
         );
     }
 }

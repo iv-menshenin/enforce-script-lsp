@@ -350,6 +350,11 @@ pub struct SemanticAnalyzer {
     type_aliases: HashMap<String, TypeRef>,
     /// Resolved `CreateWidgets`/`FindAnyWidget` literal references.
     widget_refs: Vec<WidgetReference>,
+    /// True while analyzing a `modded class X` without explicit `extends`:
+    /// `super` refers to the origin `X` itself, not to `X`'s parent. Stored
+    /// outside `symbol_table.lookup(current)` because a constructor named like
+    /// the class shadows the global class symbol in the class scope.
+    current_class_super_target_is_self: bool,
 }
 
 /// Cross-file symbol environment: globals, class hierarchy and members, used to
@@ -688,6 +693,7 @@ impl SemanticAnalyzer {
             string_callable_returns: HashMap::new(),
             type_aliases: HashMap::new(),
             widget_refs: Vec::new(),
+            current_class_super_target_is_self: false,
         }
     }
 
@@ -946,7 +952,11 @@ impl SemanticAnalyzer {
     }
 
     fn analyze_class(&mut self, class: &Class) -> Result<(), Vec<String>> {
+        let previous_class = self.symbol_table.current_class.clone();
+        let previous_super_target_is_self = self.current_class_super_target_is_self;
+        let is_modded = class.modifiers.iter().any(|m| m == "modded");
         self.symbol_table.current_class = Some(class.name.clone());
+        self.current_class_super_target_is_self = is_modded && class.extends.is_none();
         // Class members live in their own scope, so same-named members across
         // different classes (e.g. `MIN` in `class int` and `class float`) don't collide.
         self.symbol_table.enter_scope();
@@ -1024,7 +1034,8 @@ impl SemanticAnalyzer {
         }
 
         self.symbol_table.exit_scope();
-        self.symbol_table.current_class = None;
+        self.symbol_table.current_class = previous_class;
+        self.current_class_super_target_is_self = previous_super_target_is_self;
         Ok(())
     }
 
@@ -2457,10 +2468,7 @@ impl SemanticAnalyzer {
                 .map(|c| TypeRef::Class(c.clone())),
             Expression::Super(_) => {
                 let current = self.symbol_table.current_class.as_deref()?;
-                let is_modded = self.symbol_table.lookup(current).is_some_and(|s| {
-                    s.kind == SymbolKind::Class && s.modifiers.iter().any(|m| m == "modded")
-                });
-                if is_modded {
+                if self.current_class_super_target_is_self {
                     Some(TypeRef::Class(current.to_string()))
                 } else {
                     self.parent_of(current).map(TypeRef::Class)
@@ -3270,12 +3278,10 @@ impl SemanticAnalyzer {
             Expression::This(_) => self.symbol_table.current_class.clone(),
             Expression::Super(_) => {
                 let current = self.symbol_table.current_class.as_deref()?;
-                let is_modded = self.symbol_table.lookup(current).is_some_and(|s| {
-                    s.kind == SymbolKind::Class && s.modifiers.iter().any(|m| m == "modded")
-                });
-                if is_modded {
-                    // In `modded class X`, `super` refers to the origin `X`
-                    // (merged declaration), not to X's parent.
+                if self.current_class_super_target_is_self {
+                    // `modded class X` without explicit `extends`: `super`
+                    // refers to the origin `X` (merged declaration), not to
+                    // X's parent.
                     Some(current.to_string())
                 } else {
                     self.parent_of(current)
@@ -7004,5 +7010,125 @@ class Test {
                 errors
             );
         }
+    }
+
+    #[test]
+    fn test_modded_super_with_constructor_uses_origin_class() {
+        // Repro: constructor named like the class shadows the class symbol in
+        // `symbol_table.lookup(current)`; `super` must still resolve to the
+        // origin class (modded without explicit extends), not to its parent.
+        let code = r#"
+modded class PlayerBase
+{
+    void PlayerBase() {}
+    void OnUnconsciousStop(int id) {}
+    override void F(int id)
+    {
+        super.OnUnconsciousStop(id);
+    }
+}
+"#;
+        let errors = analyze_errors(code);
+        assert!(
+            errors.iter().all(|e| !e.contains("Undefined member")),
+            "unexpected member error: {:?}",
+            errors
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_modded_super_without_constructor_no_regression() {
+        let code = r#"
+modded class PlayerBase
+{
+    void OnUnconsciousStop(int id) {}
+    void F(int id)
+    {
+        super.OnUnconsciousStop(id);
+    }
+}
+"#;
+        let errors = analyze_errors(code);
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors(
+            "modded class X { void M() {} void F() { super.M(); } }",
+        );
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+
+    #[test]
+    fn test_modded_super_missing_member_reported_on_parent() {
+        let errors = analyze_errors(
+            "class Base { void B() {} } class Y extends Base { void F() { super.M(); } }",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Undefined member 'M'") && e.contains("type 'Base'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_normal_super_uses_parent_and_missing_reported() {
+        let code = r#"
+class Base { void B() {} }
+class Child extends Base { void C() { super.B(); } }
+"#;
+        let errors = analyze_errors(code);
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        let errors = analyze_errors(
+            "class Base { void B() {} } class Child extends Base { void C() { super.Missing(); } }",
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Undefined member 'Missing'")),
+            "{:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn test_modded_super_with_explicit_extends_targets_parent() {
+        // `modded class X extends Y` (with constructor shadowing X) targets Y.
+        let code = r#"
+class Y { void P() {} }
+modded class X extends Y
+{
+    void X() {}
+    void F()
+    {
+        super.P();
+    }
+}
+"#;
+        let errors = analyze_errors(code);
+        assert!(errors.is_empty(), "{:?}", errors);
+
+        // P exists only on origin X, not on explicit parent Y: consistent with
+        // index semantics (`super` in `modded class X extends Y` -> Y), error.
+        let code = r#"
+class Y {}
+modded class X extends Y
+{
+    void X() {}
+    void P() {}
+    void F()
+    {
+        super.P();
+    }
+}
+"#;
+        let errors = analyze_errors(code);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Undefined member 'P'") && e.contains("type 'Y'")),
+            "{:?}",
+            errors
+        );
     }
 }
