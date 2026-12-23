@@ -43,6 +43,38 @@ pub fn profile_matches(mask: u8, profile: u8) -> bool {
     (mask & profile) != 0
 }
 
+/// Position of a found class member relative to the queried class: declared
+/// in the class itself (`Origin`) or inherited from an ancestor (`Parent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+pub enum MemberRelation {
+    Origin,
+    Parent,
+}
+
+/// Whether a member declaration comes from a plain (`class A`) or `modded`
+/// (`modded class A`) class declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+pub enum DeclarationKind {
+    Inherit,
+    Modded,
+}
+
+/// One member declaration found while walking a class and its ancestors.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+pub struct ClassMemberHit {
+    /// Declaration occurrence (cloned, including its profile mask).
+    pub occ: IndexedSymbol,
+    /// Class in which the member is declared (the queried class or an ancestor).
+    pub class_name: String,
+    pub relation: MemberRelation,
+    pub declaration: DeclarationKind,
+    /// `0` for the queried class itself, `1` for its nearest parent, ...
+    pub depth: usize,
+}
+
 /// Role of an identifier occurrence within the AST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageRole {
@@ -1044,6 +1076,285 @@ impl SymbolIndex {
         result
     }
 
+    /// Whether a class declaration named `name` (plain or `modded`, top-level)
+    /// is visible in `scope` and `profile`.
+    fn class_visible_in_scope(
+        &self,
+        name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+        visibility: &mut HashMap<String, bool>,
+    ) -> bool {
+        self.lookup(name).iter().any(|occ| {
+            occ.symbol.kind == SymbolKind::Class
+                && occ.symbol.parent.is_none()
+                && occ.visible_in_profile(profile)
+                && self.uri_visible_cached(&occ.uri, scope, visibility)
+        })
+    }
+
+    /// Resolve a case-insensitive class name to its canonical indexed name.
+    /// An exact-case match is preferred; otherwise candidates are sorted by
+    /// lowercase name and then spelling for a deterministic choice. Returns
+    /// `None` when no class declaration is visible in `scope` and `profile`.
+    #[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+    pub fn resolve_class_name_in_scope(
+        &self,
+        query: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Option<String> {
+        if query.is_empty() {
+            return None;
+        }
+        let mut visibility = HashMap::new();
+        if self.class_visible_in_scope(query, scope, profile, &mut visibility) {
+            return Some(query.to_string());
+        }
+        let lower = query.to_lowercase();
+        let mut candidates: Vec<&String> = self
+            .by_name
+            .keys()
+            .filter(|name| name.to_lowercase() == lower)
+            .collect();
+        candidates.sort_by(|a, b| {
+            let a_lower = a.to_lowercase();
+            let b_lower = b.to_lowercase();
+            (a_lower, a.as_str()).cmp(&(b_lower, b.as_str()))
+        });
+        candidates
+            .into_iter()
+            .find(|name| {
+                self.class_visible_in_scope(name.as_str(), scope, profile, &mut visibility)
+            })
+            .cloned()
+    }
+
+    /// Effective ancestor chain of `class_name` in `scope` and `profile`:
+    /// `[A, parent, grandparent, ..., Class]`, deduplicated and cycle-safe.
+    /// Any class except `Class` implicitly derives from the root `Class`,
+    /// which is appended when it is declared and visible in the scope/profile.
+    /// `Class` itself has no ancestors (`["Class"]`). Returns an empty vector
+    /// when the class is not visible in `scope` and `profile`.
+    #[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+    pub fn class_chain_in_scope(
+        &self,
+        class_name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<String> {
+        let Some(canonical) = self.resolve_class_name_in_scope(class_name, scope, profile) else {
+            return Vec::new();
+        };
+        let mut chain = Vec::new();
+        let mut current = Some(canonical);
+        let mut guard = 0;
+        while let Some(class) = current {
+            if chain.iter().any(|existing| existing == &class) {
+                break;
+            }
+            chain.push(class.clone());
+            guard += 1;
+            if guard >= 100 {
+                break;
+            }
+            if class == "Class" {
+                break;
+            }
+            current = self.class_parent_in_scope(&class, scope, profile);
+        }
+        let has_implicit_root = !chain.iter().any(|class| class == "Class");
+        if has_implicit_root {
+            let mut visibility = HashMap::new();
+            if self.class_visible_in_scope("Class", scope, profile, &mut visibility) {
+                chain.push("Class".to_string());
+            }
+        }
+        chain
+    }
+
+    /// URIs whose visible declaration of `class_name` is `modded` only (no
+    /// visible plain declaration in the same file/profile).
+    fn visible_modded_only_uris(
+        &self,
+        class_name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+        visibility: &mut HashMap<String, bool>,
+    ) -> HashSet<String> {
+        let mut modded: HashSet<String> = HashSet::new();
+        let mut plain: HashSet<String> = HashSet::new();
+        for occ in self.lookup(class_name) {
+            if occ.symbol.kind != SymbolKind::Class || occ.symbol.parent.is_some() {
+                continue;
+            }
+            if !occ.visible_in_profile(profile)
+                || !self.uri_visible_cached(&occ.uri, scope, visibility)
+            {
+                continue;
+            }
+            if occ.symbol.modifiers.iter().any(|m| m == "modded") {
+                modded.insert(occ.uri.clone());
+            } else {
+                plain.insert(occ.uri.clone());
+            }
+        }
+        modded.retain(|uri| !plain.contains(uri));
+        modded
+    }
+
+    /// All member declarations (`Field`, `Method`, `EnumVariant`) of
+    /// `class_name` and its effective ancestors visible in `scope` and
+    /// `profile`. Walk order/depth: the queried class first (`Origin`, depth
+    /// 0), then ancestors (`Parent`, increasing depth); descendants are never
+    /// included. Within a class: plain declarations before `modded`
+    /// declarations, then by name, URI and source position.
+    #[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+    pub fn class_member_hierarchy_hits(
+        &self,
+        class_name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<ClassMemberHit> {
+        let chain = self.class_chain_in_scope(class_name, scope, profile);
+        if chain.is_empty() {
+            return Vec::new();
+        }
+        let chain_index: HashMap<&str, usize> = chain
+            .iter()
+            .enumerate()
+            .map(|(depth, class)| (class.as_str(), depth))
+            .collect();
+        let mut visibility: HashMap<String, bool> = HashMap::new();
+        let modded_only_uris: Vec<HashSet<String>> = chain
+            .iter()
+            .map(|class| {
+                self.visible_modded_only_uris(class, scope, profile, &mut visibility)
+            })
+            .collect();
+        let mut hits = Vec::new();
+        for occs in self.by_name.values() {
+            for occ in occs {
+                let Some(parent) = occ.symbol.parent.as_deref() else {
+                    continue;
+                };
+                let Some(&depth) = chain_index.get(parent) else {
+                    continue;
+                };
+                if !matches!(
+                    occ.symbol.kind,
+                    SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+                ) {
+                    continue;
+                }
+                if !occ.visible_in_profile(profile)
+                    || !self.uri_visible_cached(&occ.uri, scope, &mut visibility)
+                {
+                    continue;
+                }
+                let declaration = if modded_only_uris[depth].contains(&occ.uri) {
+                    DeclarationKind::Modded
+                } else {
+                    DeclarationKind::Inherit
+                };
+                let relation = if depth == 0 {
+                    MemberRelation::Origin
+                } else {
+                    MemberRelation::Parent
+                };
+                hits.push(ClassMemberHit {
+                    occ: occ.clone(),
+                    class_name: parent.to_string(),
+                    relation,
+                    declaration,
+                    depth,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            (
+                a.depth,
+                declaration_rank(a.declaration),
+                symbol_kind_rank(&a.occ.symbol.kind),
+                a.occ.symbol.name.as_str(),
+                a.occ.uri.as_str(),
+                a.occ.symbol.span.start.line,
+                a.occ.symbol.span.start.column,
+            )
+                .cmp(&(
+                    b.depth,
+                    declaration_rank(b.declaration),
+                    symbol_kind_rank(&b.occ.symbol.kind),
+                    b.occ.symbol.name.as_str(),
+                    b.occ.uri.as_str(),
+                    b.occ.symbol.span.start.line,
+                    b.occ.symbol.span.start.column,
+                ))
+        });
+        hits
+    }
+
+    /// Exact member-name variant of `class_member_hierarchy_hits`
+    /// (case-sensitive). Enum variants match both their indexed `Enum.Variant`
+    /// name and the bare variant name.
+    #[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+    pub fn class_member_hierarchy_hits_by_name(
+        &self,
+        class_name: &str,
+        member_name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<ClassMemberHit> {
+        self.class_member_hierarchy_hits(class_name, scope, profile)
+            .into_iter()
+            .filter(|hit| {
+                if hit.occ.symbol.name == member_name {
+                    return true;
+                }
+                hit.occ.symbol.kind == SymbolKind::EnumVariant
+                    && hit
+                        .occ
+                        .symbol
+                        .name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, bare)| bare == member_name)
+            })
+            .collect()
+    }
+
+    /// Sorted unique module keys (`config.cpp` paths) that contain a visible
+    /// declaration (plain or `modded`) of `class_name` in `scope` and
+    /// `profile`. Files without a known module key are skipped.
+    #[allow(dead_code)] // used by workspace symbols hierarchy lookup (next step)
+    pub fn class_declaring_modules(
+        &self,
+        class_name: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<String> {
+        let Some(canonical) = self.resolve_class_name_in_scope(class_name, scope, profile) else {
+            return Vec::new();
+        };
+        let mut visibility: HashMap<String, bool> = HashMap::new();
+        let mut modules: HashSet<String> = HashSet::new();
+        for occ in self.lookup(&canonical) {
+            if occ.symbol.kind != SymbolKind::Class || occ.symbol.parent.is_some() {
+                continue;
+            }
+            if !occ.visible_in_profile(profile)
+                || !self.uri_visible_cached(&occ.uri, scope, &mut visibility)
+            {
+                continue;
+            }
+            if let Some(module) = self.preferred_module_for_uri(&occ.uri) {
+                modules.insert(module);
+            }
+        }
+        let mut result: Vec<String> = modules.into_iter().collect();
+        result.sort();
+        result
+    }
+
     fn class_decl_parent_for_uri_in_scope(
         &self,
         class_name: &str,
@@ -1186,9 +1497,20 @@ impl SymbolIndex {
 
     /// Whether `class_name` has a plain (`!modded`) declaration in `uri`.
     pub(crate) fn class_decl_is_plain_in(&self, class_name: &str, uri: &str) -> bool {
+        self.class_decl_is_plain_in_profile(class_name, uri, PROFILE_BOTH)
+    }
+
+    /// Profile-aware variant of `class_decl_is_plain_in`.
+    pub(crate) fn class_decl_is_plain_in_profile(
+        &self,
+        class_name: &str,
+        uri: &str,
+        profile: u8,
+    ) -> bool {
         self.by_name.get(class_name).is_some_and(|occs| {
             occs.iter().any(|occ| {
                 occ.uri == uri
+                    && occ.visible_in_profile(profile)
                     && occ.symbol.kind == SymbolKind::Class
                     && occ.symbol.parent.is_none()
                     && !occ.symbol.modifiers.iter().any(|m| m == "modded")
@@ -2744,6 +3066,13 @@ impl FileIndexData {
         self.class_template_params.dedup();
         self.type_aliases.sort_by(|a, b| a.0.cmp(&b.0));
         self.type_aliases.dedup_by(|a, b| a.0 == b.0 && type_ref_display(&a.1) == type_ref_display(&b.1));
+    }
+}
+
+fn declaration_rank(kind: DeclarationKind) -> u8 {
+    match kind {
+        DeclarationKind::Inherit => 0,
+        DeclarationKind::Modded => 1,
     }
 }
 
@@ -6359,5 +6688,446 @@ mod scope_environment_tests {
         let server_usages =
             index.usages_for_identity_in_scope("m:X:Check", &scope_a, PROFILE_SERVER);
         assert_eq!(server_usages.len(), 2, "{:?}", server_usages);
+    }
+}
+
+#[cfg(test)]
+mod class_hierarchy_tests {
+    use super::*;
+
+    fn scope(modules: &[&str], all_dependency_roots: bool) -> ModuleScope {
+        ModuleScope {
+            modules: modules.iter().map(|m| (*m).to_string()).collect(),
+            all_dependency_roots,
+        }
+    }
+
+    fn index_file(index: &mut SymbolIndex, uri: &str, code: &str, module: &str) {
+        let empty: HashSet<String> = HashSet::new();
+        index.index_text_with_options(
+            uri,
+            code,
+            &empty,
+            true,
+            Some(module.to_string()),
+        );
+    }
+
+    fn profile_sets() -> Vec<(HashSet<String>, u8)> {
+        let client: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        vec![(client, PROFILE_CLIENT), (server, PROFILE_SERVER)]
+    }
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn item_base_cast_resolves_implicit_class_root() {
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        index_file(
+            &mut index,
+            "file:///dep/enscript.c",
+            "class Class { static Class Cast(Class from) {} }\n",
+            "/dep/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modA/ItemBase.c",
+            "class ItemBase { void Foo() {} }\n",
+            "/modA/config.cpp",
+        );
+        let scope_mod_a = scope(&["/modA/config.cpp"], true);
+
+        assert_eq!(
+            index.class_chain_in_scope("ItemBase", &scope_mod_a, PROFILE_BOTH),
+            names(&["ItemBase", "Class"])
+        );
+        let hits = index.class_member_hierarchy_hits("ItemBase", &scope_mod_a, PROFILE_BOTH);
+        assert_eq!(hits.len(), 2, "{:?}", hits);
+        assert_eq!(hits[0].occ.symbol.name, "Foo");
+        assert_eq!(hits[0].class_name, "ItemBase");
+        assert_eq!(hits[0].relation, MemberRelation::Origin);
+        assert_eq!(hits[0].declaration, DeclarationKind::Inherit);
+        assert_eq!(hits[0].depth, 0);
+
+        assert_eq!(hits[1].occ.symbol.name, "Cast");
+        assert_eq!(hits[1].class_name, "Class");
+        assert_eq!(hits[1].relation, MemberRelation::Parent);
+        assert_eq!(hits[1].declaration, DeclarationKind::Inherit);
+        assert_eq!(hits[1].depth, 1);
+        assert_eq!(hits[1].occ.uri, "file:///dep/enscript.c");
+
+        let cast_hits =
+            index.class_member_hierarchy_hits_by_name("ItemBase", "Cast", &scope_mod_a, PROFILE_BOTH);
+        assert_eq!(cast_hits.len(), 1, "{:?}", cast_hits);
+        assert_eq!(cast_hits[0].class_name, "Class");
+        let foo_hits =
+            index.class_member_hierarchy_hits_by_name("ItemBase", "Foo", &scope_mod_a, PROFILE_BOTH);
+        assert_eq!(foo_hits.len(), 1, "{:?}", foo_hits);
+        assert_eq!(foo_hits[0].relation, MemberRelation::Origin);
+    }
+
+    #[test]
+    fn override_chain_orders_origin_then_parents_with_plain_before_modded() {
+        let mut index = SymbolIndex::default();
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "class A extends B { void Check() {} }\nclass B extends C { void Check() {} }\nclass C { void Check() {} }\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/AMod.c",
+            "modded class A { override void Check() {} }\n",
+            "/modB/config.cpp",
+        );
+        let scope_ab = scope(&["/modA/config.cpp", "/modB/config.cpp"], true);
+
+        assert_eq!(
+            index.class_chain_in_scope("A", &scope_ab, PROFILE_BOTH),
+            names(&["A", "B", "C"])
+        );
+        let hits = index.class_member_hierarchy_hits("A", &scope_ab, PROFILE_BOTH);
+        let summary: Vec<(&str, &str, MemberRelation, DeclarationKind, usize)> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.class_name.as_str(),
+                    hit.occ.uri.as_str(),
+                    hit.relation,
+                    hit.declaration,
+                    hit.depth,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "A",
+                    "file:///modA/A.c",
+                    MemberRelation::Origin,
+                    DeclarationKind::Inherit,
+                    0
+                ),
+                (
+                    "A",
+                    "file:///modB/AMod.c",
+                    MemberRelation::Origin,
+                    DeclarationKind::Modded,
+                    0
+                ),
+                (
+                    "B",
+                    "file:///modA/A.c",
+                    MemberRelation::Parent,
+                    DeclarationKind::Inherit,
+                    1
+                ),
+                (
+                    "C",
+                    "file:///modA/A.c",
+                    MemberRelation::Parent,
+                    DeclarationKind::Inherit,
+                    2
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn modded_declarations_are_visible_in_scope_only() {
+        let mut index = SymbolIndex::default();
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "class OSD_ObjectiveDispatch { void Check() {} }\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/B.c",
+            "modded class OSD_ObjectiveDispatch { override void Check() {} }\n",
+            "/modB/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modC/C.c",
+            "modded class OSD_ObjectiveDispatch { override void Check() {} }\n",
+            "/modC/config.cpp",
+        );
+        let scope_ab = scope(&["/modA/config.cpp", "/modB/config.cpp"], true);
+        let scope_a = scope(&["/modA/config.cpp"], true);
+
+        let hits_ab = index.class_member_hierarchy_hits("OSD_ObjectiveDispatch", &scope_ab, PROFILE_BOTH);
+        assert_eq!(hits_ab.len(), 2, "{:?}", hits_ab);
+        assert_eq!(hits_ab[0].occ.uri, "file:///modA/A.c");
+        assert_eq!(hits_ab[0].declaration, DeclarationKind::Inherit);
+        assert_eq!(hits_ab[1].occ.uri, "file:///modB/B.c");
+        assert_eq!(hits_ab[1].declaration, DeclarationKind::Modded);
+        assert!(hits_ab.iter().all(|hit| hit.relation == MemberRelation::Origin));
+        assert!(hits_ab
+            .iter()
+            .all(|hit| hit.occ.uri != "file:///modC/C.c"));
+
+        assert_eq!(
+            index.class_declaring_modules("OSD_ObjectiveDispatch", &scope_ab, PROFILE_BOTH),
+            names(&["/modA/config.cpp", "/modB/config.cpp"])
+        );
+        assert_eq!(
+            index.class_declaring_modules("OSD_ObjectiveDispatch", &scope_a, PROFILE_BOTH),
+            names(&["/modA/config.cpp"])
+        );
+
+        let hits_a = index.class_member_hierarchy_hits("OSD_ObjectiveDispatch", &scope_a, PROFILE_BOTH);
+        assert_eq!(hits_a.len(), 1, "{:?}", hits_a);
+        assert_eq!(hits_a[0].occ.uri, "file:///modA/A.c");
+
+        assert!(index.class_decl_is_modded_in_profile(
+            "OSD_ObjectiveDispatch",
+            "file:///modB/B.c",
+            PROFILE_BOTH
+        ));
+        assert!(!index.class_decl_is_plain_in_profile(
+            "OSD_ObjectiveDispatch",
+            "file:///modB/B.c",
+            PROFILE_BOTH
+        ));
+    }
+
+    #[test]
+    fn class_member_lookup_does_not_descend_into_children() {
+        let mut index = SymbolIndex::default();
+        index_file(
+            &mut index,
+            "file:///modA/Class.c",
+            "class Class { void Check() {} }\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modA/Child.c",
+            "class Child extends Class { void Check() {} }\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/ClassMod.c",
+            "modded class Class { override void Check() {} }\n",
+            "/modB/config.cpp",
+        );
+        let scope_ab = scope(&["/modA/config.cpp", "/modB/config.cpp"], true);
+
+        assert_eq!(
+            index.class_chain_in_scope("Class", &scope_ab, PROFILE_BOTH),
+            names(&["Class"])
+        );
+        let hits = index.class_member_hierarchy_hits("Class", &scope_ab, PROFILE_BOTH);
+        assert_eq!(hits.len(), 2, "{:?}", hits);
+        assert!(hits.iter().all(|hit| hit.class_name == "Class"));
+        assert!(hits.iter().all(|hit| hit.relation == MemberRelation::Origin));
+        assert!(hits
+            .iter()
+            .all(|hit| hit.occ.uri != "file:///modA/Child.c"));
+        assert_eq!(hits[0].declaration, DeclarationKind::Inherit);
+        assert_eq!(hits[1].declaration, DeclarationKind::Modded);
+    }
+
+    #[test]
+    fn modded_ancestor_and_explicit_modded_parent_are_resolved() {
+        let mut index = SymbolIndex::default();
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "class Child extends Parent { void ChildMethod() {} }\nclass GrandParent { void G() {} }\nclass Other extends ModParent {}\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/ParentMod.c",
+            "modded class Parent extends GrandParent { void M() {} }\n",
+            "/modB/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modC/ModParent.c",
+            "modded class ModParent { void ModM() {} }\n",
+            "/modC/config.cpp",
+        );
+        let scope_abc = scope(
+            &["/modA/config.cpp", "/modB/config.cpp", "/modC/config.cpp"],
+            true,
+        );
+
+        assert_eq!(
+            index.class_chain_in_scope("Child", &scope_abc, PROFILE_BOTH),
+            names(&["Child", "Parent", "GrandParent"])
+        );
+        let hits = index.class_member_hierarchy_hits("Child", &scope_abc, PROFILE_BOTH);
+        let summary: Vec<(&str, &str, MemberRelation, DeclarationKind, usize)> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.occ.symbol.name.as_str(),
+                    hit.class_name.as_str(),
+                    hit.relation,
+                    hit.declaration,
+                    hit.depth,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "ChildMethod",
+                    "Child",
+                    MemberRelation::Origin,
+                    DeclarationKind::Inherit,
+                    0
+                ),
+                (
+                    "M",
+                    "Parent",
+                    MemberRelation::Parent,
+                    DeclarationKind::Modded,
+                    1
+                ),
+                (
+                    "G",
+                    "GrandParent",
+                    MemberRelation::Parent,
+                    DeclarationKind::Inherit,
+                    2
+                ),
+            ]
+        );
+
+        assert_eq!(
+            index.class_chain_in_scope("Other", &scope_abc, PROFILE_BOTH),
+            names(&["Other", "ModParent"])
+        );
+        let other_hits = index.class_member_hierarchy_hits("Other", &scope_abc, PROFILE_BOTH);
+        assert_eq!(other_hits.len(), 1, "{:?}", other_hits);
+        assert_eq!(other_hits[0].occ.symbol.name, "ModM");
+        assert_eq!(other_hits[0].relation, MemberRelation::Parent);
+        assert_eq!(other_hits[0].declaration, DeclarationKind::Modded);
+        assert_eq!(other_hits[0].depth, 1);
+    }
+
+    #[test]
+    fn profile_branches_select_parent_and_members_per_profile() {
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(
+            "file:///mod/A.c",
+            "#ifdef SERVER\nclass A extends ServerBase { void ServerCheck() {} }\n#else\nclass A extends ClientBase { void ClientCheck() {} }\n#endif\n",
+            &profile_sets(),
+            true,
+            Some("/mod/config.cpp".to_string()),
+        );
+        index_file(
+            &mut index,
+            "file:///mod/Bases.c",
+            "class ServerBase { void ServerBaseCheck() {} }\nclass ClientBase { void ClientBaseCheck() {} }\n",
+            "/mod/config.cpp",
+        );
+        let scope_mod = scope(&["/mod/config.cpp"], true);
+
+        assert_eq!(
+            index.class_chain_in_scope("A", &scope_mod, PROFILE_SERVER),
+            names(&["A", "ServerBase"])
+        );
+        assert_eq!(
+            index.class_chain_in_scope("A", &scope_mod, PROFILE_CLIENT),
+            names(&["A", "ClientBase"])
+        );
+
+        let server_hits = index.class_member_hierarchy_hits("A", &scope_mod, PROFILE_SERVER);
+        let server_names: Vec<&str> = server_hits
+            .iter()
+            .map(|hit| hit.occ.symbol.name.as_str())
+            .collect();
+        assert_eq!(server_names, vec!["ServerCheck", "ServerBaseCheck"]);
+        assert_eq!(server_hits[1].relation, MemberRelation::Parent);
+        assert!(server_hits
+            .iter()
+            .all(|hit| hit.occ.symbol.name != "ClientCheck"
+                && hit.occ.symbol.name != "ClientBaseCheck"));
+
+        let client_hits = index.class_member_hierarchy_hits("A", &scope_mod, PROFILE_CLIENT);
+        let client_names: Vec<&str> = client_hits
+            .iter()
+            .map(|hit| hit.occ.symbol.name.as_str())
+            .collect();
+        assert_eq!(client_names, vec!["ClientCheck", "ClientBaseCheck"]);
+        assert_eq!(client_hits[1].relation, MemberRelation::Parent);
+        assert!(client_hits
+            .iter()
+            .all(|hit| hit.occ.symbol.name != "ServerCheck"
+                && hit.occ.symbol.name != "ServerBaseCheck"));
+    }
+
+    #[test]
+    fn resolve_class_name_is_case_insensitive_and_missing_class_is_empty() {
+        let mut index = SymbolIndex::default();
+        index_file(
+            &mut index,
+            "file:///modA/A.c",
+            "class ItemBase { void Foo() {} }\nclass Foo {}\nclass foo {}\n",
+            "/modA/config.cpp",
+        );
+        index_file(
+            &mut index,
+            "file:///modB/Hidden.c",
+            "class Hidden { void Bar() {} }\n",
+            "/modB/config.cpp",
+        );
+        let scope_a = scope(&["/modA/config.cpp"], true);
+
+        assert_eq!(
+            index.resolve_class_name_in_scope("itemBase", &scope_a, PROFILE_BOTH),
+            Some("ItemBase".to_string())
+        );
+        assert_eq!(
+            index.resolve_class_name_in_scope("Foo", &scope_a, PROFILE_BOTH),
+            Some("Foo".to_string())
+        );
+        assert_eq!(
+            index.resolve_class_name_in_scope("foo", &scope_a, PROFILE_BOTH),
+            Some("foo".to_string())
+        );
+        assert_eq!(
+            index.resolve_class_name_in_scope("FOO", &scope_a, PROFILE_BOTH),
+            Some("Foo".to_string())
+        );
+        assert_eq!(
+            index.class_chain_in_scope("FOO", &scope_a, PROFILE_BOTH),
+            names(&["Foo"])
+        );
+
+        assert_eq!(
+            index.resolve_class_name_in_scope("NoSuch", &scope_a, PROFILE_BOTH),
+            None
+        );
+        assert_eq!(
+            index.resolve_class_name_in_scope("Hidden", &scope_a, PROFILE_BOTH),
+            None
+        );
+        assert!(index
+            .class_chain_in_scope("NoSuch", &scope_a, PROFILE_BOTH)
+            .is_empty());
+        assert!(index
+            .class_member_hierarchy_hits("NoSuch", &scope_a, PROFILE_BOTH)
+            .is_empty());
+        assert!(index
+            .class_member_hierarchy_hits_by_name("NoSuch", "Foo", &scope_a, PROFILE_BOTH)
+            .is_empty());
+        assert!(index
+            .class_declaring_modules("NoSuch", &scope_a, PROFILE_BOTH)
+            .is_empty());
     }
 }
