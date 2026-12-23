@@ -58,6 +58,18 @@ impl ModuleConfig {
     }
 }
 
+/// Visibility scope: which modules (`config.cpp` path keys) are visible to a
+/// query, plus whether files under `dependency_roots` are visible (every scope
+/// built by `Workspace` includes dependency roots; dependency symbols are
+/// visible to all modules).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleScope {
+    /// `config.cpp` path keys that are visible in this scope.
+    pub modules: HashSet<String>,
+    /// Dependency roots are always visible (true for all current scopes).
+    pub all_dependency_roots: bool,
+}
+
 /// Parse a `config.cpp` source, extracting `dir`, `files[]` and `defines[]`.
 pub fn parse_config(path: &Path, text: &str) -> ModuleConfig {
     let mut addon_names: Vec<String> = CLASS_NAME_RE
@@ -470,6 +482,321 @@ impl Workspace {
         }
         defines
     }
+
+    /// `module` plus the transitive closure of its `requiredAddons[]`
+    /// dependencies (`module_dependencies`). Includes dependency-root configs
+    /// resolved through `requiredAddons[]`; safe against cycles. An unknown
+    /// module still returns `{module}`.
+    pub fn module_closure(&self, module: &str) -> HashSet<String> {
+        let mut closure = HashSet::new();
+        closure.insert(module.to_string());
+        let mut stack = vec![module.to_string()];
+        while let Some(current) = stack.pop() {
+            let Some(deps) = self.module_dependencies.get(&current) else {
+                continue;
+            };
+            for dep in deps {
+                if closure.insert(dep.clone()) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+        closure
+    }
+
+    /// All config modules that depend on `module` (directly or transitively)
+    /// through `requiredAddons[]`, including `module` itself. Walks the
+    /// reversed dependency edges, so cycles terminate.
+    pub fn reverse_dependent_modules(&self, module: &str) -> HashSet<String> {
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (dependent, deps) in &self.module_dependencies {
+            for dep in deps {
+                dependents
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(dependent.as_str());
+            }
+        }
+        let mut result = HashSet::new();
+        result.insert(module.to_string());
+        let mut stack = vec![module.to_string()];
+        while let Some(current) = stack.pop() {
+            let Some(parents) = dependents.get(current.as_str()) else {
+                continue;
+            };
+            for parent in parents {
+                if result.insert((*parent).to_string()) {
+                    stack.push((*parent).to_string());
+                }
+            }
+        }
+        result
+    }
+
+    /// Input visibility scope of `path` (diagnostics, type/member resolution,
+    /// hover/goto/type-definition/completion): the owning module + transitive
+    /// `requiredAddons[]` + all dependency roots. Files outside any `config.cpp`
+    /// fall back to `global_scope()` (full scope, preserving the previous
+    /// unrestricted behavior).
+    pub fn input_scope_for_path(&self, path: &Path) -> ModuleScope {
+        match self.module_key_for(path) {
+            Some(module) => ModuleScope {
+                modules: self.module_closure(&module),
+                all_dependency_roots: true,
+            },
+            None => self.global_scope(),
+        }
+    }
+
+    /// Reverse (query) scope for declarations of `module`: `module` itself +
+    /// every config module whose transitive `requiredAddons[]` closure contains
+    /// it (dependents) + all dependency roots. For a dependency-root config or
+    /// an unknown module every project module is considered dependent
+    /// (dependency symbols are visible to all modules).
+    pub fn reverse_scope_for_module(&self, module: &str) -> ModuleScope {
+        if self.is_project_module(module) {
+            return ModuleScope {
+                modules: self.reverse_dependent_modules(module),
+                all_dependency_roots: true,
+            };
+        }
+        self.reverse_scope_for_dependency_root()
+    }
+
+    /// Reverse scope for symbols coming from `dependency_roots`: every project
+    /// module is dependent on them, plus all dependency roots.
+    pub fn reverse_scope_for_dependency_root(&self) -> ModuleScope {
+        ModuleScope {
+            modules: self.project_module_keys(),
+            all_dependency_roots: true,
+        }
+    }
+
+    /// Full scope without a file/module context: every config module (project
+    /// and dependency configs) plus all dependency roots.
+    pub fn global_scope(&self) -> ModuleScope {
+        ModuleScope {
+            modules: self.all_module_keys(),
+            all_dependency_roots: true,
+        }
+    }
+
+    /// Whether `path` lives under any configured `dependency_root`.
+    pub fn is_dependency_path(&self, path: &Path) -> bool {
+        self.dependency_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+    }
+
+    /// Whether `module_key` (a `config.cpp` path) is visible in `scope`.
+    /// Dependency-root configs are visible whenever `scope.all_dependency_roots`
+    /// is set (they do not need to be listed in `scope.modules`).
+    pub fn scope_contains_module(&self, scope: &ModuleScope, module_key: &str) -> bool {
+        if scope.modules.contains(module_key) {
+            return true;
+        }
+        scope.all_dependency_roots && self.is_dependency_path(Path::new(module_key))
+    }
+
+    /// Whether `path` is visible in `scope`: dependency-root files are visible
+    /// iff `all_dependency_roots` (checked first, so a dependency root nested
+    /// inside the workspace is not shadowed by an ancestor project config);
+    /// other files are matched through their owning `config.cpp` module. Files
+    /// not owned by any `config.cpp` and not under a dependency root stay
+    /// visible (fallback to the full scope).
+    pub fn scope_contains_path(&self, scope: &ModuleScope, path: &Path) -> bool {
+        if self.is_dependency_path(path) {
+            if scope.all_dependency_roots {
+                return true;
+            }
+            return self
+                .module_key_for(path)
+                .is_some_and(|module| scope.modules.contains(&module));
+        }
+        match self.module_key_for(path) {
+            Some(module) => scope.modules.contains(&module),
+            None => true,
+        }
+    }
+
+    /// `scope_contains_path` for a file URI (`file://...`). Non-file URIs are
+    /// not contained in any scope.
+    pub fn scope_contains_uri(&self, scope: &ModuleScope, uri: &str) -> bool {
+        let Ok(url) = url::Url::parse(uri) else {
+            return false;
+        };
+        let Ok(path) = url.to_file_path() else {
+            return false;
+        };
+        self.scope_contains_path(scope, &path)
+    }
+
+    /// Stable human-readable short name of a module (`config.cpp` path), used
+    /// by CLI/JSON output and duplicate diagnostics.
+    ///
+    /// Rule: a config under `.../mods/<mod>/...` is named `<mod>`; a
+    /// dependency-root config is named by its directory relative to the
+    /// dependency root; a project config elsewhere is named by its directory
+    /// relative to `root`; fallback is the config's directory name.
+    pub fn module_display_name(&self, module_key: &str) -> String {
+        let path = Path::new(module_key);
+        let dir = path.parent().unwrap_or(path);
+        if self.is_dependency_path(path) {
+            for dep_root in &self.dependency_roots {
+                if let Ok(rel) = dir.strip_prefix(dep_root) {
+                    if !rel.as_os_str().is_empty() {
+                        return rel.to_string_lossy().replace('\\', "/");
+                    }
+                    if let Some(name) = dep_root.file_name() {
+                        return name.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        if let Some((mod_name, _)) = self.mod_dir_for_path(path) {
+            return mod_name;
+        }
+        if let Ok(rel) = dir.strip_prefix(&self.root) {
+            if !rel.as_os_str().is_empty() {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+            if let Some(name) = self.root.file_name() {
+                return name.to_string_lossy().into_owned();
+            }
+        }
+        dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| module_key.to_string())
+    }
+
+    /// Case-insensitive match of `module_key` against a user-supplied module
+    /// name (`--module NAME`). Accepted names: display name, config directory
+    /// name, the mod directory (component after `mods`), any `addon_names[]`
+    /// entry of the config, or a path relative to `root` / a dependency root
+    /// (with or without `config.cpp`).
+    pub fn module_matches_name(&self, module_key: &str, name: &str) -> bool {
+        let wanted = name.trim();
+        if wanted.is_empty() {
+            return false;
+        }
+        if self
+            .module_display_name(module_key)
+            .eq_ignore_ascii_case(wanted)
+        {
+            return true;
+        }
+        let path = Path::new(module_key);
+        if self
+            .module_path_aliases(path)
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(wanted))
+        {
+            return true;
+        }
+        self.config_for_module(module_key).is_some_and(|cfg| {
+            cfg.addon_names
+                .iter()
+                .any(|addon| addon.eq_ignore_ascii_case(wanted))
+        })
+    }
+
+    fn config_for_module(&self, module_key: &str) -> Option<&ModuleConfig> {
+        let path = Path::new(module_key);
+        self.configs.iter().find(|cfg| cfg.path == path)
+    }
+
+    fn is_project_module(&self, module: &str) -> bool {
+        let path = Path::new(module);
+        !self.is_dependency_path(path) && self.config_exists(path)
+    }
+
+    fn config_exists(&self, path: &Path) -> bool {
+        self.configs.iter().any(|cfg| cfg.path == path)
+    }
+
+    fn all_module_keys(&self) -> HashSet<String> {
+        self.configs
+            .iter()
+            .map(|cfg| cfg.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn project_module_keys(&self) -> HashSet<String> {
+        self.configs
+            .iter()
+            .filter(|cfg| cfg.path.starts_with(&self.root) && !self.is_dependency_path(&cfg.path))
+            .map(|cfg| cfg.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// `(mod_dir_name, mod_root_dir)` for a config path under a `mods`
+    /// directory (`.../src/mods/OneShot/scripts/Core/config.cpp` →
+    /// `("OneShot", ".../src/mods/OneShot")`), relative to the workspace root
+    /// or the matching dependency root.
+    fn mod_dir_for_path(&self, path: &Path) -> Option<(String, PathBuf)> {
+        if self.is_dependency_path(path) {
+            let dep_root = self
+                .dependency_roots
+                .iter()
+                .find(|root| path.starts_with(root))?;
+            return mod_dir_info_under(path, dep_root);
+        }
+        mod_dir_info_under(path, &self.root)
+    }
+
+    fn module_path_aliases(&self, path: &Path) -> Vec<String> {
+        let mut aliases = Vec::new();
+        let dir = path.parent().unwrap_or(path);
+        if let Some(name) = dir.file_name() {
+            aliases.push(name.to_string_lossy().into_owned());
+        }
+        if let Some((mod_name, mod_root)) = self.mod_dir_for_path(path) {
+            aliases.push(mod_name.clone());
+            if let Ok(rel) = dir.strip_prefix(&mod_root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if !rel.is_empty() {
+                    aliases.push(rel.clone());
+                    aliases.push(format!("{}/{}", mod_name, rel));
+                }
+            }
+        }
+        for base in std::iter::once(&self.root).chain(self.dependency_roots.iter()) {
+            if let Ok(rel) = dir.strip_prefix(base) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if !rel.is_empty() {
+                    aliases.push(format!("{}/config.cpp", rel));
+                    aliases.push(rel);
+                }
+            }
+        }
+        aliases
+    }
+}
+
+/// Locate `(mod_dir_name, mod_root_dir)` inside `path` relative to `base`: the
+/// first path component after a `mods` directory names the mod.
+fn mod_dir_info_under(path: &Path, base: &Path) -> Option<(String, PathBuf)> {
+    let rel = path.strip_prefix(base).ok()?;
+    let mut components = rel.components();
+    let mut mod_root = base.to_path_buf();
+    while let Some(component) = components.next() {
+        mod_root.push(component);
+        if !component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("mods")
+        {
+            continue;
+        }
+        let next = components.next()?;
+        let next_text = next.as_os_str().to_string_lossy();
+        if next_text == "config.cpp" {
+            return None;
+        }
+        mod_root.push(next);
+        return Some((next_text.into_owned(), mod_root));
+    }
+    None
 }
 
 /// Whether a `.c` file is a preload/defines source whose `#define`s should be
@@ -1078,5 +1405,395 @@ class CfgMods
         assert_eq!(style_loc.line, 2);
         assert!(style_loc.col > 0);
         assert!(style_loc.path.ends_with("mod.styles"));
+    }
+
+    fn config_key(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn write_config(path: &Path, addon: &str, required_addons: &[&str]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let required = required_addons
+            .iter()
+            .map(|name| format!("\"{}\"", name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "class CfgPatches {{ class {addon} {{ requiredAddons[] = {{ {required} }}; }}; }};\n"
+        );
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Module dependency graph mirroring `dayz-devaliada`:
+    /// legacy `OneShot` (Core <- Craft), active `OneShotDevaliada`
+    /// (+ nested `languagecore` config), `tR_Custom` depending on
+    /// `OneShotDevaliada`, and an Expansion-like dependency root.
+    struct ScopeFixture {
+        _root_tmp: TestTempDir,
+        _dep_tmp: TestTempDir,
+        root: PathBuf,
+        dep: PathBuf,
+        ws: Workspace,
+    }
+
+    impl ScopeFixture {
+        fn module(&self, rel: &str) -> String {
+            config_key(&self.root.join(rel))
+        }
+
+        fn core(&self) -> String {
+            self.module("src/mods/OneShot/scripts/Core/config.cpp")
+        }
+
+        fn craft(&self) -> String {
+            self.module("src/mods/OneShot/scripts/Craft/config.cpp")
+        }
+
+        fn languagecore(&self) -> String {
+            self.module("src/mods/OneShotDevaliada/languagecore/config.cpp")
+        }
+
+        fn oneshot_devaliada(&self) -> String {
+            self.module("src/mods/OneShotDevaliada/config.cpp")
+        }
+
+        fn tr_custom(&self) -> String {
+            self.module("src/mods/tR_Custom/config.cpp")
+        }
+
+        fn dependency_config(&self) -> String {
+            config_key(&self.dep.join("DayZExpansion/Core/Scripts/config.cpp"))
+        }
+    }
+
+    fn scope_fixture() -> ScopeFixture {
+        let root_tmp = TestTempDir::new("ws-scope-root");
+        let dep_tmp = TestTempDir::new("ws-scope-dep");
+        let root = root_tmp.path().to_path_buf();
+        let dep = dep_tmp.path().to_path_buf();
+        write_config(
+            &root.join("src/mods/OneShot/scripts/Core/config.cpp"),
+            "OneShotDevaliadaCore",
+            &[],
+        );
+        write_config(
+            &root.join("src/mods/OneShot/scripts/Craft/config.cpp"),
+            "OneShotDevaliadaCraft",
+            &["OneShotDevaliadaCore"],
+        );
+        write_config(
+            &root.join("src/mods/OneShotDevaliada/languagecore/config.cpp"),
+            "OneShotDevaliada_LanguageCore",
+            &[],
+        );
+        write_config(
+            &root.join("src/mods/OneShotDevaliada/config.cpp"),
+            "OneShotDevaliada",
+            &["OneShotDevaliada_LanguageCore"],
+        );
+        write_config(
+            &root.join("src/mods/tR_Custom/config.cpp"),
+            "tR_Custom",
+            &["OneShotDevaliada"],
+        );
+        write_config(
+            &dep.join("DayZExpansion/Core/Scripts/config.cpp"),
+            "DayZExpansion_Core_Scripts",
+            &["DZ_Data"],
+        );
+        let ws = Workspace::build(&root, vec![dep.clone()], Vec::new());
+        ScopeFixture {
+            _root_tmp: root_tmp,
+            _dep_tmp: dep_tmp,
+            root,
+            dep,
+            ws,
+        }
+    }
+
+    #[test]
+    fn test_scope_module_closure_and_input_scope() {
+        let fx = scope_fixture();
+        let ws = &fx.ws;
+        let core = fx.core();
+        let craft = fx.craft();
+        let languagecore = fx.languagecore();
+        let osd = fx.oneshot_devaliada();
+        let tr = fx.tr_custom();
+        let dep_config = fx.dependency_config();
+
+        assert!(ws.module_dependencies[&osd].contains(&languagecore));
+        assert!(ws.module_dependencies[&tr].contains(&osd));
+        assert!(ws.module_dependencies[&craft].contains(&core));
+
+        let tr_closure = ws.module_closure(&tr);
+        assert_eq!(tr_closure.len(), 3);
+        assert!(tr_closure.contains(&tr));
+        assert!(tr_closure.contains(&osd));
+        assert!(tr_closure.contains(&languagecore));
+
+        let osd_file = fx.root.join("src/mods/OneShotDevaliada/4_World/OSD_QuestInstance.c");
+        let scope = ws.input_scope_for_path(&osd_file);
+        assert!(scope.modules.contains(&osd));
+        assert!(scope.modules.contains(&languagecore));
+        assert!(!scope.modules.contains(&core));
+        assert!(!scope.modules.contains(&craft));
+        assert!(!scope.modules.contains(&tr));
+        assert!(scope.all_dependency_roots);
+        assert!(ws.scope_contains_path(&scope, &osd_file));
+        assert!(ws.scope_contains_path(
+            &scope,
+            &fx.root.join("src/mods/OneShotDevaliada/languagecore/4_World/OSD_Time.c")
+        ));
+        assert!(!ws.scope_contains_path(
+            &scope,
+            &fx.root.join("src/mods/OneShot/scripts/Core/3_Game/Time.c")
+        ));
+        assert!(!ws.scope_contains_path(
+            &scope,
+            &fx.root.join(
+                "src/mods/tR_Custom/tR_Devaliada/4_World/BanditCamp/OSD_ObjectiveDispatch_BanditCamp.c"
+            )
+        ));
+        let dep_file = fx.dep.join("SomeVanilla/scripts/void.c");
+        assert!(ws.scope_contains_path(&scope, &dep_file));
+        assert!(ws.scope_contains_path(&scope, &fx.dep.join(
+            "DayZExpansion/Core/Scripts/config.cpp"
+        )));
+        assert!(ws.scope_contains_module(&scope, &osd));
+        assert!(!ws.scope_contains_module(&scope, &tr));
+        assert!(ws.scope_contains_module(&scope, &dep_config));
+
+        let restricted = ModuleScope {
+            modules: scope.modules.clone(),
+            all_dependency_roots: false,
+        };
+        assert!(!ws.scope_contains_path(&restricted, &dep_file));
+        assert!(!ws.scope_contains_module(&restricted, &dep_config));
+        assert!(ws.scope_contains_module(&restricted, &osd));
+
+        let uri = url::Url::from_file_path(&osd_file).unwrap().to_string();
+        assert!(ws.scope_contains_uri(&scope, &uri));
+        let legacy_uri = url::Url::from_file_path(fx.root.join(
+            "src/mods/OneShot/scripts/Core/3_Game/Time.c",
+        ))
+        .unwrap()
+        .to_string();
+        assert!(!ws.scope_contains_uri(&scope, &legacy_uri));
+        assert!(!ws.scope_contains_uri(&scope, "untitled:foo"));
+
+        let tr_file = fx.root.join(
+            "src/mods/tR_Custom/tR_Devaliada/4_World/BanditCamp/OSD_ObjectiveDispatch_BanditCamp.c",
+        );
+        let tr_scope = ws.input_scope_for_path(&tr_file);
+        assert!(tr_scope.modules.contains(&tr));
+        assert!(tr_scope.modules.contains(&osd));
+        assert!(tr_scope.modules.contains(&languagecore));
+        assert!(!tr_scope.modules.contains(&core));
+        assert!(!tr_scope.modules.contains(&craft));
+        assert!(ws.scope_contains_path(&tr_scope, &osd_file));
+        assert!(ws.scope_contains_path(
+            &tr_scope,
+            &fx.root.join("src/mods/OneShotDevaliada/languagecore/4_World/OSD_Time.c")
+        ));
+        assert!(!ws.scope_contains_path(
+            &tr_scope,
+            &fx.root.join("src/mods/OneShot/scripts/Core/3_Game/Time.c")
+        ));
+        assert!(ws.scope_contains_path(&tr_scope, &dep_file));
+
+        let craft_scope = ws.input_scope_for_path(
+            &fx.root.join("src/mods/OneShot/scripts/Craft/CraftFingerlessGloves.c"),
+        );
+        assert!(craft_scope.modules.contains(&craft));
+        assert!(craft_scope.modules.contains(&core));
+        assert!(!craft_scope.modules.contains(&osd));
+        assert!(!craft_scope.modules.contains(&tr));
+        assert!(!craft_scope.modules.contains(&languagecore));
+        assert!(!ws.scope_contains_path(&craft_scope, &osd_file));
+        assert!(ws.scope_contains_module(&craft_scope, &dep_config));
+
+        let lang_file = fx.root.join("src/mods/OneShotDevaliada/languagecore/4_World/OSD_Time.c");
+        let lang_scope = ws.input_scope_for_path(&lang_file);
+        assert_eq!(lang_scope.modules.len(), 1);
+        assert!(lang_scope.modules.contains(&languagecore));
+        assert!(!lang_scope.modules.contains(&osd));
+        assert!(!lang_scope.modules.contains(&tr));
+    }
+
+    #[test]
+    fn test_scope_reverse_scope_and_global_fallback() {
+        let fx = scope_fixture();
+        let ws = &fx.ws;
+        let core = fx.core();
+        let craft = fx.craft();
+        let languagecore = fx.languagecore();
+        let osd = fx.oneshot_devaliada();
+        let tr = fx.tr_custom();
+        let dep_config = fx.dependency_config();
+        let osd_file = fx.root.join("src/mods/OneShotDevaliada/4_World/OSD_QuestInstance.c");
+        let tr_file = fx.root.join("src/mods/tR_Custom/tR_Devaliada/4_World/BanditCamp/OSD_ObjectiveDispatch_BanditCamp.c");
+        let legacy_file = fx.root.join("src/mods/OneShot/scripts/Core/3_Game/Time.c");
+        let dep_file = fx.dep.join("SomeVanilla/scripts/void.c");
+
+        let reverse_osd = ws.reverse_dependent_modules(&osd);
+        assert!(reverse_osd.contains(&osd));
+        assert!(reverse_osd.contains(&tr));
+        assert!(!reverse_osd.contains(&languagecore));
+        assert!(!reverse_osd.contains(&core));
+        assert!(!reverse_osd.contains(&craft));
+
+        let rev = ws.reverse_scope_for_module(&osd);
+        assert!(rev.modules.contains(&osd));
+        assert!(rev.modules.contains(&tr));
+        assert!(!rev.modules.contains(&languagecore));
+        assert!(!rev.modules.contains(&core));
+        assert!(!rev.modules.contains(&craft));
+        assert!(rev.all_dependency_roots);
+        assert!(ws.scope_contains_path(&rev, &tr_file));
+        assert!(ws.scope_contains_path(&rev, &osd_file));
+        assert!(!ws.scope_contains_path(&rev, &legacy_file));
+        assert!(ws.scope_contains_path(&rev, &dep_file));
+
+        let rev_tr = ws.reverse_scope_for_module(&tr);
+        assert!(rev_tr.modules.contains(&tr));
+        assert!(!rev_tr.modules.contains(&osd));
+        assert!(!rev_tr.modules.contains(&languagecore));
+        assert!(rev_tr.all_dependency_roots);
+        assert!(ws.scope_contains_path(&rev_tr, &tr_file));
+        assert!(!ws.scope_contains_path(&rev_tr, &osd_file));
+        assert!(ws.scope_contains_path(&rev_tr, &dep_file));
+
+        let rev_dep = ws.reverse_scope_for_module(&dep_config);
+        let rev_dep_root = ws.reverse_scope_for_dependency_root();
+        assert_eq!(rev_dep, rev_dep_root);
+        for module in [&core, &craft, &languagecore, &osd, &tr] {
+            assert!(rev_dep_root.modules.contains(module));
+        }
+        assert!(rev_dep_root.all_dependency_roots);
+        assert!(ws.scope_contains_path(&rev_dep_root, &dep_file));
+        assert!(ws.scope_contains_path(&rev_dep_root, &osd_file));
+        assert!(ws.scope_contains_path(&rev_dep_root, &tr_file));
+        assert_eq!(
+            ws.reverse_scope_for_module("/no/such/config.cpp"),
+            rev_dep_root
+        );
+
+        let loose_file = fx.root.join("loose/foo.c");
+        let global = ws.global_scope();
+        assert_eq!(ws.input_scope_for_path(&loose_file), global);
+        for module in [&core, &craft, &languagecore, &osd, &tr, &dep_config] {
+            assert!(global.modules.contains(module));
+        }
+        assert!(global.all_dependency_roots);
+        assert!(ws.scope_contains_path(&global, &loose_file));
+        assert!(ws.scope_contains_path(&ws.input_scope_for_path(&osd_file), &loose_file));
+        assert!(ws.scope_contains_path(&global, &dep_file));
+    }
+
+    #[test]
+    fn test_scope_closure_handles_required_addons_cycles() {
+        let tmp = TestTempDir::new("ws-scope-cycle");
+        let root = tmp.path().to_path_buf();
+        write_config(&root.join("A/config.cpp"), "AddonA", &["AddonB"]);
+        write_config(&root.join("B/config.cpp"), "AddonB", &["AddonA"]);
+        let ws = Workspace::build(&root, Vec::new(), Vec::new());
+        let a = config_key(&root.join("A/config.cpp"));
+        let b = config_key(&root.join("B/config.cpp"));
+
+        let closure_a = ws.module_closure(&a);
+        assert_eq!(closure_a.len(), 2);
+        assert!(closure_a.contains(&a));
+        assert!(closure_a.contains(&b));
+        assert_eq!(ws.module_closure(&b), closure_a);
+
+        let reverse_a = ws.reverse_dependent_modules(&a);
+        assert_eq!(reverse_a.len(), 2);
+        assert!(reverse_a.contains(&a));
+        assert!(reverse_a.contains(&b));
+
+        let forward = ws.input_scope_for_path(&root.join("A/4_World/foo.c"));
+        assert!(forward.modules.contains(&a));
+        assert!(forward.modules.contains(&b));
+        let reverse = ws.reverse_scope_for_module(&a);
+        assert!(reverse.modules.contains(&a));
+        assert!(reverse.modules.contains(&b));
+
+        let unknown = ws.module_closure("/unknown/config.cpp");
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown.contains("/unknown/config.cpp"));
+    }
+
+    #[test]
+    fn test_module_display_name_and_matches_name() {
+        let fx = scope_fixture();
+        let ws = &fx.ws;
+        let core = fx.core();
+        let craft = fx.craft();
+        let languagecore = fx.languagecore();
+        let osd = fx.oneshot_devaliada();
+        let tr = fx.tr_custom();
+        let dep_config = fx.dependency_config();
+
+        assert_eq!(ws.module_display_name(&osd), "OneShotDevaliada");
+        assert_eq!(ws.module_display_name(&tr), "tR_Custom");
+        assert_eq!(ws.module_display_name(&core), "OneShot");
+        assert_eq!(ws.module_display_name(&craft), "OneShot");
+        assert_eq!(ws.module_display_name(&languagecore), "OneShotDevaliada");
+        assert_eq!(
+            ws.module_display_name(&dep_config),
+            "DayZExpansion/Core/Scripts"
+        );
+
+        assert!(ws.module_matches_name(&osd, "OneShotDevaliada"));
+        assert!(ws.module_matches_name(&osd, "oneshotdevaliada"));
+        assert!(!ws.module_matches_name(&osd, "OneShot"));
+        assert!(ws.module_matches_name(&osd, "src/mods/OneShotDevaliada"));
+        assert!(ws.module_matches_name(
+            &osd,
+            "src/mods/OneShotDevaliada/config.cpp"
+        ));
+
+        assert!(ws.module_matches_name(&tr, "tR_Custom"));
+        assert!(ws.module_matches_name(&tr, "tr_custom"));
+        assert!(ws.module_matches_name(&tr, "TR_CUSTOM"));
+
+        assert!(ws.module_matches_name(&core, "OneShot"));
+        assert!(ws.module_matches_name(&core, "oneshot"));
+        assert!(ws.module_matches_name(&core, "Core"));
+        assert!(ws.module_matches_name(&core, "OneShotDevaliadaCore"));
+        assert!(ws.module_matches_name(&craft, "OneShotDevaliadaCraft"));
+        assert!(ws.module_matches_name(&craft, "craft"));
+        assert!(!ws.module_matches_name(&core, "OneShotDevaliada"));
+        assert!(!ws.module_matches_name(&core, "tR_Custom"));
+
+        assert!(ws.module_matches_name(&languagecore, "OneShotDevaliada_LanguageCore"));
+        assert!(ws.module_matches_name(&languagecore, "languagecore"));
+        assert!(ws.module_matches_name(&languagecore, "OneShotDevaliada"));
+
+        assert!(ws.module_matches_name(&dep_config, "DayZExpansion_Core_Scripts"));
+        assert!(ws.module_matches_name(&dep_config, "Scripts"));
+        assert!(ws.module_matches_name(
+            &dep_config,
+            "DayZExpansion/Core/Scripts"
+        ));
+        assert!(!ws.module_matches_name(&osd, ""));
+        assert!(!ws.module_matches_name(&osd, "NoSuchModule"));
+
+        let derived = ws.derive_with_default_defines(vec!["PROFILE_X".to_string()]);
+        assert_eq!(derived.module_display_name(&osd), "OneShotDevaliada");
+        assert_eq!(derived.module_display_name(&tr), "tR_Custom");
+        assert_eq!(derived.module_display_name(&core), "OneShot");
+        assert!(derived.module_matches_name(&core, "OneShot"));
+        assert!(derived.module_matches_name(&dep_config, "DayZExpansion_Core_Scripts"));
+        let tr_file = fx.root.join("src/mods/tR_Custom/file.c");
+        assert_eq!(
+            derived.input_scope_for_path(&tr_file),
+            ws.input_scope_for_path(&tr_file)
+        );
+        assert_eq!(
+            derived.reverse_scope_for_module(&osd),
+            ws.reverse_scope_for_module(&osd)
+        );
     }
 }
