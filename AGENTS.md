@@ -224,7 +224,11 @@ each usage to a scope-aware identity (`g:`/`m:`/`l:`) into `by_identity` (powers
 member/return types and parameter lists for type checking). `build_lenient_with_options(&[Workspace], index_dependency_usages, cache_enabled)`
 builds an index union over the client and server define profiles: each file is parsed once per
 distinct defines set, so navigation sees symbols from both `#ifdef SERVER` branches while every
-parse remains syntactically valid. Files whose preprocessor directives do not mention defines
+parse remains syntactically valid. `find_declaring_class`/member identity also fall back to the
+implicit `Class` root (in `ctx.class_members["Class"]`) when no explicit ancestor declares the
+member, so `Cast`/`CastTo`/`ToString` resolve to `m:Class:<member>`; references include the
+`m:Class:<member>` declaration from dependency roots (`enscript.c`), rename keeps its strict
+same-module filter. Files whose preprocessor directives do not mention defines
 from the client/server symmetric difference are parsed once (conservative text scan); per-file
 parse/collect runs in parallel (scoped threads) and is deduplicated before a deterministic
 sorted merge. `Workspace::derive_with_default_defines` reuses the discovered configs/styles for
@@ -402,6 +406,9 @@ initialized
 did_open/did_change(file)
   ├─ .layout → layout::validate_layout (styles/classes/layout_index from Workspace) → publishDiagnostics
   └─ .c → lex (with active profile + module/preload defines) → parse → semantic (env + layout index) → lint → publishDiagnostics
+     └─ if `alternate_profile_needed(text, active, alt)` (preprocessor directives + mention of a
+        define in active Δ alt) and another profile set exists: also parse/analyze that set into
+        DocumentData.alternate (navigation only; diagnostics discarded)
 config.cpp changed
   └─ debounced rebuild workspace+index → re-analyze open documents
 executeCommand(enforceScriptLsp.setDefinesProfile)
@@ -444,7 +451,8 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
   keywords/primitives/builtins/dependency-root symbols and collisions in the target scope
   (local, class hierarchy/derived, global); edits sorted backwards per file. Works on
   declarations/usages in the active profile's AST (inactive `#ifdef` declarations require
-  switching profile).
+  switching profile; navigation uses `DocumentData.alternate` via `nav_doc_variants` with
+  innermost-declaration rank (`coverage_rank`), rename stays active-only).
 - **Signature Help** - Basic parameter hints for functions and methods
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes

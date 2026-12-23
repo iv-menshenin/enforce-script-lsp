@@ -319,7 +319,7 @@ user settings.
 | `enforceScriptLsp.defaultDefines` | string[] | `[]` | `defaultDefines` | Preprocessor defines applied to every file (engine feature flags such as `FEATURE_NETWORK_RECONCILIATION`). Merged with module `defines[]` from `config.cpp`, dependency configs and preload `#define`s. |
 | `enforceScriptLsp.serverDefines` | string[] | `["SERVER"]` | `serverDefines` | Extra defines active only in the `server` profile (for example `SERVER`, `NO_GUI`). |
 | `enforceScriptLsp.clientDefines` | string[] | `[]` | `clientDefines` | Extra defines active only in the `client` profile. |
-| `enforceScriptLsp.activeProfile` | `"client"` \| `"server"` | `"client"` | `activeProfile` | Defines profile used for diagnostics of the open document. The symbol index is always built leniently from both profiles, so navigation sees both `#ifdef` branches. |
+| `enforceScriptLsp.activeProfile` | `"client"` \| `"server"` | `"client"` | `activeProfile` | Defines profile used for diagnostics and rename of the open document. The symbol index is always built leniently from both profiles, and hover/goto/references/completion pick the alternate-profile AST when the cursor is inside an inactive `#ifdef` branch (diagnostics remain strictly active-profile). |
 | `enforceScriptLsp.lintMaxConcat` | number | `15` | `lintMaxConcat` | Maximum `+` operators in one expression before the `Formula too complex` lint error. |
 | `enforceScriptLsp.lintMaxLogical` | number | `15` | `lintMaxLogical` | Maximum `\|\|`/`&&` operators in one expression. |
 | `enforceScriptLsp.indexDependencyUsages` | boolean | `false` | `indexDependencyUsages` | Collect identifier usages inside dependency roots so find-references also lists occurrences in vanilla/Expansion files. Off by default (faster startup, lower memory); project usages and references to dependency symbols still work. |
@@ -406,8 +406,9 @@ Use this checklist after configuring an editor or the CLI:
    `lsp_query.py --root ... --verbose ...` prints the exact `dependencyRoots` list that
    was sent to the server.
 5. **Defines profiles work.** `enforceScriptLsp.activeProfile` (or `--profile`) changes
-   which `#ifdef` branch is analyzed. In the fixture: client = 7 diagnostics, server =
-   8 diagnostics (the extra one at line 42).
+   which `#ifdef` branch is analyzed/diagnosed. In the fixture: client = 7 diagnostics, server =
+   8 diagnostics (the extra one at line 42). Navigation in the inactive branch works in
+   either profile (hover/goto/references use the alternate-profile AST).
 6. **CLI and editor agree.** If `lsp_query.py` prints the same diagnostics and hover
    results as the editor, the editor is launching the same binary with the same
    settings (compare the `sha256` from `--verbose` with `sha256sum` of the binary).

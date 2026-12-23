@@ -51,6 +51,8 @@ didOpen / didChange
   ├─ .layout → layout::validate_layout (styles/classes/layout_index) → publishDiagnostics
   ├─ .styles / config.cpp → debounced workspace+index rebuild → re-analyze open docs
   └─ .c → lex (active profile + module/preload defines) → parse → semantic
+         (plus alternate profile AST into DocumentData.alternate when text has #if and
+          profiles differ; navigation-only, diagnostics discarded)
            (env + layout index) → lint → publishDiagnostics
 request (hover/goto/references/completion/rename/…)
   └─ reads open DocumentData + SymbolIndex (+ env cache for cross-file context)
@@ -58,9 +60,12 @@ request (hover/goto/references/completion/rename/…)
 
 ## Key invariants and design decisions
 
-- **Profiles (`client`/`server`)**: diagnostics use the active profile's defines;
-  the symbol index is a lenient union of both profiles (deduplicated by URI/span), so
-  navigation sees both `#ifdef` branches. Runtime profile switch:
+- **Profiles (`client`/`server`)**: diagnostics and rename use the active profile's defines;
+  the symbol index is a lenient union of both profiles (deduplicated by URI/span), and open
+  documents keep the other profile's AST in `DocumentData.alternate`. Navigation handlers
+  (`hover`/`goto`/`references`/`completion`/implementation/type-definition/signature-help)
+  pick `nav_doc_variants` by innermost-declaration coverage rank (`coverage_rank`);
+  `documentSymbol`/folding/semantic tokens/inlay hints merge both ASTs with deduplication. Runtime profile switch:
   `workspace/executeCommand` `enforceScriptLsp.setDefinesProfile`.
 - **Conservative type checking**: unknown/unindexed types, non-instantiated template
   parameters and overloaded callables are skipped. Operator/type/context rules for

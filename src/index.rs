@@ -1801,7 +1801,7 @@ fn collect_c_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Cheap check for any preprocessor directive. If there is none, the token
 /// stream does not depend on active defines and the file only has to be parsed
 /// once even when multiple define profiles are indexed.
-fn has_preprocessor_directives(text: &str) -> bool {
+pub(crate) fn has_preprocessor_directives(text: &str) -> bool {
     text.lines()
         .any(|line| line.trim_start_matches('\u{feff}').trim_start().starts_with('#'))
 }
@@ -1811,7 +1811,7 @@ fn has_preprocessor_directives(text: &str) -> bool {
 /// conditions evaluate the same under both profiles and one parse is enough.
 /// Mentions inside comments/strings are harmless false positives (just parses
 /// twice, preserving correctness).
-fn mentions_any_define(text: &str, defines: &HashSet<String>) -> bool {
+pub(crate) fn mentions_any_define(text: &str, defines: &HashSet<String>) -> bool {
     if defines.is_empty() {
         return false;
     }

@@ -159,8 +159,14 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
   (including nested `*/Scripts/config.cpp`), preload `#define`s (`*_Defines.c`/`*Preload*`)
   and `defaultDefines`.
 - **Client/server define profiles** — diagnostics follow the active profile; the index is
-  built leniently over both profiles so symbols from both `#ifdef SERVER` branches are
-  navigable; profile switch re-analyzes open documents without restart.
+  built leniently over both profiles, and open `.c` files with `#if` directives are also
+  parsed/analyzed with the other profile's defines (`DocumentData.alternate`, diagnostics
+  discarded) when the file mentions defines from the client/server symmetric difference.
+  Hover, goto, references, completion, implementation/type-definition and signature help
+  pick the profile AST whose innermost declaration is more specific for the cursor position
+  (so navigation works inside an inactive `#ifdef` branch, including inside a shared class);
+  `documentSymbol`, folding, semantic tokens and inlay hints merge both ASTs with
+  deduplication. Profile switch re-analyzes open documents without restart.
 - **Live `config.cpp` / `.styles` reload** — changes trigger a debounced workspace + index
   rebuild and re-analysis of open documents; unsaved `config.cpp` text is used.
 - **Cross-file symbol index** — compiled `.c` files plus dependency roots; signatures are
@@ -193,7 +199,8 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
   implemented.
 - **Multi-root workspaces**: only the first `workspaceFolders` entry is used.
 - **Rename** works on the active profile's AST (inactive `#ifdef` declarations require
-  switching profile) and refuses dependency-root symbols.
+  switching profile; navigation/hover/goto/references/completion do fall back to the
+  alternate profile AST) and refuses dependency-root symbols.
 - **Persistent dependency cache** stores one snapshot per dependency state; a fingerprint
   change rebuilds the whole dependency snapshot (no per-file incremental cache).
 - **Call hierarchy**: covers methods/functions resolved through the symbol index; member calls on

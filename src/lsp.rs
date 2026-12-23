@@ -12,7 +12,8 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 use crate::lexer::Lexer;
 use crate::index::{
-    identity_for_callable, IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole,
+    has_preprocessor_directives, identity_for_callable, mentions_any_define, IndexedSymbol,
+    IndexedUsage, SymbolIndex, UsageRole,
 };
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms, trim_memory};
@@ -417,6 +418,101 @@ fn cached_global_environment(
     (Some(env), false, ms(start))
 }
 
+/// Build a `SemanticAnalyzer` configured identically for the active and the
+/// alternate `#ifdef`-profile document analyses.
+/// Returns `(analyzer, env_cache_hit, env_lookup_or_build_ms)`.
+fn analyzer_for_document(
+    uri: &str,
+    workspace: &Arc<RwLock<Option<Workspace>>>,
+    symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
+    env_cache: &Arc<Mutex<EnvCacheState>>,
+    index_generation: &Arc<AtomicU64>,
+    lenient_member_scope: &Arc<AtomicBool>,
+    unknown_type_severity: &Arc<RwLock<UnknownTypeSeverity>>,
+) -> (SemanticAnalyzer, bool, f64) {
+    let mut analyzer = SemanticAnalyzer::new();
+    // Resolve cross-file identifiers (globals, inherited members). The
+    // environment is immutable and cached across documents (keyed by the
+    // index generation and, only when duplicate plain classes exist, the
+    // preferred module). While the index is still building, suppress
+    // "undefined identifier" warnings.
+    let (env, hit, ems) = cached_global_environment(uri, symbol_index, env_cache, index_generation);
+    let index_ready = env.is_some();
+    if let Some(env) = env {
+        analyzer.set_global_environment_shared(env);
+    }
+    analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
+    analyzer.set_suppress_undefined(!index_ready);
+    let layout_index = workspace
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|ws| ws.layout_index.clone());
+    if let Some(layout_index) = layout_index {
+        analyzer.set_layout_index(layout_index);
+    }
+    let has_dependency_roots = workspace
+        .read()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|ws| !ws.dependency_roots.is_empty());
+    analyzer.set_check_unknown_types(has_dependency_roots);
+    analyzer.set_unknown_type_severity(*unknown_type_severity.read().unwrap());
+    (analyzer, hit, ems)
+}
+
+/// Whether the file must be parsed a second time for the alternate profile:
+/// it has preprocessor directives and mentions at least one define from the
+/// symmetric difference of the two define sets.
+fn alternate_profile_needed(
+    text: &str,
+    active: &HashSet<String>,
+    alt: &HashSet<String>,
+) -> bool {
+    if active == alt || !has_preprocessor_directives(text) {
+        return false;
+    }
+    let diff: HashSet<String> = active.symmetric_difference(alt).cloned().collect();
+    mentions_any_define(text, &diff)
+}
+
+/// Parse and analyze `text` with the alternate define set for navigation.
+/// Parser/semantic errors are discarded and no diagnostics are stored: the
+/// active profile remains the sole source of published diagnostics.
+fn build_alternate_document<F>(
+    text: &str,
+    alt_defines: &HashSet<String>,
+    doc_generation: u64,
+    make_analyzer: F,
+) -> Box<DocumentData>
+where
+    F: FnOnce() -> SemanticAnalyzer,
+{
+    let mut lexer = Lexer::new(text);
+    lexer.set_active_defines(alt_defines);
+    let mut parser = Parser::new(lexer.tokenize());
+    let program = parser.parse().ok();
+    let (symbol_table, widget_refs) = if let Some(ref prog) = program {
+        let mut analyzer = make_analyzer();
+        let _ = analyzer.analyze(prog);
+        (
+            Some(analyzer.get_symbol_table().clone()),
+            analyzer.get_widget_refs().to_vec(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+    Box::new(DocumentData {
+        text: text.to_string(),
+        program,
+        symbol_table,
+        diagnostics: Vec::new(),
+        generation: doc_generation,
+        widget_refs,
+        alternate: None,
+    })
+}
+
 pub struct Backend {
     client: Client,
     documents: Arc<DashMap<String, DocumentData>>,
@@ -466,6 +562,9 @@ struct DocumentData {
     generation: u64,
     /// Resolved `CreateWidgets`/`FindAnyWidget` references for layout navigation.
     widget_refs: Vec<WidgetReference>,
+    /// Alternative `#ifdef` profile representation for navigation (parsed with
+    /// the other define set; diagnostics are never published from it).
+    alternate: Option<Box<DocumentData>>,
 }
 
 /// Structured outcome of a hover lookup for JSONL diagnostics.
@@ -735,6 +834,7 @@ impl Backend {
                     &uri,
                     &text,
                     &workspace,
+                    &all_workspaces,
                     &symbol_index,
                     &lenient_member_scope,
                     &diagnose_dependency_roots,
@@ -773,6 +873,7 @@ impl Backend {
             uri,
             text,
             &self.workspace,
+            &self.all_workspaces,
             &self.symbol_index,
             &self.lenient_member_scope,
             &self.diagnose_dependency_roots,
@@ -929,6 +1030,7 @@ impl Backend {
                     &uri,
                     &text,
                     &workspace,
+                    &all_workspaces,
                     &symbol_index,
                     &lenient_member_scope,
                     &diagnose_dependency_roots,
@@ -968,6 +1070,7 @@ impl Backend {
     uri: &str,
     text: &str,
     workspace: &Arc<RwLock<Option<Workspace>>>,
+    all_workspaces: &Arc<RwLock<Vec<Workspace>>>,
     symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
     lenient_member_scope: &Arc<AtomicBool>,
     diagnose_dependency_roots: &Arc<AtomicBool>,
@@ -1046,6 +1149,7 @@ impl Backend {
                 diagnostics: diagnostics.clone(),
                 generation: doc_generation,
                 widget_refs: Vec::new(),
+                alternate: None,
             },
         );
         let uri_parsed = Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///unknown").unwrap());
@@ -1122,41 +1226,17 @@ impl Backend {
     let mut semantic_ms = 0.0f64;
     let mut widget_refs: Vec<WidgetReference> = Vec::new();
     let symbol_table = if let Some(ref prog) = program {
-        let mut analyzer = SemanticAnalyzer::new();
-        // Resolve cross-file identifiers (globals, inherited members). The
-        // environment is immutable and cached across documents (keyed by the
-        // index generation and, only when duplicate plain classes exist, the
-        // preferred module). While the index is still building, suppress
-        // "undefined identifier" warnings.
-        let (env, hit, ems) = cached_global_environment(
+        let (mut analyzer, hit, ems) = analyzer_for_document(
             uri,
+            workspace,
             symbol_index,
             env_cache,
             index_generation,
+            lenient_member_scope,
+            unknown_type_severity,
         );
         env_cache_hit = hit;
         env_ms = ems;
-        let index_ready = env.is_some();
-        if let Some(env) = env {
-            analyzer.set_global_environment_shared(env);
-        }
-        analyzer.set_lenient_member_scope(lenient_member_scope.load(Ordering::Relaxed));
-        analyzer.set_suppress_undefined(!index_ready);
-        let layout_index = workspace
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|ws| ws.layout_index.clone());
-        if let Some(layout_index) = layout_index {
-            analyzer.set_layout_index(layout_index);
-        }
-        let has_dependency_roots = workspace
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|ws| !ws.dependency_roots.is_empty());
-        analyzer.set_check_unknown_types(has_dependency_roots);
-        analyzer.set_unknown_type_severity(*unknown_type_severity.read().unwrap());
         let t = Instant::now();
         let result = match analyzer.analyze(prog) {
             Ok(_) => {
@@ -1182,6 +1262,30 @@ impl Backend {
     } else {
         None
     };
+
+    // Alternative `#ifdef` profile for navigation only: same text parsed with
+    // the other define set. Diagnostics are discarded; the active profile
+    // remains the sole source of published diagnostics.
+    let t = Instant::now();
+    let alternate = Self::defines_sets_for_uri(uri, all_workspaces)
+        .into_iter()
+        .find(|alt_defines| alternate_profile_needed(text, &defines, alt_defines))
+        .map(|alt_defines| {
+            build_alternate_document(text, &alt_defines, doc_generation, || {
+                let (analyzer, _, _) = analyzer_for_document(
+                    uri,
+                    workspace,
+                    symbol_index,
+                    env_cache,
+                    index_generation,
+                    lenient_member_scope,
+                    unknown_type_severity,
+                );
+                analyzer
+            })
+        });
+    let alternate_ms = ms(t);
+    let has_alternate = alternate.is_some();
 
     // Enforce-specific lint checks (chained operators, line break after '.', ...).
     let t = Instant::now();
@@ -1212,6 +1316,7 @@ impl Backend {
             diagnostics: diagnostics.clone(),
             generation: doc_generation,
             widget_refs,
+            alternate,
         },
     );
 
@@ -1282,6 +1387,8 @@ impl Backend {
             "env_cache_hit": env_cache_hit,
             "semantic_ms": semantic_ms,
             "lint_ms": lint_ms,
+            "alternate": has_alternate,
+            "alternate_ms": alternate_ms,
             "publish_ms": publish_ms,
             "total_ms": ms(analyze_start),
             "errors": errors,
@@ -1297,11 +1404,15 @@ impl Backend {
                 return layout_items;
             }
         }
+        let doc_guard = self.documents.get(uri);
+        let doc_ref: Option<&DocumentData> = doc_guard.as_deref();
         // Member access: `obj.` → offer the members of `obj`'s type (not everything).
-        if let Some(doc) = self.documents.get(uri) {
-            let member_items = self.member_completions(&doc, position);
-            if !member_items.is_empty() {
-                return member_items;
+        if let Some(doc) = doc_ref {
+            for candidate in nav_doc_variants(doc, position) {
+                let member_items = self.member_completions(candidate, position);
+                if !member_items.is_empty() {
+                    return member_items;
+                }
             }
         }
 
@@ -1366,12 +1477,11 @@ impl Backend {
         // Determine the enclosing class and its inheritance chain. Completion
         // shows the current class's members first, then its ancestors', then
         // globals — members of unrelated classes are excluded (strict namespace).
+        let selected = doc_ref.map(|doc| preferred_nav_doc(doc, position));
         let chain: Vec<String> = {
-            let doc = self.documents.get(uri);
-            let class = doc
-                .as_ref()
-                .and_then(|d| d.program.as_ref())
-                .and_then(|p| enclosing_class(p, position));
+            let class = selected
+                .and_then(|doc| doc.program.as_ref())
+                .and_then(|program| enclosing_class(program, position));
             match class {
                 Some(c) => match self.symbol_index.read().unwrap().as_ref() {
                     Some(index) => ancestry_chain(&c, index),
@@ -1392,9 +1502,7 @@ impl Backend {
                     }
                 }
             }
-            if let Some(doc) = self.documents.get(uri)
-                && let Some(st) = doc.symbol_table.as_ref()
-            {
+            if let Some(st) = selected.and_then(|doc| doc.symbol_table.as_ref()) {
                 for s in st.get_all_symbols() {
                     if is_class_member_of(s, class) && seen.insert(s.name.clone()) {
                         items.push(symbol_to_completion(s));
@@ -1413,9 +1521,7 @@ impl Backend {
                 }
             }
         }
-        if let Some(doc) = self.documents.get(uri)
-            && let Some(st) = doc.symbol_table.as_ref()
-        {
+        if let Some(st) = selected.and_then(|doc| doc.symbol_table.as_ref()) {
             for s in st.get_all_symbols() {
                 if s.parent.is_none() && seen.insert(s.name.clone()) {
                     items.push(symbol_to_completion(s));
@@ -1424,18 +1530,9 @@ impl Backend {
         }
 
         // 3. Local variables/parameters of the enclosing method (span-scoped).
-        let doc = self.documents.get(uri);
-        let method_span = doc
-            .as_ref()
-            .and_then(|d| d.program.as_ref())
-            .and_then(|p| enclosing_method(p, position));
-        let symbol_table = doc.as_ref().and_then(|d| d.symbol_table.as_ref());
-        if let (Some(method_span), Some(st)) = (method_span, symbol_table) {
-            for s in st.get_all_symbols() {
-                if matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
-                    && span_within(&method_span, &s.span)
-                    && seen.insert(s.name.clone())
-                {
+        if let Some(doc) = selected {
+            for s in local_completion_symbols(doc, position) {
+                if seen.insert(s.name.clone()) {
                     items.push(symbol_to_completion(s));
                 }
             }
@@ -1620,6 +1717,37 @@ impl Backend {
         let Some(doc) = self.documents.get(uri) else {
             return (None, HoverTrace::miss("document", "document_not_open", None));
         };
+        let mut preferred_trace: Option<HoverTrace> = None;
+        let lenient = self.lenient_member_scope.load(Ordering::Relaxed);
+        for candidate in nav_doc_variants(&doc, position) {
+            let (hover, trace) = Self::get_hover_traced_in_doc(
+                uri,
+                candidate,
+                position,
+                &self.symbol_index,
+                lenient,
+            );
+            if hover.is_some() {
+                return (hover, trace);
+            }
+            if preferred_trace.is_none() {
+                preferred_trace = Some(trace);
+            }
+        }
+        (
+            None,
+            preferred_trace
+                .unwrap_or_else(|| HoverTrace::miss("document", "document_not_open", None)),
+        )
+    }
+
+    fn get_hover_traced_in_doc(
+        uri: &str,
+        doc: &DocumentData,
+        position: Position,
+        symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
+        lenient: bool,
+    ) -> (Option<Hover>, HoverTrace) {
         let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
             return (
                 None,
@@ -1627,13 +1755,11 @@ impl Backend {
             );
         };
 
-        let lenient = self.lenient_member_scope.load(Ordering::Relaxed);
-
         // 1. Member access (`obj.name`): resolve via the OBJECT's type.
         if let Some(program) = doc.program.as_ref()
             && let Some((object_expr, member)) = find_member_access_at(program, position)
         {
-            let Some(index_guard) = self.symbol_index.read().ok() else {
+            let Some(index_guard) = symbol_index.read().ok() else {
                 return (None, HoverTrace::miss("member_access", "index_lock_failed", Some(&member)));
             };
             let Some(index) = index_guard.as_ref() else {
@@ -1716,7 +1842,7 @@ impl Backend {
             && let Some(name) = class_name_at(program, position, &symbol_name)
             && is_modded_class_doc(&name, &doc)
         {
-            let Some(index_guard) = self.symbol_index.read().ok() else {
+            let Some(index_guard) = symbol_index.read().ok() else {
                 return (None, HoverTrace::miss("modded_class_origin", "index_lock_failed", Some(&name)));
             };
             let Some(index) = index_guard.as_ref() else {
@@ -1752,7 +1878,7 @@ impl Backend {
                     HoverTrace::hit("class_member_doc", &symbol_name),
                 );
             }
-            if let Some(index_guard) = self.symbol_index.read().ok()
+            if let Some(index_guard) = symbol_index.read().ok()
                 && let Some(index) = index_guard.as_ref()
                 && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, index)
             {
@@ -1775,7 +1901,7 @@ impl Backend {
 
         // 4. Cross-file: a global symbol; in lenient mode, also a same-named
         //    member of another class.
-        let Some(index_guard) = self.symbol_index.read().ok() else {
+        let Some(index_guard) = symbol_index.read().ok() else {
             return (None, HoverTrace::miss("global", "index_lock_failed", Some(&symbol_name)));
         };
         let Some(index) = index_guard.as_ref() else {
@@ -1799,11 +1925,197 @@ impl Backend {
     }
 
     fn get_document_symbols(&self, uri: &str) -> Vec<DocumentSymbol> {
-        self.documents
-            .get(uri)
-            .and_then(|doc| doc.program.as_ref().map(document_symbols_from_program))
-            .unwrap_or_default()
+        let Some(doc) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        document_symbols_for_doc(&doc)
     }
+}
+
+fn symbol_range_key(symbol: &DocumentSymbol) -> (u32, u32, u32, u32) {
+    (
+        symbol.range.start.line,
+        symbol.range.start.character,
+        symbol.range.end.line,
+        symbol.range.end.character,
+    )
+}
+
+fn merge_child_document_symbols(target: &mut Vec<DocumentSymbol>, extra: &[DocumentSymbol]) {
+    for child in extra {
+        if let Some(existing) = target.iter_mut().find(|sym| {
+            sym.name == child.name && symbol_range_key(sym) == symbol_range_key(child)
+        }) {
+            if let Some(children) = &child.children {
+                let mut combined = existing.children.clone().unwrap_or_default();
+                merge_child_document_symbols(&mut combined, children);
+                existing.children = Some(combined);
+            }
+        } else {
+            target.push(child.clone());
+        }
+    }
+}
+
+/// Document outline symbols merged from the active and alternate-profile ASTs
+/// (common declarations deduplicated; branch-only ones appended after active).
+fn document_symbols_for_doc(doc: &DocumentData) -> Vec<DocumentSymbol> {
+    let mut symbols = doc
+        .program
+        .as_ref()
+        .map(document_symbols_from_program)
+        .unwrap_or_default();
+    let Some(alt) = doc.alternate.as_deref() else {
+        return symbols;
+    };
+    let Some(program) = alt.program.as_ref() else {
+        return symbols;
+    };
+    for alt_symbol in document_symbols_from_program(program) {
+        let existing = symbols.iter_mut().find(|sym| {
+            sym.name == alt_symbol.name
+                && sym.kind == alt_symbol.kind
+                && (symbol_range_key(sym) == symbol_range_key(&alt_symbol)
+                    || sym.kind == tower_lsp::lsp_types::SymbolKind::CLASS)
+        });
+        if let Some(existing) = existing {
+            if let Some(alt_children) = &alt_symbol.children {
+                let mut combined = existing.children.clone().unwrap_or_default();
+                merge_child_document_symbols(&mut combined, alt_children);
+                existing.children = Some(combined);
+            }
+        } else {
+            symbols.push(alt_symbol);
+        }
+    }
+    symbols
+}
+
+/// Folding ranges for class declarations in `program`.
+fn class_folding_ranges(program: &Program) -> Vec<FoldingRange> {
+    let mut ranges = Vec::new();
+    for declaration in &program.declarations {
+        if let Declaration::Class(class) = declaration {
+            ranges.push(FoldingRange {
+                start_line: (class.span.start.line - 1) as u32,
+                start_character: Some((class.span.start.column - 1) as u32),
+                end_line: (class.span.end.line - 1) as u32,
+                end_character: Some((class.span.end.column - 1) as u32),
+                kind: Some(FoldingRangeKind::Region),
+                collapsed_text: None,
+            });
+        }
+    }
+    ranges
+}
+
+/// Folding ranges merged from active and alternate-profile class declarations
+/// (deduplicated by start/end coordinates).
+fn folding_ranges_for_doc(doc: &DocumentData) -> Vec<FoldingRange> {
+    let mut ranges: Vec<FoldingRange> = Vec::new();
+    let mut seen: HashSet<(u32, Option<u32>, u32, Option<u32>)> = HashSet::new();
+    let programs = doc
+        .program
+        .as_ref()
+        .into_iter()
+        .chain(doc.alternate.as_deref().and_then(|alt| alt.program.as_ref()));
+    for program in programs {
+        for range in class_folding_ranges(program) {
+            let key = (
+                range.start_line,
+                range.start_character,
+                range.end_line,
+                range.end_character,
+            );
+            if seen.insert(key) {
+                ranges.push(range);
+            }
+        }
+    }
+    ranges
+}
+
+/// Raw semantic tokens `(line, col, len, type_index)` merged from the active
+/// and alternate-profile symbol tables (deduplicated and sorted).
+fn raw_semantic_tokens_for_doc(doc: &DocumentData) -> Option<Vec<(u32, u32, u32, u32)>> {
+    let alt = doc.alternate.as_deref();
+    let alt_has_table = alt.is_some_and(|alt| alt.symbol_table.is_some());
+    if doc.symbol_table.is_none() && !alt_has_table {
+        return None;
+    }
+    let mut raw: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut seen: HashSet<(u32, u32, u32, u32)> = HashSet::new();
+    for source in std::iter::once(doc).chain(alt.into_iter()) {
+        let Some(st) = source.symbol_table.as_ref() else {
+            continue;
+        };
+        for s in st.get_all_symbols() {
+            let type_index = match s.kind {
+                SymbolKind::Class => 0,
+                SymbolKind::Enum => 1,
+                SymbolKind::Function => 2,
+                SymbolKind::Method => 3,
+                SymbolKind::Field => 4,
+                SymbolKind::Variable => 5,
+                SymbolKind::Parameter => 6,
+                SymbolKind::EnumVariant => 7,
+            };
+            let Some((line, col)) = find_name_position(&source.text, &s.span, &s.name) else {
+                continue;
+            };
+            let token = (line, col, s.name.chars().count() as u32, type_index);
+            if seen.insert(token) {
+                raw.push(token);
+            }
+        }
+    }
+    raw.sort_by_key(|&(line, col, _, _)| (line, col));
+    Some(raw)
+}
+
+fn inlay_hint_label_key(label: &InlayHintLabel) -> String {
+    match label {
+        InlayHintLabel::String(text) => text.clone(),
+        InlayHintLabel::LabelParts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                text.push_str(&part.value);
+            }
+            text
+        }
+    }
+}
+
+/// Inlay hints merged from active and alternate-profile ASTs (deduplicated by
+/// position and label).
+fn inlay_hints_for_doc(
+    doc: &DocumentData,
+    index: Option<&SymbolIndex>,
+    range: Range,
+) -> Option<Vec<InlayHint>> {
+    let alt = doc.alternate.as_deref();
+    let any_program = doc.program.is_some()
+        || alt.is_some_and(|alt| alt.program.is_some());
+    if !any_program {
+        return None;
+    }
+    let mut hints: Vec<InlayHint> = Vec::new();
+    let mut seen: HashSet<((u32, u32), String)> = HashSet::new();
+    for source in std::iter::once(doc).chain(alt.into_iter()) {
+        let Some(program) = source.program.as_ref() else {
+            continue;
+        };
+        for hint in document_inlay_hints(source, program, index, range) {
+            let key = (
+                (hint.position.line, hint.position.character),
+                inlay_hint_label_key(&hint.label),
+            );
+            if seen.insert(key) {
+                hints.push(hint);
+            }
+        }
+    }
+    Some(hints)
 }
 
 fn document_symbols_from_program(program: &Program) -> Vec<DocumentSymbol> {
@@ -2474,6 +2786,126 @@ fn enclosing_method(program: &Program, position: Position) -> Option<Span> {
         }
     }
     None
+}
+
+/// How specifically the parsed AST of `doc` covers `position`: method/function/
+/// field = 2, class/enum/typedef/top-level variable = 1 (a class span still
+/// includes lines stripped by the preprocessor, so it is less specific than a
+/// real method span from the other profile).
+fn coverage_rank(doc: &DocumentData, position: Position) -> Option<u8> {
+    let program = doc.program.as_ref()?;
+    let line = position.line as usize + 1;
+    let column = position.character as usize + 1;
+    let mut best: Option<u8> = None;
+    let mut bump = |rank: u8| {
+        if best.is_none_or(|current| rank > current) {
+            best = Some(rank);
+        }
+    };
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Class(class) => {
+                let in_member = class
+                    .methods
+                    .iter()
+                    .any(|method| span_contains(&method.span, line, column))
+                    || class
+                        .fields
+                        .iter()
+                        .any(|field| span_contains(&field.span, line, column));
+                if in_member {
+                    bump(2);
+                } else if span_contains(&class.span, line, column) {
+                    bump(1);
+                }
+            }
+            Declaration::Enum(enum_decl) => {
+                if span_contains(&enum_decl.span, line, column) {
+                    bump(1);
+                }
+            }
+            Declaration::Typedef(typedef) => {
+                if span_contains(&typedef.span, line, column) {
+                    bump(1);
+                }
+            }
+            Declaration::Function(function) => {
+                if span_contains(&function.span, line, column) {
+                    bump(2);
+                }
+            }
+            Declaration::Variable(field) => {
+                if span_contains(&field.span, line, column) {
+                    bump(1);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether the alternate profile is a more specific match for `position`
+/// (`alt_rank > active_rank`, with `None < Some`; ties keep active first).
+fn alternate_preferred(doc: &DocumentData, position: Position) -> bool {
+    let Some(alt) = doc.alternate.as_deref() else {
+        return false;
+    };
+    let active_rank = coverage_rank(doc, position);
+    let alt_rank = coverage_rank(alt, position);
+    match (active_rank, alt_rank) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => b > a,
+        _ => false,
+    }
+}
+
+/// Navigation candidates for `position`: the alternate-profile document first
+/// when it more specifically covers the position, otherwise active first. Both
+/// variants are always included so callers can fall back.
+fn nav_doc_variants<'a>(doc: &'a DocumentData, position: Position) -> Vec<&'a DocumentData> {
+    let Some(alt) = doc.alternate.as_deref() else {
+        return vec![doc];
+    };
+    if alternate_preferred(doc, position) {
+        vec![alt, doc]
+    } else {
+        vec![doc, alt]
+    }
+}
+
+/// Preferred navigation representation for `position` (first `nav_doc_variants`).
+fn preferred_nav_doc<'a>(doc: &'a DocumentData, position: Position) -> &'a DocumentData {
+    if alternate_preferred(doc, position)
+        && let Some(alt) = doc.alternate.as_deref()
+    {
+        return alt;
+    }
+    doc
+}
+
+/// Local variables/parameters of the method/function enclosing `position`
+/// (span-scoped, like completion step 3).
+fn local_completion_symbols<'a>(
+    doc: &'a DocumentData,
+    position: Position,
+) -> Vec<&'a Symbol> {
+    let Some(method_span) = doc
+        .program
+        .as_ref()
+        .and_then(|program| enclosing_method(program, position))
+    else {
+        return Vec::new();
+    };
+    let Some(st) = doc.symbol_table.as_ref() else {
+        return Vec::new();
+    };
+    st.get_all_symbols()
+        .into_iter()
+        .filter(|s| {
+            matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
+                && span_within(&method_span, &s.span)
+        })
+        .collect()
 }
 
 /// Find the `MemberAccess` expression under `position`, returning its object
@@ -3981,6 +4413,87 @@ fn usage_identity_at_position(
     index.resolve_usage_identity(&usage, &local_types)
 }
 
+/// Find references for the symbol at `position`: try navigation candidates in
+/// preference order and accept the first whose identity yields non-empty
+/// locations (skips last-resort fake local identities from inactive branches).
+fn reference_locations_for_doc(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri_str: &str,
+    position: Position,
+    include_declaration: bool,
+    target_module: Option<&str>,
+) -> Option<Vec<Location>> {
+    for candidate in nav_doc_variants(doc, position) {
+        let Some(identity) = usage_identity_at_position(candidate, index, uri_str, position) else {
+            continue;
+        };
+        let mut locations: Vec<Location> = index
+            .by_identity
+            .get(&identity)
+            .map(|occurrences| {
+                occurrences
+                    .iter()
+                    .filter_map(|(u, span)| {
+                        Some(Location {
+                            uri: Url::parse(u).ok()?,
+                            range: span_to_range(span),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if include_declaration {
+            for (decl_uri, span) in collect_identity_declaration_spans_with_modded(
+                index,
+                candidate,
+                uri_str,
+                &identity,
+                target_module,
+                true,
+            ) {
+                if let Ok(url) = Url::parse(&decl_uri) {
+                    locations.push(Location {
+                        uri: url,
+                        range: span_to_range(&span),
+                    });
+                }
+            }
+        }
+        if locations.is_empty() {
+            continue;
+        }
+        locations.sort_by_key(location_sort_key);
+        locations.dedup_by_key(|loc| location_sort_key(loc));
+        return Some(locations);
+    }
+    None
+}
+
+/// Prepare a call hierarchy item for the symbol at `position`, accepting the
+/// first candidate whose identity resolves to a callable declaration.
+fn prepare_call_hierarchy_for_doc(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri_str: &str,
+    position: Position,
+    target_module: Option<&str>,
+) -> Option<CallHierarchyItem> {
+    for candidate in nav_doc_variants(doc, position) {
+        let Some(identity) = usage_identity_at_position(candidate, index, uri_str, position) else {
+            continue;
+        };
+        let Some(occ) = index.declaration_for_identity(&identity, target_module) else {
+            continue;
+        };
+        let Some(item) = call_hierarchy_item(index, &identity, &occ) else {
+            continue;
+        };
+        return Some(item);
+    }
+    None
+}
+
 /// Module key of a document: prefer the index assignment, fall back to the
 /// workspace config.cpp lookup for not-yet-indexed/open files.
 fn target_module_for_uri(
@@ -5081,32 +5594,11 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
-        let Some(st) = doc.symbol_table.as_ref() else {
+        let Some(raw) = raw_semantic_tokens_for_doc(&doc) else {
             return Ok(None);
         };
 
-        // Map each symbol's name to a (line, col, len, token_type) tuple.
-        let mut raw: Vec<(u32, u32, u32, u32)> = Vec::new();
-        for s in st.get_all_symbols() {
-            let type_index = match s.kind {
-                SymbolKind::Class => 0,
-                SymbolKind::Enum => 1,
-                SymbolKind::Function => 2,
-                SymbolKind::Method => 3,
-                SymbolKind::Field => 4,
-                SymbolKind::Variable => 5,
-                SymbolKind::Parameter => 6,
-                SymbolKind::EnumVariant => 7,
-            };
-            let Some((line, col)) = find_name_position(&doc.text, &s.span, &s.name) else {
-                continue;
-            };
-            let len = s.name.chars().count() as u32;
-            raw.push((line, col, len, type_index));
-        }
-
         // Delta-encode (sorted by position).
-        raw.sort_by_key(|&(l, c, _, _)| (l, c));
         let mut data = Vec::with_capacity(raw.len());
         let (mut prev_line, mut prev_col) = (0u32, 0u32);
         for (line, col, len, type_index) in raw {
@@ -5169,30 +5661,33 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
-            // Find symbol name at position (would need better parsing to find function being called)
-            if let Some(symbol_name) = find_symbol_at_position(&doc.text, position)
-                && let Some(ref symbol_table) = doc.symbol_table
-                && let Some(symbol) = symbol_table.lookup(&symbol_name)
-            {
-                // Only provide signature help for functions and methods
-                if matches!(
-                    symbol.kind,
-                    crate::semantic::SymbolKind::Function | crate::semantic::SymbolKind::Method
-                ) {
-                    // For now, provide basic signature info
-                    // A full implementation would parse parameters from the symbol
-                    let signature = SignatureInformation {
-                        label: format!("{}()", symbol.name),
-                        documentation: None,
-                        parameters: None,
-                        active_parameter: None,
-                    };
+            for candidate in nav_doc_variants(&doc, position) {
+                // Find symbol name at position (would need better parsing to find function being called)
+                if let Some(symbol_name) = find_symbol_at_position(&candidate.text, position)
+                    && let Some(symbol_table) = candidate.symbol_table.as_ref()
+                    && let Some(symbol) = symbol_table.lookup(&symbol_name)
+                {
+                    // Only provide signature help for functions and methods
+                    if matches!(
+                        symbol.kind,
+                        crate::semantic::SymbolKind::Function
+                            | crate::semantic::SymbolKind::Method
+                    ) {
+                        // For now, provide basic signature info
+                        // A full implementation would parse parameters from the symbol
+                        let signature = SignatureInformation {
+                            label: format!("{}()", symbol.name),
+                            documentation: None,
+                            parameters: None,
+                            active_parameter: None,
+                        };
 
-                    return Ok(Some(SignatureHelp {
-                        signatures: vec![signature],
-                        active_signature: Some(0),
-                        active_parameter: None,
-                    }));
+                        return Ok(Some(SignatureHelp {
+                            signatures: vec![signature],
+                            active_signature: Some(0),
+                            active_parameter: None,
+                        }));
+                    }
                 }
             }
         }
@@ -5218,140 +5713,22 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
-        if let Some(location) = self.widget_reference_location(&doc, position) {
-            return Ok(Some(GotoDefinitionResponse::Scalar(location)));
-        }
-        let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
-            return Ok(None);
-        };
-
         let lenient = self.lenient_member_scope.load(Ordering::Relaxed);
-
-        // 1. Member access (`obj.name`): resolve the member via the OBJECT's type
-        //    (not the enclosing class), including inherited members.
-        if let Some(program) = doc.program.as_ref()
-            && let Some((object_expr, member)) = find_member_access_at(program, position)
-        {
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-                let enclosing = enclosing_class(program, position);
-                let is_super = matches!(object_expr, Expression::Super(_));
-                if let Some(type_name) =
-                    resolve_expr_type(object_expr, &doc, index, enclosing.as_deref())
-                {
-                    // `super.Member` resolves to the origin/parent declaration, not
-                    // the modded override living in the current file.
-                    if is_super {
-                        if let Some(occ) =
-                            find_member_in_hierarchy_skip_uri(&type_name, member, index, &uri_str)
-                            && let Ok(url) = Url::parse(&occ.uri)
-                        {
-                            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                                uri: url,
-                                range: span_to_range(&occ.symbol.span),
-                            })));
-                        }
-                        return Ok(None);
-                    }
-                    if let Some(symbol_table) = doc.symbol_table.as_ref()
-                        && let Some(symbol) = symbol_table.lookup_in_class(&type_name, member)
-                    {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                            uri: uri.clone(),
-                            range: span_to_range(&symbol.span),
-                        })));
-                    }
-                    if let Some(occ) = find_member_in_hierarchy(&type_name, member, index)
-                        && let Ok(url) = Url::parse(&occ.uri)
-                    {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                            uri: url,
-                            range: span_to_range(&occ.symbol.span),
-                        })));
-                    }
-                }
+        for candidate in nav_doc_variants(&doc, position) {
+            if let Some(location) = self.widget_reference_location(candidate, position) {
+                return Ok(Some(GotoDefinitionResponse::Scalar(location)));
             }
-            // A member access we couldn't resolve — don't fall through to a
-            // same-named global or unrelated member.
-            return Ok(None);
-        }
-
-        // 1.5. Cursor on a `modded class X` declaration name: resolve to the
-        //      origin (non-modded) `class X` instead of the same-named constructor.
-        if let Some(program) = doc.program.as_ref()
-            && let Some(name) = class_name_at(program, position, &symbol_name)
-            && is_modded_class_doc(&name, &doc)
-        {
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-                let best = index
-                    .lookup(&name)
-                    .iter()
-                    .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
-                if let Some(m) = best
-                    && let Ok(url) = Url::parse(&m.uri)
-                {
-                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                        uri: url,
-                        range: span_to_range(&m.symbol.span),
-                    })));
-                }
-            }
-            // No origin indexed yet — don't fall through to the constructor.
-            return Ok(None);
-        }
-
-        // 2. Bare identifier: the enclosing class (and ancestors), then globals.
-        if let Some(class) = doc
-            .program
-            .as_ref()
-            .and_then(|p| enclosing_class(p, position))
-        {
-            if let Some(symbol_table) = doc.symbol_table.as_ref()
-                && let Some(symbol) = symbol_table.lookup_in_class(&class, &symbol_name)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: uri.clone(),
-                    range: span_to_range(&symbol.span),
-                })));
-            }
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref()
-                && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, index)
-                && let Ok(url) = Url::parse(&occ.uri)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: url,
-                    range: span_to_range(&occ.symbol.span),
-                })));
+            if let Some(location) = Self::goto_definition_in_doc(
+                &uri,
+                &uri_str,
+                candidate,
+                position,
+                &self.symbol_index,
+                lenient,
+            ) {
+                return Ok(Some(GotoDefinitionResponse::Scalar(location)));
             }
         }
-
-        // 3. Local: current document's symbol table (globals).
-        if let Some(symbol_table) = doc.symbol_table.as_ref()
-            && let Some(symbol) = symbol_table.lookup(&symbol_name)
-        {
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri: uri.clone(),
-                range: span_to_range(&symbol.span),
-            })));
-        }
-
-        // 4. Cross-file: a global symbol (class/enum/function/variable). Only in
-        //    lenient mode do we also fall back to a same-named member of another class.
-        if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-            let matches = index.lookup(&symbol_name);
-            let best = matches
-                .iter()
-                .find(|m| is_definition_kind(&m.symbol.kind))
-                .or_else(|| if lenient { matches.first() } else { None });
-            if let Some(m) = best
-                && let Ok(url) = Url::parse(&m.uri)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: url,
-                    range: span_to_range(&m.symbol.span),
-                })));
-            }
-        }
-
         Ok(None)
     }
 
@@ -5377,50 +5754,19 @@ impl LanguageServer for Backend {
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let Some(identity) =
-            usage_identity_at_position(&doc, index, &uri_str, position)
-        else {
-            return Ok(None);
+        let target_module = if params.context.include_declaration {
+            target_module_for_uri(index, &self.workspace, &uri_str)
+        } else {
+            None
         };
-        let mut locations: Vec<Location> = index
-            .by_identity
-            .get(&identity)
-            .map(|occurrences| {
-                occurrences
-                    .iter()
-                    .filter_map(|(u, span)| {
-                        Some(Location {
-                            uri: Url::parse(u).ok()?,
-                            range: span_to_range(span),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if params.context.include_declaration {
-            let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
-            for (decl_uri, span) in collect_identity_declaration_spans_with_modded(
-                index,
-                &doc,
-                &uri_str,
-                &identity,
-                target_module.as_deref(),
-                true,
-            ) {
-                if let Ok(url) = Url::parse(&decl_uri) {
-                    locations.push(Location {
-                        uri: url,
-                        range: span_to_range(&span),
-                    });
-                }
-            }
-        }
-        if locations.is_empty() {
-            return Ok(None);
-        }
-        locations.sort_by_key(location_sort_key);
-        locations.dedup_by_key(|loc| location_sort_key(loc));
-        Ok(Some(locations))
+        Ok(reference_locations_for_doc(
+            &doc,
+            index,
+            &uri_str,
+            position,
+            params.context.include_declaration,
+            target_module.as_deref(),
+        ))
     }
 
     async fn prepare_call_hierarchy(
@@ -5447,21 +5793,15 @@ impl LanguageServer for Backend {
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let Some(identity) =
-            usage_identity_at_position(&doc, index, &uri_str, position)
-        else {
-            return Ok(None);
-        };
         let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
-        let Some(occ) =
-            index.declaration_for_identity(&identity, target_module.as_deref())
-        else {
-            return Ok(None);
-        };
-        let Some(item) = call_hierarchy_item(index, &identity, &occ) else {
-            return Ok(None);
-        };
-        Ok(Some(vec![item]))
+        let item = prepare_call_hierarchy_for_doc(
+            &doc,
+            index,
+            &uri_str,
+            position,
+            target_module.as_deref(),
+        );
+        Ok(item.map(|item| vec![item]))
     }
 
     async fn incoming_calls(
@@ -5557,8 +5897,13 @@ impl LanguageServer for Backend {
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let locations = implementation_locations(&doc, index, &uri_str, position);
-        Ok(locations_to_goto_response(locations))
+        for candidate in nav_doc_variants(&doc, position) {
+            let locations = implementation_locations(candidate, index, &uri_str, position);
+            if !locations.is_empty() {
+                return Ok(locations_to_goto_response(locations));
+            }
+        }
+        Ok(None)
     }
 
     async fn goto_type_definition(
@@ -5576,8 +5921,14 @@ impl LanguageServer for Backend {
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let location = type_definition_location(&doc, index, &uri_str, position);
-        Ok(location.map(GotoDefinitionResponse::Scalar))
+        for candidate in nav_doc_variants(&doc, position) {
+            if let Some(location) =
+                type_definition_location(candidate, index, &uri_str, position)
+            {
+                return Ok(Some(GotoDefinitionResponse::Scalar(location)));
+            }
+        }
+        Ok(None)
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -5703,25 +6054,11 @@ impl LanguageServer for Backend {
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
         let uri = params.text_document.uri.to_string();
         let _log = self.request_log("folding_range", uri.clone());
-        let mut ranges = Vec::new();
-
-        if let Some(doc) = self.documents.get(&uri)
-            && let Some(ref program) = doc.program
-        {
-            for declaration in &program.declarations {
-                if let Declaration::Class(class) = declaration {
-                    ranges.push(FoldingRange {
-                        start_line: (class.span.start.line - 1) as u32,
-                        start_character: Some((class.span.start.column - 1) as u32),
-                        end_line: (class.span.end.line - 1) as u32,
-                        end_character: Some((class.span.end.column - 1) as u32),
-                        kind: Some(FoldingRangeKind::Region),
-                        collapsed_text: None,
-                    });
-                }
-            }
-        }
-
+        let ranges = self
+            .documents
+            .get(&uri)
+            .map(|doc| folding_ranges_for_doc(&doc))
+            .unwrap_or_default();
         Ok(Some(ranges))
     }
 
@@ -5731,13 +6068,154 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
-        let Some(program) = doc.program.as_ref() else {
-            return Ok(None);
-        };
         let index_guard = self.symbol_index.read().unwrap();
-        let hints = document_inlay_hints(&doc, program, index_guard.as_ref(), params.range);
-        Ok(Some(hints))
+        Ok(inlay_hints_for_doc(
+            &doc,
+            index_guard.as_ref(),
+            params.range,
+        ))
     }
+}
+
+impl Backend {
+    fn goto_definition_in_doc(
+        uri: &Url,
+        uri_str: &str,
+        doc: &DocumentData,
+        position: Position,
+        symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
+        lenient: bool,
+    ) -> Option<Location> {
+        let symbol_name = find_symbol_at_position(&doc.text, position)?;
+
+        // 1. Member access (`obj.name`): resolve the member via the OBJECT's type
+        //    (not the enclosing class), including inherited members.
+        if let Some(program) = doc.program.as_ref()
+            && let Some((object_expr, member)) = find_member_access_at(program, position)
+        {
+            if let Some(index) = symbol_index.read().unwrap().as_ref() {
+                let enclosing = enclosing_class(program, position);
+                let is_super = matches!(object_expr, Expression::Super(_));
+                if let Some(type_name) =
+                    resolve_expr_type(object_expr, doc, index, enclosing.as_deref())
+                {
+                    // `super.Member` resolves to the origin/parent declaration, not
+                    // the modded override living in the current file.
+                    if is_super {
+                        if let Some(occ) =
+                            find_member_in_hierarchy_skip_uri(&type_name, member, index, uri_str)
+                            && let Ok(url) = Url::parse(&occ.uri)
+                        {
+                            return Some(Location {
+                                uri: url,
+                                range: span_to_range(&occ.symbol.span),
+                            });
+                        }
+                        return None;
+                    }
+                    if let Some(symbol_table) = doc.symbol_table.as_ref()
+                        && let Some(symbol) = symbol_table.lookup_in_class(&type_name, member)
+                    {
+                        return Some(Location {
+                            uri: uri.clone(),
+                            range: span_to_range(&symbol.span),
+                        });
+                    }
+                    if let Some(occ) = find_member_in_hierarchy(&type_name, member, index)
+                        && let Ok(url) = Url::parse(&occ.uri)
+                    {
+                        return Some(Location {
+                            uri: url,
+                            range: span_to_range(&occ.symbol.span),
+                        });
+                    }
+                }
+            }
+            // A member access we couldn't resolve — don't fall through to a
+            // same-named global or unrelated member.
+            return None;
+        }
+
+        // 1.5. Cursor on a `modded class X` declaration name: resolve to the
+        //      origin (non-modded) `class X` instead of the same-named constructor.
+        if let Some(program) = doc.program.as_ref()
+            && let Some(name) = class_name_at(program, position, &symbol_name)
+            && is_modded_class_doc(&name, doc)
+        {
+            if let Some(index) = symbol_index.read().unwrap().as_ref() {
+                let best = index
+                    .lookup(&name)
+                    .iter()
+                    .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
+                if let Some(m) = best
+                    && let Ok(url) = Url::parse(&m.uri)
+                {
+                    return Some(Location {
+                        uri: url,
+                        range: span_to_range(&m.symbol.span),
+                    });
+                }
+            }
+            // No origin indexed yet — don't fall through to the constructor.
+            return None;
+        }
+
+        // 2. Bare identifier: the enclosing class (and ancestors), then globals.
+        if let Some(class) = doc
+            .program
+            .as_ref()
+            .and_then(|p| enclosing_class(p, position))
+        {
+            if let Some(symbol_table) = doc.symbol_table.as_ref()
+                && let Some(symbol) = symbol_table.lookup_in_class(&class, &symbol_name)
+            {
+                return Some(Location {
+                    uri: uri.clone(),
+                    range: span_to_range(&symbol.span),
+                });
+            }
+            if let Some(index) = symbol_index.read().unwrap().as_ref()
+                && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, index)
+                && let Ok(url) = Url::parse(&occ.uri)
+            {
+                return Some(Location {
+                    uri: url,
+                    range: span_to_range(&occ.symbol.span),
+                });
+            }
+        }
+
+        // 3. Local: current document's symbol table (globals).
+        if let Some(symbol_table) = doc.symbol_table.as_ref()
+            && let Some(symbol) = symbol_table.lookup(&symbol_name)
+        {
+            return Some(Location {
+                uri: uri.clone(),
+                range: span_to_range(&symbol.span),
+            });
+        }
+
+        // 4. Cross-file: a global symbol (class/enum/function/variable). Only in
+        //    lenient mode do we also fall back to a same-named member of another class.
+        if let Some(index) = symbol_index.read().unwrap().as_ref() {
+            let matches = index.lookup(&symbol_name);
+            let best = matches
+                .iter()
+                .find(|m| is_definition_kind(&m.symbol.kind))
+                .or_else(|| if lenient { matches.first() } else { None });
+            if let Some(m) = best
+                && let Ok(url) = Url::parse(&m.uri)
+            {
+                return Some(Location {
+                    uri: url,
+                    range: span_to_range(&m.symbol.span),
+                });
+            }
+        }
+
+        None
+    }
+
 }
 
 /// Build a Quick Fix insertion `;` at the end of code on `line` (0-based),
@@ -6453,6 +6931,7 @@ mod tests {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
         let mut index = SymbolIndex::default();
         index.index_text("file:///test.c", code, &HashSet::new());
@@ -6683,6 +7162,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
         let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
         documents.insert(
@@ -6694,6 +7174,7 @@ class Test {
                 diagnostics: Vec::new(),
                 generation: 0,
                 widget_refs: Vec::new(),
+                alternate: None,
             },
         );
         let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
@@ -6762,6 +7243,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
         let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
         documents.insert(
@@ -6773,6 +7255,7 @@ class Test {
                 diagnostics: Vec::new(),
                 generation: 0,
                 widget_refs: Vec::new(),
+                alternate: None,
             },
         );
         let workspace = Arc::new(RwLock::new(Some(Workspace::default())));
@@ -6820,6 +7303,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
         let mut index = SymbolIndex::default();
         let empty: HashSet<String> = HashSet::new();
@@ -7281,6 +7765,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
 
         // Rename keeps the strict module filter (duplicate plain classes).
@@ -7367,6 +7852,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
 
         let widened = collect_identity_declaration_spans_with_modded(
@@ -7425,6 +7911,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
         let mut index = SymbolIndex::default();
         index.index_text_with_options(uri, code, &HashSet::new(), true, None);
@@ -7573,6 +8060,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
 
         // Cursor on `Check` in `super.Check()` resolves to the origin identity.
@@ -7764,6 +8252,7 @@ class Test {
             diagnostics: Vec::new(),
             generation: 0,
             widget_refs: Vec::new(),
+            alternate: None,
         };
 
         let decl = index
@@ -7783,5 +8272,489 @@ class Test {
             "references must include implicit Class root declaration: {:?}",
             spans
         );
+    }
+
+    fn parse_doc_with_defines(code: &str, defines: &HashSet<String>) -> DocumentData {
+        let mut lexer = Lexer::new(code);
+        lexer.set_active_defines(defines);
+        let mut parser = Parser::new(lexer.tokenize());
+        let program = parser.parse().ok();
+        let (symbol_table, widget_refs) = if let Some(ref prog) = program {
+            let mut analyzer = SemanticAnalyzer::new();
+            let _ = analyzer.analyze(prog);
+            (
+                Some(analyzer.get_symbol_table().clone()),
+                analyzer.get_widget_refs().to_vec(),
+            )
+        } else {
+            (None, Vec::new())
+        };
+        DocumentData {
+            text: code.to_string(),
+            program,
+            symbol_table,
+            diagnostics: Vec::new(),
+            generation: 0,
+            widget_refs,
+            alternate: None,
+        }
+    }
+
+    fn doc_with_alt_profile(
+        code: &str,
+        active_defines: &[&str],
+        alt_defines: &[&str],
+    ) -> DocumentData {
+        let active: HashSet<String> = active_defines.iter().map(|s| s.to_string()).collect();
+        let alt: HashSet<String> = alt_defines.iter().map(|s| s.to_string()).collect();
+        let mut doc = parse_doc_with_defines(code, &active);
+        doc.alternate = Some(Box::new(parse_doc_with_defines(code, &alt)));
+        doc
+    }
+
+    fn is_empty_program(doc: &DocumentData) -> bool {
+        doc.program
+            .as_ref()
+            .is_none_or(|program| program.declarations.is_empty())
+    }
+
+    #[test]
+    fn test_alt_profile_navigation_in_inactive_server_branch() {
+        let code = "#ifdef SERVER\nclass KillHook\n{\n    void Hook(ItemBase item)\n    {\n        ItemBase.Cast(item);\n        int local = 1;\n        local = local + 1;\n    }\n}\n#endif\n";
+        let uri = "file:///test/OSD_KillHook.c";
+        let doc = doc_with_alt_profile(code, &[], &["SERVER"]);
+        let pos_local = position_of(code, "local = local + 1");
+        let variants = nav_doc_variants(&doc, pos_local);
+        assert_eq!(variants.len(), 2);
+        let alt = variants[0];
+        let active = variants[1];
+        assert!(std::ptr::eq(
+            alt,
+            doc.alternate.as_deref().unwrap()
+        ));
+        assert!(!is_empty_program(alt));
+        assert!(is_empty_program(active));
+
+        let mut index = SymbolIndex::default();
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        index.index_text_with_options(
+            "file:///dep/enscript.c",
+            "class Class { static Class Cast(Class from) { return from; } }\n",
+            &empty,
+            true,
+            None,
+        );
+        index.index_text_with_options(
+            "file:///test/ItemBase.c",
+            "class ItemBase {}\n",
+            &empty,
+            true,
+            Some("project".to_string()),
+        );
+        index.index_text_multi(
+            uri,
+            code,
+            &[empty.clone(), server],
+            true,
+            Some("project".to_string()),
+        );
+        index.resolve_identities();
+
+        let pos_cast = position_of(code, "Cast(item)");
+        let local_identity = usage_identity_at_position(alt, &index, uri, pos_local)
+            .expect("local identity via alt");
+        assert!(local_identity.starts_with("l:"), "{local_identity}");
+        assert!(local_identity.ends_with(":local"), "{local_identity}");
+        let decl_line = position_of(code, "int local").line;
+        let local_spans = collect_identity_declaration_spans_with_modded(
+            &index,
+            alt,
+            uri,
+            &local_identity,
+            None,
+            true,
+        );
+        assert!(
+            local_spans
+                .iter()
+                .any(|(u, span)| u == uri && span.start.line == decl_line as usize + 1),
+            "{:?}",
+            local_spans
+        );
+        let cast_identity = usage_identity_at_position(alt, &index, uri, pos_cast)
+            .expect("member identity via alt");
+        assert_eq!(cast_identity, "m:Class:Cast");
+        assert!(
+            index
+                .by_identity
+                .get(&local_identity)
+                .is_some_and(|occs| occs.iter().any(|(u, _)| u == uri)),
+            "local references via alt"
+        );
+        assert!(
+            index
+                .by_identity
+                .get(&cast_identity)
+                .is_some_and(|occs| occs.iter().any(|(u, _)| u == uri)),
+            "member references via alt"
+        );
+
+        let symbol_index = Arc::new(RwLock::new(Some(index)));
+        let (hover_local, trace_local) =
+            Backend::get_hover_traced_in_doc(uri, alt, pos_local, &symbol_index, false);
+        assert!(
+            hover_local.is_some(),
+            "branch={} reason={}",
+            trace_local.branch,
+            trace_local.reason
+        );
+        let (hover_cast, trace_cast) =
+            Backend::get_hover_traced_in_doc(uri, alt, pos_cast, &symbol_index, false);
+        assert!(
+            hover_cast.is_some(),
+            "branch={} reason={}",
+            trace_cast.branch,
+            trace_cast.reason
+        );
+        let uri_url = Url::parse(uri).unwrap();
+        let local_location = Backend::goto_definition_in_doc(
+            &uri_url,
+            uri,
+            alt,
+            pos_local,
+            &symbol_index,
+            false,
+        )
+        .expect("goto local via alt");
+        assert_eq!(local_location.uri.as_str(), uri);
+        assert_eq!(local_location.range.start.line, decl_line);
+        let cast_location = Backend::goto_definition_in_doc(
+            &uri_url,
+            uri,
+            alt,
+            pos_cast,
+            &symbol_index,
+            false,
+        )
+        .expect("goto member via alt");
+        assert_eq!(cast_location.uri.as_str(), "file:///dep/enscript.c");
+    }
+
+    #[test]
+    fn test_alt_profile_navigation_in_client_only_branch() {
+        let code = "#ifndef SERVER\nclass ClientHook\n{\n    void Run()\n    {\n        int count = 0;\n        count = count + 1;\n    }\n}\n#endif\n";
+        let uri = "file:///test/ClientHook.c";
+        let doc = doc_with_alt_profile(code, &["SERVER"], &[]);
+        let pos_count = position_of(code, "count = count + 1");
+        let variants = nav_doc_variants(&doc, pos_count);
+        assert_eq!(variants.len(), 2);
+        let alt = variants[0];
+        assert!(!is_empty_program(alt));
+        assert!(std::ptr::eq(
+            alt,
+            doc.alternate.as_deref().unwrap()
+        ));
+
+        let mut index = SymbolIndex::default();
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        index.index_text_multi(
+            uri,
+            code,
+            &[empty, server],
+            true,
+            Some("project".to_string()),
+        );
+        index.resolve_identities();
+        let symbol_index = Arc::new(RwLock::new(Some(index)));
+        let (hover, trace) =
+            Backend::get_hover_traced_in_doc(uri, alt, pos_count, &symbol_index, false);
+        assert!(
+            hover.is_some(),
+            "branch={} reason={}",
+            trace.branch,
+            trace.reason
+        );
+        let uri_url = Url::parse(uri).unwrap();
+        let location = Backend::goto_definition_in_doc(
+            &uri_url,
+            uri,
+            alt,
+            pos_count,
+            &symbol_index,
+            false,
+        )
+        .expect("goto local via alt");
+        assert_eq!(location.range.start.line, position_of(code, "int count").line);
+    }
+
+    #[test]
+    fn test_alt_profile_selects_branch_by_position() {
+        let code = "class Common\n{\n    void Go() { int shared = 1; }\n}\n#ifdef SERVER\nclass ServerBranch\n{\n    void S() { int x = 1; }\n}\n#else\nclass ClientBranch\n{\n    void C() { int y = 2; }\n}\n#endif\n";
+        let uri = "file:///test/Branches.c";
+        let doc = doc_with_alt_profile(code, &[], &["SERVER"]);
+        let alt = doc.alternate.as_deref().unwrap();
+
+        let pos_server = position_of(code, "x = 1");
+        let server_variants = nav_doc_variants(&doc, pos_server);
+        assert!(std::ptr::eq(server_variants[0], alt));
+
+        let pos_client = position_of(code, "y = 2");
+        let client_variants = nav_doc_variants(&doc, pos_client);
+        assert!(std::ptr::eq(client_variants[0], &doc));
+
+        let pos_common = position_of(code, "shared = 1");
+        let common_variants = nav_doc_variants(&doc, pos_common);
+        assert!(std::ptr::eq(common_variants[0], &doc));
+
+        let empty_index: Arc<RwLock<Option<SymbolIndex>>> = Arc::new(RwLock::new(None));
+        let (hover_x, trace_x) = Backend::get_hover_traced_in_doc(
+            uri,
+            server_variants[0],
+            pos_server,
+            &empty_index,
+            false,
+        );
+        assert!(
+            hover_x.is_some(),
+            "server branch: branch={} reason={}",
+            trace_x.branch,
+            trace_x.reason
+        );
+        let (hover_y, trace_y) = Backend::get_hover_traced_in_doc(
+            uri,
+            client_variants[0],
+            pos_client,
+            &empty_index,
+            false,
+        );
+        assert!(
+            hover_y.is_some(),
+            "client branch: branch={} reason={}",
+            trace_y.branch,
+            trace_y.reason
+        );
+        let (hover_shared, trace_shared) = Backend::get_hover_traced_in_doc(
+            uri,
+            common_variants[0],
+            pos_common,
+            &empty_index,
+            false,
+        );
+        assert!(
+            hover_shared.is_some(),
+            "common part: branch={} reason={}",
+            trace_shared.branch,
+            trace_shared.reason
+        );
+    }
+
+    #[test]
+    fn test_document_symbols_fallback_to_alternate_profile() {
+        let code = "#ifdef SERVER\nclass KillHook\n{\n    void Hook() {}\n}\n#endif\n";
+        let doc = doc_with_alt_profile(code, &[], &["SERVER"]);
+        assert!(is_empty_program(&doc));
+        let symbols = document_symbols_for_doc(&doc);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "KillHook");
+    }
+
+    #[test]
+    fn test_alternate_document_never_stores_diagnostics() {
+        let code = "#ifdef SERVER\nclass Bad\n{\n    void F()\n    {\n        UnknownType x = 1;\n        x = missingIdent;\n    }\n}\n#endif\n";
+        let defines: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let alt = build_alternate_document(code, &defines, 7, SemanticAnalyzer::new);
+        assert!(alt.diagnostics.is_empty());
+        assert!(alt.program.is_some());
+        assert!(alt.symbol_table.is_some());
+        assert_eq!(alt.generation, 7);
+        assert!(alt.alternate.is_none());
+
+        let broken = "#ifdef SERVER\nclass Broken {\n    void F( {\n#endif\n";
+        let alt_broken = build_alternate_document(broken, &defines, 8, SemanticAnalyzer::new);
+        assert!(alt_broken.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_alternate_profile_needed_gate() {
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let server_code = "#ifdef SERVER\nint x;\n#endif\n";
+        assert!(alternate_profile_needed(server_code, &empty, &server));
+        assert!(!alternate_profile_needed(
+            "#ifdef UNRELATED\nint x;\n#endif\n",
+            &empty,
+            &server
+        ));
+        assert!(!alternate_profile_needed("int SERVER;\n", &empty, &server));
+        assert!(!alternate_profile_needed(server_code, &server, &server.clone()));
+    }
+
+    #[test]
+    fn test_mixed_class_inactive_branch_navigation() {
+        let code = "class Hook\n{\n    void Common()\n    {\n        int shared = 1;\n        shared = shared + 1;\n    }\n#ifdef SERVER\n    void S()\n    {\n        int x = 1;\n        x = x + 1;\n    }\n#endif\n}\n";
+        let uri = "file:///test/MixedHook.c";
+        let doc = doc_with_alt_profile(code, &[], &["SERVER"]);
+        let alt = doc.alternate.as_deref().unwrap();
+        let pos_x = position_of(code, "x = x + 1");
+        let pos_common = position_of(code, "shared = shared + 1");
+
+        let variants = nav_doc_variants(&doc, pos_x);
+        assert_eq!(variants.len(), 2);
+        assert!(std::ptr::eq(variants[0], alt));
+        let common_variants = nav_doc_variants(&doc, pos_common);
+        assert!(std::ptr::eq(common_variants[0], &doc));
+
+        let mut index = SymbolIndex::default();
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        index.index_text_multi(
+            uri,
+            code,
+            &[empty, server],
+            true,
+            Some("project".to_string()),
+        );
+        index.resolve_identities();
+
+        // Active AST sees only the enclosing class span and yields a fake
+        // `l:<uri>:0:x` identity; references must use the alt identity instead.
+        let active_identity = usage_identity_at_position(&doc, &index, uri, pos_x);
+        assert!(
+            active_identity
+                .as_deref()
+                .is_some_and(|id| id.ends_with(":0:x")),
+            "{:?}",
+            active_identity
+        );
+        let locations = reference_locations_for_doc(&doc, &index, uri, pos_x, false, Some("project"))
+            .expect("references x via alt");
+        assert!(!locations.is_empty());
+        assert!(locations.iter().all(|loc| loc.uri.as_str() == uri), "{:?}", locations);
+        let decl_line = position_of(code, "int x = 1").line;
+        let with_decl =
+            reference_locations_for_doc(&doc, &index, uri, pos_x, true, Some("project"))
+                .expect("references x with declaration");
+        assert!(
+            with_decl.iter().any(|loc| loc.range.start.line == decl_line),
+            "{:?}",
+            with_decl
+        );
+
+        let selected = preferred_nav_doc(&doc, pos_x);
+        assert!(std::ptr::eq(selected, alt));
+        let local_names: Vec<String> = local_completion_symbols(selected, pos_x)
+            .iter()
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        assert!(local_names.contains(&"x".to_string()), "{:?}", local_names);
+
+        let pos_s = position_of(code, "S()");
+        let item = prepare_call_hierarchy_for_doc(&doc, &index, uri, pos_s, Some("project"))
+            .expect("call hierarchy S via alt");
+        assert_eq!(item.name, "S");
+        assert!(
+            prepare_call_hierarchy_for_doc(&doc, &index, uri, pos_x, Some("project")).is_none()
+        );
+
+        let symbol_index = Arc::new(RwLock::new(Some(index)));
+        let (hover, trace) =
+            Backend::get_hover_traced_in_doc(uri, selected, pos_x, &symbol_index, false);
+        assert!(
+            hover.is_some(),
+            "branch={} reason={}",
+            trace.branch,
+            trace.reason
+        );
+        let uri_url = Url::parse(uri).unwrap();
+        let location = Backend::goto_definition_in_doc(
+            &uri_url,
+            uri,
+            selected,
+            pos_x,
+            &symbol_index,
+            false,
+        )
+        .expect("goto x via alt");
+        assert_eq!(location.uri.as_str(), uri);
+        assert_eq!(location.range.start.line, decl_line);
+    }
+
+    #[test]
+    fn test_mixed_profile_merged_outline_tokens_folding_hints() {
+        let code = "class Hook\n{\n    void Common(int a)\n    {\n        Common(1);\n    }\n#ifdef SERVER\n    void ServerOnly(int b)\n    {\n        ServerOnly(2);\n    }\n#else\n    void ClientOnly(int c)\n    {\n        ClientOnly(3);\n    }\n#endif\n}\n#ifdef SERVER\nclass S\n{\n    void F()\n    {\n    }\n}\n#else\nclass C\n{\n    void G()\n    {\n    }\n}\n#endif\n";
+        let doc = doc_with_alt_profile(code, &[], &["SERVER"]);
+
+        let symbols = document_symbols_for_doc(&doc);
+        let names: Vec<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(symbols.len(), 3, "{:?}", names);
+        assert!(names.contains(&"Hook"));
+        assert!(names.contains(&"S"));
+        assert!(names.contains(&"C"));
+        let hook = symbols.iter().find(|s| s.name == "Hook").unwrap();
+        let child_names: Vec<&str> = hook
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|child| child.name.as_str())
+            .collect();
+        assert_eq!(
+            child_names.iter().filter(|name| **name == "Common").count(),
+            1,
+            "{:?}",
+            child_names
+        );
+        assert!(child_names.contains(&"ServerOnly"), "{:?}", child_names);
+        assert!(child_names.contains(&"ClientOnly"), "{:?}", child_names);
+
+        let ranges = folding_ranges_for_doc(&doc);
+        let range_keys: HashSet<(u32, Option<u32>, u32, Option<u32>)> = ranges
+            .iter()
+            .map(|range| {
+                (
+                    range.start_line,
+                    range.start_character,
+                    range.end_line,
+                    range.end_character,
+                )
+            })
+            .collect();
+        assert_eq!(ranges.len(), 3, "{:?}", ranges);
+        assert_eq!(range_keys.len(), ranges.len());
+
+        let tokens = raw_semantic_tokens_for_doc(&doc).expect("semantic tokens");
+        let unique_tokens: HashSet<(u32, u32, u32, u32)> = tokens.iter().copied().collect();
+        assert_eq!(unique_tokens.len(), tokens.len());
+        let token_lines: HashSet<u32> = tokens.iter().map(|token| token.0).collect();
+        assert!(token_lines.contains(&position_of(code, "class S").line));
+        assert!(token_lines.contains(&position_of(code, "class C").line));
+        let hook_line = position_of(code, "class Hook").line;
+        assert_eq!(
+            tokens.iter().filter(|token| token.0 == hook_line).count(),
+            1,
+            "{:?}",
+            tokens
+        );
+
+        let range = Range::new(
+            Position::new(0, 0),
+            Position::new(code.lines().count() as u32 + 1, 0),
+        );
+        let hints = inlay_hints_for_doc(&doc, None, range).expect("inlay hints");
+        let labels: Vec<String> = hints
+            .iter()
+            .map(|hint| inlay_hint_label_key(&hint.label))
+            .collect();
+        assert_eq!(labels.len(), 3, "{:?}", labels);
+        for expected in ["a:", "b:", "c:"] {
+            assert_eq!(
+                labels.iter().filter(|label| label.as_str() == expected).count(),
+                1,
+                "{:?}",
+                labels
+            );
+        }
     }
 }
