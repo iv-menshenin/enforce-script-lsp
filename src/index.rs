@@ -1474,6 +1474,18 @@ impl SymbolIndex {
                 break;
             }
         }
+        // Every Enforce class implicitly derives from `Class` (Cast/CastTo/
+        // ToString etc), which is not present in `class_parents`. Fall back to
+        // the implicit root only if the member is not declared in the explicit
+        // ancestry (an explicit override takes priority).
+        if class != "Class"
+            && ctx
+                .class_members
+                .get("Class")
+                .is_some_and(|members| members.contains(name))
+        {
+            return Some("Class".to_string());
+        }
         None
     }
 
@@ -3691,6 +3703,108 @@ class Use {
             "expected usage in {mod_uri}, got {:?}",
             occs
         );
+    }
+
+    #[test]
+    fn implicit_class_cast_resolves_static_call() {
+        let code = r#"
+class Class
+{
+    static Class Cast(Class from) { return from; }
+}
+class ItemBase {}
+class User
+{
+    void F(ItemBase obj)
+    {
+        ItemBase.Cast(obj);
+    }
+}
+"#;
+        let index = index_snippet(code);
+        let usages = index.usages_for_identity("m:Class:Cast");
+        assert!(
+            usages.iter().any(|u| u.role == UsageRole::MemberMember),
+            "expected Cast usage on implicit Class root, keys: {:?}",
+            index.by_identity.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn implicit_class_members_resolve_on_instances_and_this() {
+        let code = r#"
+class Class
+{
+    static Class Cast(Class from) { return from; }
+    static bool CastTo(out Class to, Class from) { to = from; return true; }
+    string ToString() { return ""; }
+}
+class ItemBase {}
+class Holder
+{
+    void F(ItemBase item, Class obj)
+    {
+        item.Cast(obj);
+        this.ToString();
+        Class.CastTo(obj, obj);
+    }
+}
+"#;
+        let index = index_snippet(code);
+        assert!(
+            !index.usages_for_identity("m:Class:Cast").is_empty(),
+            "instance Cast should resolve via implicit Class root"
+        );
+        assert!(
+            index
+                .usages_for_identity("m:Class:ToString")
+                .iter()
+                .any(|u| u.role == UsageRole::MemberMember),
+            "this.ToString should resolve via implicit Class root"
+        );
+        assert!(
+            index
+                .usages_for_identity("m:Class:CastTo")
+                .iter()
+                .any(|u| u.role == UsageRole::MemberMember),
+            "Class.CastTo should resolve to Class member"
+        );
+    }
+
+    #[test]
+    fn explicit_parent_member_takes_priority_over_implicit_class() {
+        let code = r#"
+class Class { static Class Cast(Class from) { return from; } }
+class Base { void Cast(Class from) {} }
+class Child extends Base {}
+class User { void F(Child c, Class obj) { c.Cast(obj); } }
+"#;
+        let index = index_snippet(code);
+        assert!(
+            index
+                .usages_for_identity("m:Base:Cast")
+                .iter()
+                .any(|u| u.role == UsageRole::MemberMember),
+            "explicit parent override should win"
+        );
+        assert!(
+            index.usages_for_identity("m:Class:Cast").is_empty(),
+            "implicit Class root must not shadow explicit parent member"
+        );
+    }
+
+    #[test]
+    fn missing_class_root_keeps_unresolved_member_behavior() {
+        let code = r#"
+class Plain {}
+class User { void F(Plain item) { item.Cast(item); } }
+"#;
+        let index = index_snippet(code);
+        assert!(
+            !index.by_identity.contains_key("m:Class:Cast"),
+            "without a Class declaration, Cast must stay unresolved"
+        );
+        assert!(index.usages_for_identity("m:Class:Cast").is_empty());
     }
 }
 

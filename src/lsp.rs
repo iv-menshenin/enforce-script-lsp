@@ -4264,6 +4264,10 @@ fn collect_identity_declaration_spans_with_modded(
             };
             let mut candidates: Vec<String> = vec![member.to_string()];
             candidates.push(format!("{}.{}", class_name, member));
+            // `Class` is the implicit root of all Enforce classes: its
+            // declarations (Cast/CastTo/ToString) usually live in a dependency
+            // root and must be included in references regardless of module.
+            let implicit_root_member = include_modded_chain && class_name == "Class";
             for candidate in candidates {
                 for occ in index.lookup(&candidate) {
                     if occ.symbol.parent.as_deref() == Some(class_name)
@@ -4272,6 +4276,7 @@ fn collect_identity_declaration_spans_with_modded(
                             SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
                         )
                         && (module_matches(&occ.uri)
+                            || implicit_root_member
                             || (include_modded_chain
                                 && (modded_in(&occ.uri)
                                     || plain_origin_allowed(&occ.uri))))
@@ -7728,6 +7733,55 @@ class Test {
         assert_eq!(
             call_hierarchy_outgoing_caller_line(&index, &no_data, None),
             Some(3)
+        );
+    }
+
+    #[test]
+    fn test_class_root_declaration_spans_include_dependency_for_references() {
+        let dep_uri = "file:///dep/enscript.c";
+        let project_uri = "file:///project/OSD.c";
+        let dep_code = "class Class { static Class Cast(Class from) { return from; } }\n";
+        let project_code = "class ItemBase {}\nclass Hook { void F(ItemBase obj) { ItemBase.Cast(obj); } }\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(dep_uri, dep_code, &empty, true, None);
+        index.index_text_with_options(
+            project_uri,
+            project_code,
+            &empty,
+            true,
+            Some("project".to_string()),
+        );
+        index.resolve_identities();
+        let mut lexer = Lexer::new(project_code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let doc = DocumentData {
+            text: project_code.to_string(),
+            program: Some(program),
+            symbol_table: None,
+            diagnostics: Vec::new(),
+            generation: 0,
+            widget_refs: Vec::new(),
+        };
+
+        let decl = index
+            .declaration_for_identity("m:Class:Cast", Some("project"))
+            .expect("Class.Cast declaration");
+        assert_eq!(decl.uri, dep_uri);
+        let spans = collect_identity_declaration_spans_with_modded(
+            &index,
+            &doc,
+            project_uri,
+            "m:Class:Cast",
+            Some("project"),
+            true,
+        );
+        assert!(
+            spans.iter().any(|(uri, _)| uri == dep_uri),
+            "references must include implicit Class root declaration: {:?}",
+            spans
         );
     }
 }
