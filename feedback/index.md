@@ -4,7 +4,7 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **34 файла фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **35 файлов фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
@@ -28,16 +28,18 @@ Enforce: матрица `оператор × типы × контекст` на 
 по итогам проверки скилла `lsp-investigation` (2026-12-23: позиции
 `symbols`/`document-symbols` указывают на тип/ключевое слово вместо имени;
 `references` пропускает `super.Method(...)` в `modded class`; предложение по
-`--enclosing`/call hierarchy и batch/JSON-режиму CLI), затем ещё 2 ложных срабатывания, найденных на `dayz-devaliada` (`super.Method` в `modded class` с конструктором; потеря `class_parents` при reindex modded-файла), затем фидбэк по навигации в неактивной `#ifdef`-ветке и `references` для `Class.Cast` (2026-12-23).
-Все 34 файла учтены в таблице ниже.
+`--enclosing`/call hierarchy и batch/JSON-режиму CLI), затем ещё 2 ложных срабатывания, найденных на `dayz-devaliada` (`super.Method` в `modded class` с конструктором; потеря `class_parents` при reindex modded-файла), затем фидбэк по навигации в неактивной `#ifdef`-ветке и `references` для `Class.Cast` (2026-12-23), затем фидбэк по `workspace/symbol` и CLI `symbols`: scope/class-фильтры, project-first ранжирование и пояснение семантики глобального поиска (`2026-12-23-workspace-symbols-scope-and-ranking.md`).
+Все 35 файлов учтены в таблице ниже.
 
 > **Не баги инструмента (учтено в скиллах/доках):** `diagnostics` и `rename` строго по
 > активному профилю; навигация (`hover`/`goto`/`references`/`completion`/`document-symbols`) с
 > 2026-12-23 сама использует альтернативный профиль AST, если позиция в неактивной `#ifdef`-ветке; `implementation` от обычного override — реализации ниже по иерархии (все хуки искать
 > от базового объявления; у `modded class` override текущий файл теперь включается); `references`
 > на типе в сигнатуре (`string`/`PlayerBase`) возвращает использования типа (проверять `hover`
-> перед `references`). Подробные правила добавлены в
-> `botorama/.opencode/skills/lsp-{dev,research,review}/SKILL.md` и docs.
+> перед `references`); `symbols <Name>` — глобальный `workspace/symbol` (проект + зависимости),
+> поэтому одноимённые методы неродственных классов в выдаче ожидаемы — для member lookup
+> использовать `document-symbols`/`references`/`hover`/`goto` с `resolved:`. Подробные правила
+> добавлены в `botorama/.opencode/skills/lsp-{dev,research,review,investigation}/SKILL.md` и docs.
 
 ## Файлы фидбэка
 
@@ -75,6 +77,7 @@ Enforce: матрица `оператор × типы × контекст` на 
 - [2026-12-23-super-in-modded-class-with-constructor.md](2026-12-23-super-in-modded-class-with-constructor.md)
 - [2026-12-23-modded-class-parent-lost-on-reindex.md](2026-12-23-modded-class-parent-lost-on-reindex.md)
 - [2026-12-23-navigation-inactive-ifdef-profile-and-class-cast-references.md](2026-12-23-navigation-inactive-ifdef-profile-and-class-cast-references.md)
+- [2026-12-23-workspace-symbols-scope-and-ranking.md](2026-12-23-workspace-symbols-scope-and-ranking.md)
 
 ---
 
@@ -101,7 +104,7 @@ Enforce: матрица `оператор × типы × контекст` на 
 
 ---
 
-## Сводка по фидбэку (24/24 файлов учтены)
+## Сводка по фидбэку (актуально на 2026-12-23)
 
 | Фидбэк | Статус | Причина / подтверждение | Что сделано / осталось |
 |---|---|---|---|
@@ -138,6 +141,7 @@ Enforce: матрица `оператор × типы × контекст` на 
 | [super-in-modded-class-with-constructor](2026-12-23-super-in-modded-class-with-constructor.md) | ✅ Исправлено | `modded class PlayerBase` с конструктором `void PlayerBase()`: `super.OnUnconsciousStop` ложно резолвился в `ManBase` → `Undefined member 'OnUnconsciousStop' on type 'ManBase'` (PlayerBase.c:84). Причина: `symbol_table.lookup(current)` в `semantic.rs` находил конструктор-метод вместо class-символа → `is_modded=false`. Не регресс F1–F5 (логика с `fc3508f`). | `src/semantic.rs`: `current_class_super_target_is_self` (save/restore в `analyze_class`, `is_modded && extends.is_none()`), обе ветки `Expression::Super` используют его (modded без extends → origin X; modded с extends/обычный → `parent_of`). +5 unit-тестов (386 passed). E2E: `OneShot/.../PlayerBase.c` → 0 errors client/server. Регресс old-vs-new (902 `.c` × 2 профиля, 4 репо): added 0; removed 4 уникальных ложных (`PlayerBase.c:84`, `Weapon_Base.c:206`, `CarScript.c:52`, `botorama/modded_PlayerBase.c:17`). |
 | [modded-class-parent-lost-on-reindex](2026-12-23-modded-class-parent-lost-on-reindex.md) | ✅ Исправлено | При старте с открытым `OSD_QuestBotNpc.c` (pending-edit до сборки env) — 6 ложных ошибок (`expected 'EntityAI', got 'eAIBase'/'ExpansionNPCBase'/'ExpansionStaticObjectBase'` строки 26/65/101/111, `EEInit`/`EEDelete` 107/117): `remove_file` удалял `class_parents` для `modded class X`, reindex вставлял `None`. Не регресс F1–F5 (`9d50fce`+`b08d236`). | `src/index.rs`: in-memory `class_ops_by_name`/`template_params_by_name`/`type_aliases_by_name` + reverse-индексы по URI; `recompute_class_parent`/`recompute_template_params`/`recompute_type_alias` по правилам `apply_file_data` (modded без extends — `or_insert(None)`, plain/extends — перезапись, alias — `or_insert(Some)`); `remove_file`/`apply_file_data` пересчитывают (идемпотентно), `FORMAT_VERSION` не менялся. +6 unit-тестов (392 passed). E2E: startup-репро `OSD_QuestBotNpc.c` (didOpen до готовности индекса) → 0 diagnostics (old: 6 ложных на 26/65/101/107/111/117), обычный diagnostics 0/0; регресс old-vs-new — added 0. |
 | [navigation-inactive-ifdef-profile-and-class-cast-references](2026-12-23-navigation-inactive-ifdef-profile-and-class-cast-references.md) | ✅ Исправлено | В `OSD_KillHook.c:25` (файл целиком `#ifdef SERVER`) при `activeProfile="client"` hover/goto/references по `killerEntity`/`ItemBase.Cast` пустые: документ парсился только с defines активного профиля (пустой `program`/`symbol_table`); плюс `references` на `ItemBase.Cast` пуст и в server-профиле — `find_declaring_class` не проверял неявный корень `Class`. | `src/lsp.rs`: `DocumentData.alternate` — второй профиль парсится/анализируется при `has_preprocessor_directives` и `mentions_any_define(active Δ alt)` (`build_alternate_document`/`analyzer_for_document`, диагностики alt отбрасываются); `coverage_rank`/`alternate_preferred`/`nav_doc_variants` выбирают по innermost-объявлению (метод/функция/поле > класс; alt первым в неактивной ветке, в т.ч. внутри общего класса; active — в общей/`#else`); `references`/`prepare_call_hierarchy` отбрасывают фиктивный `l:uri:0:name`; outline/folding/semantic-tokens/inlay-hints объединяют active+alt с дедупликацией; rename и diagnostics — строго активный профиль. `src/index.rs`: fallback `find_declaring_class` на неявный `Class` (явный родитель приоритетнее); `src/lsp.rs`: references включают объявление `m:Class:<member>` из dependency-корней (enscript.c). +13 unit-тестов (405 passed). E2E client: `OSD_KillHook.c` hover/goto/references `killerEntity` (7 refs) и `Cast` (goto enscript.c:94:15, 551 ref), diagnostics 0/0; смешанный файл (общий класс + `#ifdef SERVER`-метод) — references/hover/goto/outline работают; регресс old-vs-new (902 `.c` × 2 профиля): added 0, removed 0. |
+| [workspace-symbols-scope-and-ranking](2026-12-23-workspace-symbols-scope-and-ranking.md) | 🔧 Открыто (improvement) | `workspace/symbol` возвращает все одноимённые символы из проекта + dependency roots (по LSP-спецификации это корректно; `references` остаётся identity-scoped). Шум: `symbols Check` — 200 результатов (cap), 8 exact, проектное `OSD_ObjectiveDispatch.Check` на 5-м месте после dependency; `symbols OSD_ObjectiveDispatch.Check` пуст; `--scope`/`--class`/`--exact` нет. | Предложение: project-first ранжирование в `workspace_symbols` (`src/lsp.rs:2284`, до cap 200), CLI-фильтры `--scope root|deps|all`, `--class`, `--exact`, `--kind`, поддержка `Class.Method` (для class-qualified запроса — с базовым классом/`modded`-цепочкой, без unrelated-классов), origin/модуль в выводе. Обновлён скилл `lsp-investigation` (см. выше). **План:** [docs/plans/workspace-symbols-scope-and-class-hierarchy.md](../docs/plans/workspace-symbols-scope-and-class-hierarchy.md) (M1–M4: visibility scope `requiredAddons` + dependencyRoots, ERROR дублей plain-классов на обоих объявлениях, `Class.Method`/`--class` self+предки+modded без потомков, project-first/фильтры/custom-command/CLI). |
 
 ---
 
