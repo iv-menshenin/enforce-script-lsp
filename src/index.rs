@@ -531,6 +531,61 @@ impl SymbolIndex {
             .cloned()
     }
 
+    /// Whether `dependency` is a direct or transitive dependency of `module`
+    /// (`requiredAddons[]` chain).
+    pub(crate) fn is_transitive_dependency_of(&self, module: &str, dependency: &str) -> bool {
+        module != dependency && self.transitive_module_dependencies(module).contains(dependency)
+    }
+
+    /// Whether `class_name` has a `modded class` declaration in `uri`.
+    pub(crate) fn class_decl_is_modded_in(&self, class_name: &str, uri: &str) -> bool {
+        self.by_name.get(class_name).is_some_and(|occs| {
+            occs.iter().any(|occ| {
+                occ.uri == uri
+                    && occ.symbol.kind == SymbolKind::Class
+                    && occ.symbol.parent.is_none()
+                    && occ.symbol.modifiers.iter().any(|m| m == "modded")
+            })
+        })
+    }
+
+    /// Whether `class_name` has a plain (`!modded`) declaration in `uri`.
+    pub(crate) fn class_decl_is_plain_in(&self, class_name: &str, uri: &str) -> bool {
+        self.by_name.get(class_name).is_some_and(|occs| {
+            occs.iter().any(|occ| {
+                occ.uri == uri
+                    && occ.symbol.kind == SymbolKind::Class
+                    && occ.symbol.parent.is_none()
+                    && !occ.symbol.modifiers.iter().any(|m| m == "modded")
+            })
+        })
+    }
+
+    /// Explicit `extends` parent of the class declaration in `uri`. When a
+    /// file contains both a base and a `modded` declaration, prefer the last
+    /// entry (source order usually puts the modded extension after the base).
+    pub(crate) fn class_decl_parent_in_uri(
+        &self,
+        class_name: &str,
+        uri: &str,
+    ) -> Option<Option<String>> {
+        self.class_decl_parents.get(class_name).and_then(|decls| {
+            decls
+                .iter()
+                .rev()
+                .find(|(decl_uri, _)| decl_uri == uri)
+                .map(|(_, parent)| parent.clone())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_module_dependencies_for_test(
+        &mut self,
+        deps: HashMap<String, HashSet<String>>,
+    ) {
+        self.module_dependencies = deps;
+    }
+
     /// Modules that own a duplicate plain class declaration. When this set is
     /// empty, the preferred module never affects the environment, so all
     /// documents can share one cached `GlobalEnvironment`.
@@ -918,10 +973,24 @@ impl SymbolIndex {
             return usage.enclosing_class.clone();
         }
         if object == "super" {
-            return usage
-                .enclosing_class
-                .as_ref()
-                .and_then(|class| self.class_parents.get(class).cloned().flatten());
+            let enclosing = usage.enclosing_class.as_ref()?;
+            // In a `modded class X` declared in the same file, `super` refers
+            // to the origin class X (or to its explicit `extends` parent when
+            // present), not to the base class's parent. Only match a modded
+            // declaration in the usage's own URI: the same class name may have
+            // multiple declarations (base + modded in different modules).
+            let is_modded_here = self.class_decl_is_modded_in(enclosing, &usage.uri);
+            if is_modded_here {
+                let explicit_parent = self
+                    .class_decl_parent_in_uri(enclosing, &usage.uri)
+                    .flatten();
+                return Some(explicit_parent.unwrap_or_else(|| enclosing.clone()));
+            }
+            return self
+                .class_parents
+                .get(enclosing)
+                .cloned()
+                .flatten();
         }
         if self.class_parents.contains_key(object) || ctx.types.contains(object) {
             return Some(object.to_string());
@@ -2746,6 +2815,13 @@ mod identity_tests {
         index
     }
 
+    fn parse_code(code: &str) -> crate::parser::Program {
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        parser.parse().expect("snippet should parse")
+    }
+
     #[test]
     fn resolves_bare_member_local_type_and_member_member() {
         let code = r#"
@@ -2882,6 +2958,98 @@ class Use {
             object_name: None,
         };
         assert_eq!(index.resolve_usage_identity(&usage, &local_types), None);
+    }
+
+    #[test]
+    fn modded_class_super_call_resolves_to_origin_member() {
+        let base_code = "class X\n{\n    static bool Check(int a) { return true; }\n}\n";
+        let mod_code = "modded class X\n{\n    override static bool Check(int a)\n    {\n        return super.Check(a);\n    }\n}\n";
+        let base_uri = "file:///base/X.c";
+        let mod_uri = "file:///mod/X.c";
+        let mut index = SymbolIndex::default();
+        index_program(&parse_code(base_code), base_uri, &mut index);
+        index_program(&parse_code(mod_code), mod_uri, &mut index);
+        index.resolve_identities();
+
+        let occs = index
+            .by_identity
+            .get("m:X:Check")
+            .expect("super.Check should resolve to origin member");
+        assert!(
+            occs.iter()
+                .any(|(uri, span)| uri == mod_uri && span.start.line == 5),
+            "expected super.Check usage in {mod_uri} at line 5, got {:?}",
+            occs
+        );
+
+        // Synthetic usage as built by lsp.rs references at `super.Check`.
+        let synthetic = IndexedUsage {
+            name: "Check".to_string(),
+            uri: mod_uri.to_string(),
+            span: Span::new(Position::new(0, 0, 0), Position::new(0, 0, 0)),
+            role: UsageRole::MemberMember,
+            enclosing_class: Some("X".to_string()),
+            enclosing_method_line: Some(3),
+            object_name: Some("super".to_string()),
+        };
+        let local_types = HashMap::new();
+        assert_eq!(
+            index.resolve_usage_identity(&synthetic, &local_types),
+            Some("m:X:Check".to_string())
+        );
+    }
+
+    #[test]
+    fn normal_inherited_super_call_resolves_to_base_member() {
+        let code = "class Base\n{\n    static void BaseMethod() {}\n}\nclass Child extends Base\n{\n    void F()\n    {\n        super.BaseMethod();\n    }\n}\n";
+        let index = index_snippet(code);
+        let occs = index
+            .by_identity
+            .get("m:Base:BaseMethod")
+            .expect("super.BaseMethod should resolve to base member");
+        assert!(
+            occs.iter()
+                .any(|(uri, span)| uri == "file:///test.c" && span.start.line == 9),
+            "expected super.BaseMethod usage at line 9, got {:?}",
+            occs
+        );
+
+        let synthetic = IndexedUsage {
+            name: "BaseMethod".to_string(),
+            uri: "file:///test.c".to_string(),
+            span: Span::new(Position::new(0, 0, 0), Position::new(0, 0, 0)),
+            role: UsageRole::MemberMember,
+            enclosing_class: Some("Child".to_string()),
+            enclosing_method_line: Some(7),
+            object_name: Some("super".to_string()),
+        };
+        let local_types = HashMap::new();
+        assert_eq!(
+            index.resolve_usage_identity(&synthetic, &local_types),
+            Some("m:Base:BaseMethod".to_string())
+        );
+    }
+
+    #[test]
+    fn modded_class_with_explicit_extends_super_resolves_to_parent() {
+        let base_code = "class X { static void Check() {} }\nclass Y { static void Check() {} }\n";
+        let mod_code = "modded class X extends Y\n{\n    override static void Check()\n    {\n        return super.Check();\n    }\n}\n";
+        let base_uri = "file:///base/XY.c";
+        let mod_uri = "file:///mod/X.c";
+        let mut index = SymbolIndex::default();
+        index_program(&parse_code(base_code), base_uri, &mut index);
+        index_program(&parse_code(mod_code), mod_uri, &mut index);
+        index.resolve_identities();
+
+        let occs = index
+            .by_identity
+            .get("m:Y:Check")
+            .expect("super.Check in modded X extends Y should resolve to Y");
+        assert!(
+            occs.iter().any(|(uri, _)| uri == mod_uri),
+            "expected usage in {mod_uri}, got {:?}",
+            occs
+        );
     }
 }
 

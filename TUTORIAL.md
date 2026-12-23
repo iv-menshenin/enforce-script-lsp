@@ -242,6 +242,32 @@ Useful flags:
 | `--no-cache` | Do not read/write the persistent dependency snapshot cache. |
 | `--diagnose-dependency-roots` | Publish diagnostics for dependency-root files too (off by default). |
 | `--verbose` | Print resolved root/settings/profiles, server binary fingerprint/pid/log dir, initialize options and timings. |
+| `--json` | Print one JSON object (`{"cmd","ok","result",...}`) instead of human text; hints/errors stay off stdout. |
+| `--batch-jsonl` | Read one JSON request per line from stdin and write one JSON response per line from a single LSP session. Allowed fields: `id`, `cmd`, `file` (relative to `--root` or absolute), `line`, `col`, `query`, `limit`, `new_name`, `apply`, `profile`, `enclosing`, `files`, `count`, `follow_declaration`; unknown/mistyped fields return `ok:false` for that line without stopping the batch. |
+| `--follow-declaration` | For `hover`/`references`/`implementation`/`goto`/`type-definition`: if the position falls inside a declaration signature (return type/modifiers), follow it to the symbol name automatically. |
+| `--files`, `--count` | For `references`/`implementation`: group locations per file (`N  path`) or print only the total count. With `--json`/batch they add `"files": [{"path","count"}]` + `"count"` (or only `"count"`); `--enclosing` is skipped in these modes. |
+| `--enclosing` | For `references`/`implementation`: append the nearest enclosing symbol, e.g. `path/File.c:12:9  [Class.Method]` (`[Class]` for class-level code, `[Function]` for top-level functions). Also available as a per-request `"enclosing": true` field in batch mode and as an `"enclosing"` array in JSON output. |
+
+Notes on output:
+
+- `document-symbols` and `symbols` print the **name** position (`selectionRange` for document
+  symbols, name span for workspace symbols), so `file:line:col` from their output can be passed
+  directly to `hover`/`references`/`implementation`. Positions on a declaration signature
+  (return type, `static`, field type) get a hint in `lsp_query hint:` form; use
+  `--follow-declaration` to jump to the name automatically.
+- `references` starts with a `resolved: ...` line (short hover summary of the symbol at the
+  query position), e.g. `resolved: (class) OSD_ObjectiveData`, so type usages are not confused
+  with method usages.
+- In single-shot mode `lsp_query.py` exits with a non-zero status and prints `lsp_query error: ...` to stderr when the server fails to start or returns an error (`--json` still prints `{"ok": false, "error": ...}` before exiting non-zero); batch mode reports `ok:false` per line and continues.
+- Batch request example (one session, JSONL in/out):
+
+```bash
+cat <<'EOF' | python3 tools/lsp_query.py --root examples/tutorial-mod --batch-jsonl
+{"id":1,"cmd":"hover","file":"tutorial_mod/Scripts/4_World/TutorialMod.c","line":76,"col":12}
+{"id":2,"cmd":"references","file":"tutorial_mod/Scripts/4_World/TutorialMod.c","line":8,"col":6,"enclosing":true}
+{"id":3,"cmd":"diagnostics","file":"tutorial_mod/Scripts/4_World/TutorialBroken.c"}
+EOF
+```
 
 Exit code is non-zero if the server cannot start or the request fails. If
 `ENF_LSP_BIN` is not set, `lsp_query.py` uses `/opt/enf-lsp/enforce-script-lsp`.

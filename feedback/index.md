@@ -4,7 +4,7 @@
 Здесь — сводка по каждому файлу фидбэка, подтверждённые причины, что исправлено
 и что остаётся.
 
-**Актуальность списка:** в каталоге `feedback/` **28 файлов фидбэка**. Изначально было
+**Актуальность списка:** в каталоге `feedback/` **31 файл фидбэка**. Изначально было
 учтено 10; добавились 4 файла от `2026-12-19` (`ifdef-branches-and-defines-not-checked`,
 `object-issetfordeletion-not-caught`, `tolower-int-return-not-caught`,
 `widget-hide-undefined-not-caught`), затем ещё 2 файла от `2026-12-19`
@@ -24,8 +24,12 @@ damage/AllowedWeapon (`implementation-omits-current-file`,
 swap-remove теряет порядок; добавлен lint), затем `percent-float-assignment-not-flagged`
 (2026-12-22, `%` в float-контексте — движковый `Unknown operator '%'`, диагностируется
 калибровкой), затем `operator-type-matrix-calibration` (2026-12-22, калибровка операторов
-Enforce: матрица `оператор × типы × контекст` на изолированном сервере).
-Все 28 файлов учтены в таблице ниже.
+Enforce: матрица `оператор × типы × контекст` на изолированном сервере), затем 3 файла
+по итогам проверки скилла `lsp-investigation` (2026-12-23: позиции
+`symbols`/`document-symbols` указывают на тип/ключевое слово вместо имени;
+`references` пропускает `super.Method(...)` в `modded class`; предложение по
+`--enclosing`/call hierarchy и batch/JSON-режиму CLI).
+Все 31 файл учтены в таблице ниже.
 
 > **Не баги инструмента (учтено в скиллах/доках):** `document-symbols`/`diagnostics` строго по
 > активному профилю (`#ifdef SERVER` без `--profile server` → пустой outline — это неверный
@@ -65,6 +69,9 @@ Enforce: матрица `оператор × типы × контекст` на 
 - [2026-12-21-array-remove-swap-order-not-flagged.md](2026-12-21-array-remove-swap-order-not-flagged.md)
 - [2026-12-22-percent-float-assignment-not-flagged.md](2026-12-22-percent-float-assignment-not-flagged.md)
 - [2026-12-22-operator-type-matrix-calibration.md](2026-12-22-operator-type-matrix-calibration.md)
+- [2026-12-23-symbol-positions-not-identifier-name.md](2026-12-23-symbol-positions-not-identifier-name.md)
+- [2026-12-23-references-misses-super-method-calls.md](2026-12-23-references-misses-super-method-calls.md)
+- [2026-12-23-cli-enclosing-context-and-batch.md](2026-12-23-cli-enclosing-context-and-batch.md)
 
 ---
 
@@ -122,6 +129,9 @@ Enforce: матрица `оператор × типы × контекст` на 
 | [array-remove-swap-order-not-flagged](2026-12-21-array-remove-swap-order-not-flagged.md) | ✅ Исправлено | `array.Remove(index)` в Enforce — swap-remove (последний элемент встаёт на место удалённого): `m_ToastQueue.Remove(0)` в FIFO-очереди перемешивал тосты, LSP молчал. | `src/lint.rs`: warning `array-swap-remove-order` (id правила в `Diagnostic.code`): `recv.Remove(0)` → подсказка `RemoveOrdered(0)`; `recv.Remove(i)` внутри `foreach` по тому же массиву или `for` с `recv.Count()`/`recv.Size()` в условии → «while iterating» (без дубля head); `RemoveOrdered` не флагуется; inline-подавление `// lint:allow array-swap-remove-order` (строка комментария/следующая; список правил с точным id; для блочного комментария — закрывающая строка). +22 unit-теста (301 passed, 0 failed). E2E на pre-fix `HEAD~1`: `OSD_QuestToastTracker.c:70`, `OSD_QuestModule.c` client 6202/6212/6222 + server 2056, `ColdZeroHitBridge.c:43` (client, файл под `#ifndef SERVER`) → warning с `code="array-swap-remove-order"`; текущий HEAD (с `RemoveOrdered`) — 0 warnings. Ограничения: `for` — только `Count()`/`Size()` в условии (кэш `n = arr.Count()` не ловится); `while` не отслеживается (кроме `Remove(0)`); receivers только identifier/member-chain (`GetQueue()`, `super.arr` пропускаются). |
 | [percent-float-assignment-not-flagged](2026-12-22-percent-float-assignment-not-flagged.md) | ✅ Исправлено | `float phase; phase = botId % 60;` — `%` в float-контексте; LSP давал 0 warnings, компилятор DayZ — `Unknown operator '%'` (краш сервера). | `src/semantic.rs`: `%` валиден только для `int`/`bool`-операндов; float-операнд → `Unknown operator '%'` (+ `Math.ModFloat`), float-контекст (инициализатор/присваивание/`return`/аргумент) → `Unknown operator '%': engine compiler rejects '%' in float context` (+ `Math.ModFloat`), `%` в `vector`-контексте OK (`Z`), `%=` — parse error. Смежные правила W2–W5 (`vector[i]`, ICE compound, унарные, матрица контекстов) и фикс `vector arr[N]` в `parser.rs`. Unit-тесты: 360 passed, 0 failed, 1 ignored. E2E: pre-fix `HearthsideIndoorHeating.c:396` (server) → ERROR с подсказкой; old-vs-new по 383 `.c` `dayz-devaliada`: 0 новых diagnostics (client 63→63, server 65→65). Бинарник `/opt/enf-lsp/enforce-script-lsp` sha256 `183f6d27…`. |
 | [operator-type-matrix-calibration](2026-12-22-operator-type-matrix-calibration.md) | ✅ Калибровка + W1–W6 внедрены | Не баг, а исследование: 2262 кейса + W5 mini-calibration 780 кейсов (KNOWN-GOOD контексты, `=`/init, `v[0]`); 4 изолированных воркера, валидация одиночными прогонами (244 + 188, 0 расхождений по kind/тексту; 2 UB `~`-значения). | Полные таблицы: `docs/research/operator-matrix-2026-12-22/{README,summary,w5-contexts-summary,validation_summary,w5-contexts-validation}.md`; `docs/research/operator-usage.md`. В LSP внесены W1–W6 (см. `src/semantic.rs`/`parser.rs`, README/AGENTS): `%`-float, `vector[i]`, ICE compound, унарные, выравнивание type-checker по матрицам, `vector arr[N]`; E2E 0 новых diagnostics; деплой sha256 `183f6d27…`. |
+| [symbol-positions-not-identifier-name](2026-12-23-symbol-positions-not-identifier-name.md) | ✅ Исправлено | `symbols`/`document-symbols` печатали начало объявления (return type/`static`/тип поля), а не имя; `hover 4400:2` → `(class) bool`, `references` на типе возвращал usages типа. Причина: `selection_range`/`location.range` строились из полного span, хотя парсер/индекс хранят `name_span` (`symbol_name_spans`). | `src/lsp.rs`: `document_symbols_from_program`/`class_to_document_symbol` — `selection_range` = `name_span`, `range` = полный span; `workspace_symbols` — `name_span_for_symbol` (fallback `sym.span` для dependency-корней). `tools/lsp_query.py`: hint при позиции в сигнатуре объявления + `--follow-declaration`, `resolved:` для references. +3 unit-теста (363 passed). E2E: `symbols ProcessSpawnObjectivesForInstance` → `OSD_QuestModule.c:4421:7`, `symbols FindData` → `OSD_ObjectiveDispatch.c:6:27`; фикстура `Method SetHealth 20:7`. |
+| [references-misses-super-method-calls](2026-12-23-references-misses-super-method-calls.md) | ✅ Исправлено | `references` не включал `super.Check(...)` в `modded class` (и в точке `super.Check` — «no references»), хотя hover резолвил: `resolve_object_type("super")` брал только `class_parents`, а у `modded class` без `extends` там `None`/родитель. | `src/index.rs`: `super` в `modded class X` (тот же URI) → origin `X` (при явном `extends Y` → `Y`), иначе `class_parents`; `src/lsp.rs`: `collect_identity_declaration_spans_with_modded` для references (rename — строгий module-фильтр). +4 unit-теста. E2E `dayz-devaliada`: references от base (30:14), override (10:23) и `super.Check` (13:17) → одинаковые 5 локаций, включая `:13:17` и `:10:23`. |
+| [cli-enclosing-context-and-batch](2026-12-23-cli-enclosing-context-and-batch.md) | 🟡 F3–F4 сделаны; call hierarchy (F5) — отдельно | `lsp_query.py` для исследований: длинные `references` без контекста, round-trip на каждый запрос, нет агрегации. | ✅ `--enclosing` (`path:line:col [Class.Method]`, JSON-поле `enclosing`), `--json`, `--batch-jsonl` (одна LSP-сессия, `profile`/`enclosing` per request), `--files`/`--count`, hint/`--follow-declaration`, `resolved:`. ⏳ F5: LSP call hierarchy (`prepareCallHierarchy`/`incomingCalls`/`outgoingCalls`) + CLI `incoming-calls`/`outgoing-calls` — следующим коммитом. |
 
 ---
 

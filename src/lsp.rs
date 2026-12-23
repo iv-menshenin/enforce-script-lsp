@@ -1788,113 +1788,190 @@ impl Backend {
     }
 
     fn get_document_symbols(&self, uri: &str) -> Vec<DocumentSymbol> {
-        let mut symbols = Vec::new();
-
-        if let Some(doc) = self.documents.get(uri)
-            && let Some(ref program) = doc.program
-        {
-            for declaration in &program.declarations {
-                match declaration {
-                    Declaration::Class(class) => {
-                        symbols.push(self.class_to_document_symbol(class));
-                    }
-                    Declaration::Enum(enum_decl) => {
-                        #[allow(deprecated)]
-                        symbols.push(DocumentSymbol {
-                            name: enum_decl.name.clone(),
-                            detail: None,
-                            kind: tower_lsp::lsp_types::SymbolKind::ENUM,
-                            tags: None,
-                            deprecated: None,
-                            range: span_to_range(&enum_decl.span),
-                            selection_range: span_to_range(&enum_decl.span),
-                            children: Some(
-                                enum_decl
-                                    .variants
-                                    .iter()
-                                    .map(|v| {
-                                        #[allow(deprecated)]
-                                        DocumentSymbol {
-                                            name: v.name.clone(),
-                                            detail: v.value.map(|val| val.to_string()),
-                                            kind: tower_lsp::lsp_types::SymbolKind::ENUM_MEMBER,
-                                            tags: None,
-                                            deprecated: None,
-                                            range: span_to_range(&v.span),
-                                            selection_range: span_to_range(&v.span),
-                                            children: None,
-                                        }
-                                    })
-                                    .collect(),
-                            ),
-                        });
-                    }
-                    Declaration::Function(function) => {
-                        #[allow(deprecated)]
-                        symbols.push(DocumentSymbol {
-                            name: function.name.clone(),
-                            detail: Some(format!("{:?}", function.return_type)),
-                            kind: tower_lsp::lsp_types::SymbolKind::FUNCTION,
-                            tags: None,
-                            deprecated: None,
-                            range: span_to_range(&function.span),
-                            selection_range: span_to_range(&function.span),
-                            children: None,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        symbols
+        self.documents
+            .get(uri)
+            .and_then(|doc| doc.program.as_ref().map(document_symbols_from_program))
+            .unwrap_or_default()
     }
+}
 
-    fn class_to_document_symbol(&self, class: &Class) -> DocumentSymbol {
-        let mut children = Vec::new();
-
-        // Add fields
-        for field in &class.fields {
-            #[allow(deprecated)]
-            children.push(DocumentSymbol {
-                name: field.name.clone(),
-                detail: Some(format!("{:?}", field.type_ref)),
-                kind: tower_lsp::lsp_types::SymbolKind::FIELD,
-                tags: None,
-                deprecated: None,
-                range: span_to_range(&field.span),
-                selection_range: span_to_range(&field.span),
-                children: None,
-            });
+fn document_symbols_from_program(program: &Program) -> Vec<DocumentSymbol> {
+    let mut symbols = Vec::new();
+    for declaration in &program.declarations {
+        match declaration {
+            Declaration::Class(class) => {
+                symbols.push(class_to_document_symbol(class));
+            }
+            Declaration::Enum(enum_decl) => {
+                #[allow(deprecated)]
+                symbols.push(DocumentSymbol {
+                    name: enum_decl.name.clone(),
+                    detail: None,
+                    kind: tower_lsp::lsp_types::SymbolKind::ENUM,
+                    tags: None,
+                    deprecated: None,
+                    range: span_to_range(&enum_decl.span),
+                    selection_range: span_to_range(&enum_decl.name_span),
+                    children: Some(
+                        enum_decl
+                            .variants
+                            .iter()
+                            .map(|v| {
+                                #[allow(deprecated)]
+                                DocumentSymbol {
+                                    name: v.name.clone(),
+                                    detail: v.value.map(|val| val.to_string()),
+                                    kind: tower_lsp::lsp_types::SymbolKind::ENUM_MEMBER,
+                                    tags: None,
+                                    deprecated: None,
+                                    range: span_to_range(&v.span),
+                                    selection_range: span_to_range(&v.name_span),
+                                    children: None,
+                                }
+                            })
+                            .collect(),
+                    ),
+                });
+            }
+            Declaration::Function(function) => {
+                #[allow(deprecated)]
+                symbols.push(DocumentSymbol {
+                    name: function.name.clone(),
+                    detail: Some(format!("{:?}", function.return_type)),
+                    kind: tower_lsp::lsp_types::SymbolKind::FUNCTION,
+                    tags: None,
+                    deprecated: None,
+                    range: span_to_range(&function.span),
+                    selection_range: span_to_range(&function.name_span),
+                    children: None,
+                });
+            }
+            _ => {}
         }
+    }
+    symbols
+}
 
-        // Add methods
-        for method in &class.methods {
-            #[allow(deprecated)]
-            children.push(DocumentSymbol {
-                name: method.name.clone(),
-                detail: Some(format!("{:?}", method.return_type)),
-                kind: tower_lsp::lsp_types::SymbolKind::METHOD,
-                tags: None,
-                deprecated: None,
-                range: span_to_range(&method.span),
-                selection_range: span_to_range(&method.span),
-                children: None,
-            });
-        }
+fn class_to_document_symbol(class: &Class) -> DocumentSymbol {
+    let mut children = Vec::new();
 
+    // Add fields
+    for field in &class.fields {
         #[allow(deprecated)]
-        DocumentSymbol {
-            name: class.name.clone(),
-            detail: class.extends.as_ref().map(|e| format!("extends {}", e)),
-            kind: tower_lsp::lsp_types::SymbolKind::CLASS,
+        children.push(DocumentSymbol {
+            name: field.name.clone(),
+            detail: Some(format!("{:?}", field.type_ref)),
+            kind: tower_lsp::lsp_types::SymbolKind::FIELD,
             tags: None,
             deprecated: None,
-            range: span_to_range(&class.span),
-            selection_range: span_to_range(&class.span),
-            children: Some(children),
+            range: span_to_range(&field.span),
+            selection_range: span_to_range(&field.name_span),
+            children: None,
+        });
+    }
+
+    // Add methods
+    for method in &class.methods {
+        #[allow(deprecated)]
+        children.push(DocumentSymbol {
+            name: method.name.clone(),
+            detail: Some(format!("{:?}", method.return_type)),
+            kind: tower_lsp::lsp_types::SymbolKind::METHOD,
+            tags: None,
+            deprecated: None,
+            range: span_to_range(&method.span),
+            selection_range: span_to_range(&method.name_span),
+            children: None,
+        });
+    }
+
+    #[allow(deprecated)]
+    DocumentSymbol {
+        name: class.name.clone(),
+        detail: class.extends.as_ref().map(|e| format!("extends {}", e)),
+        kind: tower_lsp::lsp_types::SymbolKind::CLASS,
+        tags: None,
+        deprecated: None,
+        range: span_to_range(&class.span),
+        selection_range: span_to_range(&class.name_span),
+        children: Some(children),
+    }
+}
+
+fn workspace_symbols(index: &SymbolIndex, query: &str) -> Vec<SymbolInformation> {
+    let query = query.trim().to_lowercase();
+    let mut seen: HashSet<(String, usize, usize, String)> = HashSet::new();
+    let mut items: Vec<(u8, String, String, SymbolInformation)> = Vec::new();
+    for (name, occs) in &index.by_name {
+        let lower = name.to_lowercase();
+        if !query.is_empty() && !lower.contains(&query) {
+            continue;
+        }
+        let rank = if query.is_empty() {
+            2u8
+        } else if lower == query {
+            0
+        } else if lower.starts_with(&query) {
+            1
+        } else {
+            2
+        };
+        for occ in occs {
+            let sym = &occ.symbol;
+            if matches!(sym.kind, SymbolKind::Parameter) {
+                continue;
+            }
+            // Enum variants are indexed both as `Enum.Variant` and as the
+            // C++-style global `EnumVariant`; keep only the dotted form.
+            if sym.kind == SymbolKind::EnumVariant && sym.parent.is_none() {
+                continue;
+            }
+            if !seen.insert((
+                occ.uri.clone(),
+                sym.span.start.offset,
+                sym.span.end.offset,
+                name.clone(),
+            )) {
+                continue;
+            }
+            let Ok(url) = Url::parse(&occ.uri) else {
+                continue;
+            };
+            let range_span = index
+                .name_span_for_symbol(&occ.uri, sym)
+                .unwrap_or_else(|| sym.span.clone());
+            #[allow(deprecated)]
+            let info = SymbolInformation {
+                name: sym.name.clone(),
+                kind: semantic_kind_to_lsp(&sym.kind),
+                tags: None,
+                deprecated: None,
+                location: Location {
+                    uri: url,
+                    range: span_to_range(&range_span),
+                },
+                container_name: sym.parent.clone(),
+            };
+            items.push((rank, lower.clone(), sym.name.clone(), info));
         }
     }
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.location.uri.as_str().cmp(b.3.location.uri.as_str()))
+            .then_with(|| {
+                (a.3.location.range.start.line, a.3.location.range.start.character).cmp(&(
+                    b.3.location.range.start.line,
+                    b.3.location.range.start.character,
+                ))
+            })
+    });
+    items
+        .into_iter()
+        .take(WORKSPACE_SYMBOL_LIMIT)
+        .map(|(_, _, _, info)| info)
+        .collect()
 }
 
 fn span_to_range(span: &crate::parser::Span) -> Range {
@@ -3875,6 +3952,29 @@ fn collect_identity_declaration_spans(
     identity: &str,
     target_module: Option<&str>,
 ) -> Vec<(String, Span)> {
+    collect_identity_declaration_spans_with_modded(
+        index,
+        doc,
+        doc_uri,
+        identity,
+        target_module,
+        false,
+    )
+}
+
+/// Same as `collect_identity_declaration_spans`, optionally including
+/// declarations of the same `m:Class:member` from other modules when the
+/// class participates in a `modded class` chain (references use this;
+/// rename keeps the strict module filter to avoid touching duplicate plain
+/// classes).
+fn collect_identity_declaration_spans_with_modded(
+    index: &SymbolIndex,
+    doc: &DocumentData,
+    doc_uri: &str,
+    identity: &str,
+    target_module: Option<&str>,
+    include_modded_chain: bool,
+) -> Vec<(String, Span)> {
     let mut result = Vec::new();
     let module_matches = |uri: &str| -> bool {
         match target_module {
@@ -3913,6 +4013,43 @@ fn collect_identity_declaration_spans(
         }
     } else if let Some(rest) = identity.strip_prefix("m:") {
         if let Some((class_name, member)) = rest.split_once(':') {
+            let modded_in =
+                |uri: &str| -> bool { index.class_decl_is_modded_in(class_name, uri) };
+            let plain_in =
+                |uri: &str| -> bool { index.class_decl_is_plain_in(class_name, uri) };
+            let current_modded = include_modded_chain
+                && (modded_in(doc_uri)
+                    || doc.program.as_ref().is_some_and(|program| {
+                        program.declarations.iter().any(|decl| {
+                            matches!(
+                                decl,
+                                Declaration::Class(class)
+                                    if class.name == class_name
+                                        && class
+                                            .modifiers
+                                            .iter()
+                                            .any(|m| m == "modded")
+                            )
+                        })
+                    }));
+            // Plain origin declaration is only included for a modded chain
+            // when it belongs to a transitive dependency module of the
+            // document's module (or the document file itself). Unrelated
+            // duplicate plain classes stay excluded.
+            let plain_origin_allowed = |uri: &str| -> bool {
+                if !current_modded || !plain_in(uri) {
+                    return false;
+                }
+                if uri == doc_uri {
+                    return true;
+                }
+                match (target_module, index.module_for_uri(uri)) {
+                    (Some(doc_module), Some(occ_module)) => {
+                        index.is_transitive_dependency_of(doc_module, occ_module)
+                    }
+                    _ => false,
+                }
+            };
             let mut candidates: Vec<String> = vec![member.to_string()];
             candidates.push(format!("{}.{}", class_name, member));
             for candidate in candidates {
@@ -3922,7 +4059,10 @@ fn collect_identity_declaration_spans(
                             occ.symbol.kind,
                             SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
                         )
-                        && module_matches(&occ.uri)
+                        && (module_matches(&occ.uri)
+                            || (include_modded_chain
+                                && (modded_in(&occ.uri)
+                                    || plain_origin_allowed(&occ.uri))))
                     {
                         let span = index
                             .name_span_for_symbol(&occ.uri, &occ.symbol)
@@ -5079,12 +5219,13 @@ impl LanguageServer for Backend {
                     .as_ref()
                     .and_then(|ws| ws.module_key_for(&path))
             });
-            for (decl_uri, span) in collect_identity_declaration_spans(
+            for (decl_uri, span) in collect_identity_declaration_spans_with_modded(
                 index,
                 &doc,
                 &uri_str,
                 &identity,
                 target_module.as_deref(),
+                true,
             ) {
                 if let Ok(url) = Url::parse(&decl_uri) {
                     locations.push(Location {
@@ -5118,81 +5259,11 @@ impl LanguageServer for Backend {
         params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
         let _log = self.request_log("workspace_symbol", String::new());
-        let query = params.query.trim().to_lowercase();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let mut seen: HashSet<(String, usize, usize, String)> = HashSet::new();
-        let mut items: Vec<(u8, String, String, SymbolInformation)> = Vec::new();
-        for (name, occs) in &index.by_name {
-            let lower = name.to_lowercase();
-            if !query.is_empty() && !lower.contains(&query) {
-                continue;
-            }
-            let rank = if query.is_empty() {
-                2u8
-            } else if lower == query {
-                0
-            } else if lower.starts_with(&query) {
-                1
-            } else {
-                2
-            };
-            for occ in occs {
-                let sym = &occ.symbol;
-                if matches!(sym.kind, SymbolKind::Parameter) {
-                    continue;
-                }
-                // Enum variants are indexed both as `Enum.Variant` and as the
-                // C++-style global `EnumVariant`; keep only the dotted form.
-                if sym.kind == SymbolKind::EnumVariant && sym.parent.is_none() {
-                    continue;
-                }
-                if !seen.insert((
-                    occ.uri.clone(),
-                    sym.span.start.offset,
-                    sym.span.end.offset,
-                    name.clone(),
-                )) {
-                    continue;
-                }
-                let Ok(url) = Url::parse(&occ.uri) else {
-                    continue;
-                };
-                #[allow(deprecated)]
-                let info = SymbolInformation {
-                    name: sym.name.clone(),
-                    kind: semantic_kind_to_lsp(&sym.kind),
-                    tags: None,
-                    deprecated: None,
-                    location: Location {
-                        uri: url,
-                        range: span_to_range(&sym.span),
-                    },
-                    container_name: sym.parent.clone(),
-                };
-                items.push((rank, lower.clone(), sym.name.clone(), info));
-            }
-        }
-        items.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.location.uri.as_str().cmp(b.3.location.uri.as_str()))
-                .then_with(|| {
-                    (a.3.location.range.start.line, a.3.location.range.start.character).cmp(&(
-                        b.3.location.range.start.line,
-                        b.3.location.range.start.character,
-                    ))
-                })
-        });
-        let out: Vec<SymbolInformation> = items
-            .into_iter()
-            .take(WORKSPACE_SYMBOL_LIMIT)
-            .map(|(_, _, _, info)| info)
-            .collect();
-        Ok(Some(out))
+        Ok(Some(workspace_symbols(index, &params.query)))
     }
 
     async fn goto_implementation(
@@ -6791,5 +6862,265 @@ class Test {
         assert_eq!(value, "ModStyle");
         // Cursor on the key, not the value.
         assert!(layout_attribute_value_at(text, Position::new(2, 3)).is_none());
+    }
+
+    #[test]
+    fn test_document_symbols_use_name_ranges() {
+        let code = "class Foo\n{\n    int m_Value;\n    bool DoWork(int x)\n    {\n        return true;\n    }\n}\n\nenum Mode\n{\n    Alpha,\n    Beta = 2\n}\n\nvoid GlobalFunc()\n{\n}\n";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+
+        let symbols = document_symbols_from_program(&program);
+
+        let foo = symbols.iter().find(|s| s.name == "Foo").unwrap();
+        assert_eq!(foo.range.start, Position::new(0, 0));
+        assert_eq!(foo.selection_range.start, position_of(code, "Foo"));
+        let foo_children = foo.children.as_ref().unwrap();
+
+        let field = foo_children
+            .iter()
+            .find(|s| s.name == "m_Value")
+            .unwrap();
+        assert_eq!(field.range.start, Position::new(2, 4));
+        assert_eq!(field.selection_range.start, position_of(code, "m_Value"));
+
+        let method = foo_children
+            .iter()
+            .find(|s| s.name == "DoWork")
+            .unwrap();
+        assert_eq!(method.range.start, Position::new(3, 4));
+        assert_eq!(method.selection_range.start, position_of(code, "DoWork"));
+
+        let mode = symbols.iter().find(|s| s.name == "Mode").unwrap();
+        assert_eq!(mode.range.start, Position::new(9, 0));
+        assert_eq!(mode.selection_range.start, position_of(code, "Mode"));
+        let variants = mode.children.as_ref().unwrap();
+        let alpha = variants.iter().find(|s| s.name == "Alpha").unwrap();
+        assert_eq!(alpha.range.start, Position::new(11, 4));
+        assert_eq!(alpha.selection_range.start, position_of(code, "Alpha"));
+        let beta = variants.iter().find(|s| s.name == "Beta").unwrap();
+        assert_eq!(beta.selection_range.start, position_of(code, "Beta"));
+
+        let function = symbols
+            .iter()
+            .find(|s| s.name == "GlobalFunc")
+            .unwrap();
+        assert_eq!(function.range.start, Position::new(15, 0));
+        assert_eq!(
+            function.selection_range.start,
+            position_of(code, "GlobalFunc")
+        );
+    }
+
+    #[test]
+    fn test_workspace_symbols_use_name_ranges() {
+        let code = "class Foo\n{\n    int m_Value;\n    bool DoWork(int x) { return true; }\n}\n";
+        let mut index = SymbolIndex::default();
+        index.index_text("file:///test.c", code, &HashSet::new());
+
+        let foo = workspace_symbols(&index, "Foo");
+        let foo = foo.iter().find(|s| s.name == "Foo").unwrap();
+        assert_eq!(foo.location.range.start, position_of(code, "Foo"));
+
+        let field = workspace_symbols(&index, "m_Value");
+        let field = field.iter().find(|s| s.name == "m_Value").unwrap();
+        assert_eq!(
+            field.location.range.start,
+            position_of(code, "m_Value")
+        );
+
+        let method = workspace_symbols(&index, "DoWork");
+        let method = method.iter().find(|s| s.name == "DoWork").unwrap();
+        assert_eq!(method.location.range.start, position_of(code, "DoWork"));
+    }
+
+    #[test]
+    fn test_workspace_symbols_fallback_without_name_span() {
+        use crate::parser::Position as ParserPosition;
+
+        let span = Span::new(
+            ParserPosition::new(4, 7, 0),
+            ParserPosition::new(4, 14, 7),
+        );
+        let symbol = Symbol {
+            name: "DepOnly".to_string(),
+            kind: SymbolKind::Function,
+            type_ref: None,
+            span: span.clone(),
+            scope: 0,
+            modifiers: Vec::new(),
+            parent: None,
+            value: None,
+            signature: None,
+            parameters: Vec::new(),
+        };
+        let mut index = SymbolIndex::default();
+        index.by_name.insert(
+            "DepOnly".to_string(),
+            vec![IndexedSymbol {
+                uri: "file:///dep.c".to_string(),
+                symbol,
+            }],
+        );
+
+        let out = workspace_symbols(&index, "DepOnly");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].location.range.start, Position::new(3, 6));
+        assert_eq!(out[0].location.range.end, Position::new(3, 13));
+    }
+
+    #[test]
+    fn test_identity_declaration_spans_include_modded_origin_for_references() {
+        let base_uri = "file:///modA/4_World/X.c";
+        let mod_uri = "file:///modB/4_World/X.c";
+        let base_code = "class X\n{\n    static bool Check(int a) { return true; }\n}\n";
+        let mod_code = "modded class X\n{\n    override static bool Check(int a)\n    {\n        return super.Check(a);\n    }\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            base_uri,
+            base_code,
+            &empty,
+            true,
+            Some("modA".to_string()),
+        );
+        index.index_text_with_options(
+            mod_uri,
+            mod_code,
+            &empty,
+            true,
+            Some("modB".to_string()),
+        );
+        let mut deps: HashMap<String, HashSet<String>> = HashMap::new();
+        deps.insert(
+            "modB".to_string(),
+            ["modA".to_string()].into_iter().collect(),
+        );
+        index.set_module_dependencies_for_test(deps);
+        index.resolve_identities();
+        let mut lexer = Lexer::new(mod_code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let doc = DocumentData {
+            text: mod_code.to_string(),
+            program: Some(program),
+            symbol_table: None,
+            diagnostics: Vec::new(),
+            generation: 0,
+            widget_refs: Vec::new(),
+        };
+
+        // Rename keeps the strict module filter (duplicate plain classes).
+        let strict = collect_identity_declaration_spans(
+            &index,
+            &doc,
+            mod_uri,
+            "m:X:Check",
+            Some("modB"),
+        );
+        assert!(strict.iter().any(|(uri, _)| uri == mod_uri), "{:?}", strict);
+        assert!(
+            !strict.iter().any(|(uri, _)| uri == base_uri),
+            "{:?}",
+            strict
+        );
+
+        // References include the base declaration across the modded chain.
+        let widened = collect_identity_declaration_spans_with_modded(
+            &index,
+            &doc,
+            mod_uri,
+            "m:X:Check",
+            Some("modB"),
+            true,
+        );
+        assert!(
+            widened.iter().any(|(uri, _)| uri == base_uri),
+            "{:?}",
+            widened
+        );
+        assert!(
+            widened.iter().any(|(uri, _)| uri == mod_uri),
+            "{:?}",
+            widened
+        );
+    }
+
+    #[test]
+    fn test_modded_chain_references_exclude_unrelated_plain_duplicate() {
+        let base_uri = "file:///modA/4_World/X.c";
+        let mod_uri = "file:///modB/4_World/X.c";
+        let dup_uri = "file:///modC/4_World/X.c";
+        let code = "class X\n{\n    static bool Check(int a) { return true; }\n}\n";
+        let mod_code = "modded class X\n{\n    override static bool Check(int a)\n    {\n        return super.Check(a);\n    }\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            base_uri,
+            code,
+            &empty,
+            true,
+            Some("modA".to_string()),
+        );
+        index.index_text_with_options(
+            mod_uri,
+            mod_code,
+            &empty,
+            true,
+            Some("modB".to_string()),
+        );
+        index.index_text_with_options(
+            dup_uri,
+            code,
+            &empty,
+            true,
+            Some("modC".to_string()),
+        );
+        let mut deps: HashMap<String, HashSet<String>> = HashMap::new();
+        deps.insert(
+            "modB".to_string(),
+            ["modA".to_string()].into_iter().collect(),
+        );
+        index.set_module_dependencies_for_test(deps);
+        index.resolve_identities();
+        let mut lexer = Lexer::new(mod_code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let doc = DocumentData {
+            text: mod_code.to_string(),
+            program: Some(program),
+            symbol_table: None,
+            diagnostics: Vec::new(),
+            generation: 0,
+            widget_refs: Vec::new(),
+        };
+
+        let widened = collect_identity_declaration_spans_with_modded(
+            &index,
+            &doc,
+            mod_uri,
+            "m:X:Check",
+            Some("modB"),
+            true,
+        );
+        assert!(
+            widened.iter().any(|(uri, _)| uri == base_uri),
+            "dependency origin declaration must be included: {:?}",
+            widened
+        );
+        assert!(
+            widened.iter().any(|(uri, _)| uri == mod_uri),
+            "modded declaration must be included: {:?}",
+            widened
+        );
+        assert!(
+            !widened.iter().any(|(uri, _)| uri == dup_uri),
+            "unrelated plain duplicate must be excluded: {:?}",
+            widened
+        );
     }
 }

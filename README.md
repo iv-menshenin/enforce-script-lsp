@@ -260,6 +260,20 @@ python3 tools/lsp_query.py --root examples/tutorial-mod hover \
   examples/tutorial-mod/tutorial_mod/Scripts/4_World/TutorialMod.c 76 12
 ```
 
+Additional CLI modes for scripted investigations:
+
+- `--json` — one JSON object (`cmd`/`ok`/`result`, plus optional `resolved`/`hint`/
+  `enclosing`) instead of human text;
+- `--batch-jsonl` — JSONL requests from stdin executed in one LSP session with one JSON
+  response per line (`profile`/`enclosing` can be set per request);
+- `--files` / `--count` — group `references`/`implementation` locations per file or print
+  only the total; `--enclosing` — append `[Class.Method]` enclosing context to each
+  location (`references`/`implementation`);
+- `--follow-declaration` — auto-jump from a declaration signature position to the symbol
+  name; `references` prints a `resolved:` summary of the symbol at the query position.
+- `document-symbols`/`symbols` print name positions, so their `file:line:col` output can be
+  passed directly to `hover`/`references`/`implementation`.
+
 See [TUTORIAL.md](TUTORIAL.md) for commands and expected results on the bundled
 `examples/tutorial-mod` fixture.
 

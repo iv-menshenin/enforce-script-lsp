@@ -44,6 +44,7 @@ from urllib.parse import unquote, urlparse
 
 BIN = os.environ.get("ENF_LSP_BIN", "/opt/enf-lsp/enforce-script-lsp")
 VERBOSE = False
+EOF = object()
 
 
 def log_verbose(message):
@@ -331,7 +332,7 @@ def start():
                     q.put(json.loads(body))
                 except (ValueError, TypeError):
                     pass
-        q.put(None)
+        q.put(EOF)
 
     threading.Thread(target=reader, daemon=True).start()
     return p, q
@@ -345,9 +346,14 @@ def send(p, obj):
 
 def next_msg(q, timeout):
     try:
-        return q.get(timeout=timeout)
+        m = q.get(timeout=timeout)
     except queue.Empty:
         return None
+    if m is EOF:
+        # Keep the EOF marker sticky so every subsequent wait fails fast.
+        q.put(EOF)
+        return EOF
+    return m
 
 
 def initialize_session(
@@ -381,85 +387,38 @@ def initialize_session(
     }
     if VERBOSE:
         log_verbose(f"initialize options: {json.dumps(initialization_options, ensure_ascii=False)}")
-    send(
-        p,
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "rootUri": root.as_uri(),
-                "capabilities": {},
-                "initializationOptions": initialization_options,
+    try:
+        # id 1 is reserved for the initialize handshake; LspSession assigns
+        # subsequent request ids starting at 2.
+        send(
+            p,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "rootUri": root.as_uri(),
+                    "capabilities": {},
+                    "initializationOptions": initialization_options,
+                },
             },
-        },
-    )
+        )
+    except (BrokenPipeError, OSError):
+        return "server exited during initialize"
     # Initialize response.
-    next_msg(q, 10.0)
-    send(p, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    resp = next_msg(q, 10.0)
+    if resp is EOF:
+        return "server exited during initialize"
+    try:
+        send(p, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    except (BrokenPipeError, OSError):
+        return "server exited during initialize"
     # Wait for the (async) index build to finish, so analysis/requests run with
     # the cross-file index and don't emit false "undefined" diagnostics.
-    wait_index(q)
-
-
-def open_file(
-    p,
-    q,
-    root,
-    path,
-    deps,
-    defines,
-    profile,
-    server_defines,
-    client_defines,
-    lint_config=None,
-    index_dependency_usages=False,
-    cache_enabled=True,
-    diagnose_dependency_roots=False,
-    non_moddable_classes=None,
-    unknown_type_severity="warning",
-):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
-    uri = Path(path).resolve().as_uri()
-    if VERBOSE:
-        data = Path(path).read_bytes()
-        log_verbose(
-            f"open file={path} uri={uri} bytes={len(data)} "
-            f"sha256={hashlib.sha256(data).hexdigest()}"
-        )
-    initialize_session(
-        p,
-        q,
-        root,
-        deps,
-        defines,
-        profile,
-        server_defines,
-        client_defines,
-        lint_config,
-        index_dependency_usages,
-        cache_enabled,
-        diagnose_dependency_roots,
-        non_moddable_classes,
-        unknown_type_severity,
-    )
-    send(
-        p,
-        {
-            "jsonrpc": "2.0",
-            "method": "textDocument/didOpen",
-            "params": {
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": "enforcescript",
-                    "version": 1,
-                    "text": text,
-                }
-            },
-        },
-    )
-    return uri
+    status = wait_index(q)
+    if status == "exited":
+        return "server exited during indexing"
+    return None
 
 
 def wait_index(q, timeout=90.0):
@@ -470,6 +429,10 @@ def wait_index(q, timeout=90.0):
         m = next_msg(q, 1.0)
         if m is None:
             continue
+        if m is EOF:
+            if VERBOSE:
+                log_verbose("server exited while waiting for index")
+            return "exited"
         if (
             m.get("method") == "window/logMessage"
             and "indexed symbols" in m["params"]["message"]
@@ -479,73 +442,10 @@ def wait_index(q, timeout=90.0):
                     f"index ready in {(time.time() - started) * 1000:.1f} ms: "
                     f"{m['params']['message']}"
                 )
-            return True
+            return "ready"
     if VERBOSE:
         log_verbose(f"index NOT ready after {timeout}s (wait_index timeout)")
-    return False
-
-
-def request_raw(p, q, msg_id, method, params, timeout=60.0):
-    if VERBOSE:
-        log_verbose(f"request id={msg_id} method={method} params={json.dumps(params, ensure_ascii=False)}")
-    started = time.time()
-    send(p, {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
-    deadline = started + timeout
-    while time.time() < deadline:
-        m = next_msg(q, 1.0)
-        if m is None:
-            # No message within 1s — the server may still be busy (e.g. building
-            # the index synchronously in `initialized`). Keep waiting until the
-            # deadline instead of giving up on the first quiet second.
-            continue
-        if m.get("id") == msg_id:
-            if VERBOSE:
-                elapsed_ms = (time.time() - started) * 1000.0
-                result = m.get("result")
-                err = m.get("error")
-                log_verbose(
-                    f"response id={msg_id} method={method} ms={elapsed_ms:.1f} "
-                    f"error={json.dumps(err, ensure_ascii=False) if err else 'null'} "
-                    f"result={json.dumps(result, ensure_ascii=False)[:2000]}"
-                )
-            return m
-    if VERBOSE:
-        log_verbose(f"request timeout id={msg_id} method={method} after {timeout}s")
-    return None
-
-
-def request(p, q, msg_id, method, params, timeout=60.0):
-    m = request_raw(p, q, msg_id, method, params, timeout)
-    if not m:
-        return None
-    return m.get("result")
-
-
-def wait_diagnostics(q, timeout=60.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        m = next_msg(q, 1.0)
-        if m is None:
-            # No message within 1s — the server may still be building the index.
-            # Keep waiting until the deadline.
-            continue
-        if m.get("method") == "textDocument/publishDiagnostics":
-            return m["params"]["diagnostics"]
-    return []
-
-
-def cmd_diagnostics(q):
-    diags = wait_diagnostics(q)
-    errors = warnings = 0
-    for d in sorted(diags, key=lambda d: d["range"]["start"]["line"]):
-        line = d["range"]["start"]["line"] + 1
-        sev = d.get("severity")
-        if sev == 1:
-            errors += 1
-        elif sev == 2:
-            warnings += 1
-        print(f"{SEVERITY.get(sev, '?'):5} {line:>5}: {d['message']}")
-    print(f"--- {errors} errors, {warnings} warnings, {len(diags)} total ---")
+    return "timeout"
 
 
 # Unicode-aware identifier tokens, consistent with `is_identifier_char` below
@@ -617,48 +517,6 @@ def print_miss_hint(uri, line, col, kind):
         print(hint)
 
 
-def cmd_goto(p, q, uri, line, col):
-    pos = {"line": line - 1, "character": col - 1}
-    res = request(p, q, 2, "textDocument/definition",
-                  {"textDocument": {"uri": uri}, "position": pos})
-    if res and res.get("uri"):
-        r = res["range"]["start"]
-        print(f"{res['uri']}:{r['line'] + 1}:{r['character'] + 1}")
-    else:
-        print("(no definition found)")
-        print_miss_hint(uri, line, col, "definition")
-
-
-def cmd_hover(p, q, uri, line, col):
-    pos = {"line": line - 1, "character": col - 1}
-    res = request(p, q, 3, "textDocument/hover",
-                  {"textDocument": {"uri": uri}, "position": pos})
-    if res and "contents" in res:
-        c = res["contents"]
-        if isinstance(c, dict):
-            print(c.get("value", str(c)))
-        else:
-            print(c)
-    else:
-        print("(no hover info)")
-        print_miss_hint(uri, line, col, "hover")
-
-
-def cmd_references(p, q, uri, line, col):
-    pos = {"line": line - 1, "character": col - 1}
-    res = request(p, q, 4, "textDocument/references",
-                  {"textDocument": {"uri": uri}, "position": pos,
-                   "context": {"includeDeclaration": True}})
-    if res:
-        for loc in res:
-            r = loc["range"]["start"]
-            print(f"{loc['uri']}:{r['line'] + 1}:{r['character'] + 1}")
-        print(f"--- {len(res)} references ---")
-    else:
-        print("(no references found)")
-        print_miss_hint(uri, line, col, "references")
-
-
 def locations_from_result(res):
     if not res:
         return []
@@ -677,33 +535,6 @@ def locations_from_result(res):
     return []
 
 
-def print_locations(res, empty_msg, uri=None, line=None, col=None, kind=""):
-    locs = locations_from_result(res)
-    if not locs:
-        print(empty_msg)
-        if uri is not None and line is not None and col is not None:
-            print_miss_hint(uri, line, col, kind)
-        return
-    for loc in locs:
-        r = loc["range"]["start"]
-        print(f"{loc['uri']}:{r['line'] + 1}:{r['character'] + 1}")
-    print(f"--- {len(locs)} locations ---")
-
-
-def cmd_implementation(p, q, uri, line, col):
-    pos = {"line": line - 1, "character": col - 1}
-    res = request(p, q, 2, "textDocument/implementation",
-                  {"textDocument": {"uri": uri}, "position": pos})
-    print_locations(res, "(no implementations found)", uri, line, col, "implementation")
-
-
-def cmd_type_definition(p, q, uri, line, col):
-    pos = {"line": line - 1, "character": col - 1}
-    res = request(p, q, 3, "textDocument/typeDefinition",
-                  {"textDocument": {"uri": uri}, "position": pos})
-    print_locations(res, "(no type definition found)", uri, line, col, "type definition")
-
-
 def _print_document_symbol(sym, depth):
     name = sym.get("name", "")
     kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind")))
@@ -717,38 +548,6 @@ def _print_document_symbol(sym, depth):
     print(f"{'  ' * depth}{kind} {name}{container_part}{where}")
     for child in sym.get("children") or []:
         _print_document_symbol(child, depth + 1)
-
-
-def cmd_document_symbols(p, q, uri):
-    res = request(p, q, 4, "textDocument/documentSymbol",
-                  {"textDocument": {"uri": uri}})
-    if not res:
-        print("(no symbols found)")
-        return
-    for sym in res:
-        _print_document_symbol(sym, 0)
-
-
-def cmd_symbols(p, q, query, limit=None):
-    res = request(p, q, 2, "workspace/symbol", {"query": query}, timeout=120.0)
-    if not res:
-        print("(no symbols found)")
-        return
-    if limit is not None and limit >= 0:
-        res = res[:limit]
-    for sym in res:
-        name = sym.get("name", "")
-        kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind")))
-        loc = sym.get("location") or {}
-        uri = loc.get("uri", "")
-        rng = loc.get("range") or {}
-        start = rng.get("start") or {}
-        line = start.get("line", -1) + 1
-        col = start.get("character", -1) + 1
-        container = sym.get("containerName")
-        container_part = f" ({container})" if container else ""
-        print(f"{kind:10} {name}{container_part}  {uri}:{line}:{col}")
-    print(f"--- {len(res)} symbols ---")
 
 
 def uri_to_path(uri):
@@ -818,144 +617,1280 @@ def apply_workspace_edits(changes):
     return applied
 
 
-def cmd_rename(p, q, uri, line, col, new_name, apply=False):
-    pos = {"line": line - 1, "character": col - 1}
-    raw = request_raw(
-        p,
-        q,
-        4,
-        "textDocument/rename",
-        {
-            "textDocument": {"uri": uri},
-            "position": pos,
-            "newName": new_name,
-        },
-    )
-    if not raw:
-        print("(no rename edits)")
-        print_miss_hint(uri, line, col, "rename")
-        return
-    if raw.get("error"):
-        err = raw["error"]
-        message = err.get("message", err) if isinstance(err, dict) else err
-        print(f"rename error: {message}")
-        if "No renameable symbol" in str(message):
-            print_miss_hint(uri, line, col, "rename")
-        return
-    res = raw.get("result")
-    if not res:
-        print("(no rename edits)")
-        print_miss_hint(uri, line, col, "rename")
-        return
-    changes = res.get("changes") or {}
-    if res.get("documentChanges"):
-        for change in res["documentChanges"]:
-            edit_doc = change.get("textDocument") or {}
-            uri_key = edit_doc.get("uri")
-            if uri_key:
-                changes.setdefault(uri_key, []).extend(change.get("edits") or [])
-    total = 0
-    for uri_key, edits in sorted(changes.items()):
-        for edit in edits:
-            s = edit["range"]["start"]
-            e = edit["range"]["end"]
-            total += 1
-            print(
-                f"{uri_key}:{s['line'] + 1}:{s['character'] + 1}-"
-                f"{e['line'] + 1}:{e['character'] + 1} -> {edit.get('newText', '')}"
+COMMAND_ALIASES = {
+    "outline": "document-symbols",
+    "typedefinition": "type-definition",
+    "type_definition": "type-definition",
+}
+COMMANDS = {
+    "diagnostics",
+    "goto",
+    "hover",
+    "references",
+    "implementation",
+    "type-definition",
+    "document-symbols",
+    "symbols",
+    "rename",
+    "completion",
+    "inlay-hints",
+    "code-action",
+}
+HINT_COMMANDS = {
+    "goto",
+    "hover",
+    "references",
+    "implementation",
+    "type-definition",
+}
+POSITION_COMMANDS = {
+    "goto",
+    "hover",
+    "references",
+    "implementation",
+    "type-definition",
+    "rename",
+    "completion",
+}
+
+
+def canonical_cmd(cmd):
+    return COMMAND_ALIASES.get(cmd, cmd)
+
+
+class CommandError(Exception):
+    def __init__(self, message, kind="command"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def rpc_error_message(err):
+    if isinstance(err, dict):
+        return str(err.get("message", err))
+    return str(err)
+
+
+class LspSession:
+    """One LSP process/index/opened-files session shared by all requests."""
+
+    def __init__(
+        self,
+        root,
+        deps,
+        defines,
+        profile,
+        server_defines,
+        client_defines,
+        lint_config=None,
+        index_dependency_usages=False,
+        cache_enabled=True,
+        diagnose_dependency_roots=False,
+        non_moddable_classes=None,
+        unknown_type_severity="warning",
+    ):
+        self.root = root
+        self.deps = deps
+        self.defines = defines
+        self.profile = profile
+        self.server_defines = server_defines
+        self.client_defines = client_defines
+        self.lint_config = lint_config or {}
+        self.index_dependency_usages = index_dependency_usages
+        self.cache_enabled = cache_enabled
+        self.diagnose_dependency_roots = diagnose_dependency_roots
+        self.non_moddable_classes = list(non_moddable_classes or [])
+        self.unknown_type_severity = unknown_type_severity
+        self.p = None
+        self.q = None
+        self.initialized = False
+        self.next_id = 1
+        self.opened = set()
+        self.texts = {}
+        self.diagnostics = {}
+        self.doc_symbols_cache = {}
+        self.eof = False
+        self.exit_error = None
+
+    def _mark_exited(self, phase, exc=None):
+        self.eof = True
+        code = None
+        if self.p is not None:
+            try:
+                code = self.p.poll()
+            except Exception:
+                code = None
+        message = "server exited"
+        if code is not None:
+            message += f" (code {code})"
+        message += f" during {phase}"
+        if exc is not None and str(exc):
+            message += f": {exc}"
+        self.exit_error = message
+
+    def _check_alive(self, phase):
+        if self.eof:
+            raise CommandError(
+                self.exit_error or f"server exited during {phase}",
+                kind="server_exited",
             )
-    if apply:
-        applied = apply_workspace_edits(changes)
-        print(f"--- {total} edits, applied {applied} ---")
-    else:
-        print(f"--- {total} edits (dry-run; pass --apply to write) ---")
+        if self.p is not None and self.p.poll() is not None:
+            self._mark_exited(phase)
+            raise CommandError(self.exit_error, kind="server_exited")
 
+    def ensure_started(self):
+        if self.p is None:
+            self.p, self.q = start()
 
-def cmd_completion(p, q, uri, line, col):
-    pos = {"line": line - 1, "character": col - 1}
-    res = request(
-        p,
-        q,
-        2,
-        "textDocument/completion",
-        {"textDocument": {"uri": uri}, "position": pos},
-    )
-    items = res.get("items") if isinstance(res, dict) else res
-    if not items:
-        print("(no completions)")
-        return
-    for item in items:
-        label = item.get("label", "")
-        detail = item.get("detail")
-        suffix = f"  {detail}" if detail else ""
-        print(f"{label}{suffix}")
-    print(f"--- {len(items)} completions ---")
+    def ensure_initialized(self):
+        if self.initialized:
+            return
+        if self.eof:
+            raise CommandError(
+                self.exit_error or "server exited during initialize",
+                kind="server_exited",
+            )
+        self.ensure_started()
+        try:
+            err = initialize_session(
+                self.p,
+                self.q,
+                self.root,
+                self.deps,
+                self.defines,
+                self.profile,
+                self.server_defines,
+                self.client_defines,
+                self.lint_config,
+                index_dependency_usages=self.index_dependency_usages,
+                cache_enabled=self.cache_enabled,
+                diagnose_dependency_roots=self.diagnose_dependency_roots,
+                non_moddable_classes=self.non_moddable_classes,
+                unknown_type_severity=self.unknown_type_severity,
+            )
+        except (BrokenPipeError, OSError) as exc:
+            self._mark_exited("initialize", exc)
+            raise CommandError(self.exit_error, kind="server_exited")
+        if err is not None:
+            kind = "server_exited" if "exited" in err else "initialize"
+            if "exited" in err:
+                self.eof = True
+                self.exit_error = err
+            raise CommandError(err, kind=kind)
+        self.initialized = True
+        self.next_id = 2
 
+    def close(self):
+        p = self.p
+        if p is None:
+            return
+        try:
+            if p.poll() is None:
+                p.terminate()
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                try:
+                    p.wait(timeout=5.0)
+                except Exception:
+                    pass
+        except Exception:
+            try:
+                p.kill()
+                p.wait(timeout=2.0)
+            except Exception:
+                pass
+        self.p = None
+        self.q = None
 
-def cmd_inlay_hints(p, q, uri):
-    res = request(
-        p,
-        q,
-        2,
-        "textDocument/inlayHint",
-        {
-            "textDocument": {"uri": uri},
-            "range": {
-                "start": {"line": 0, "character": 0},
-                "end": {"line": 100000, "character": 0},
+    def _new_id(self):
+        msg_id = self.next_id
+        self.next_id += 1
+        return msg_id
+
+    def _handle_message(self, m):
+        if not isinstance(m, dict):
+            return
+        if m.get("method") == "textDocument/publishDiagnostics":
+            params = m.get("params") or {}
+            uri = params.get("uri")
+            if isinstance(uri, str):
+                self.diagnostics[uri] = params.get("diagnostics") or []
+
+    def request_raw(self, method, params, timeout=60.0):
+        self.ensure_initialized()
+        self._check_alive(f"request {method}")
+        msg_id = self._new_id()
+        if VERBOSE:
+            log_verbose(
+                f"request id={msg_id} method={method} "
+                f"params={json.dumps(params, ensure_ascii=False)}"
+            )
+        started = time.time()
+        try:
+            send(
+                self.p,
+                {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params},
+            )
+        except (BrokenPipeError, OSError) as exc:
+            self._mark_exited(f"request {method}", exc)
+            raise CommandError(self.exit_error, kind="server_exited")
+        deadline = started + timeout
+        while time.time() < deadline:
+            m = next_msg(self.q, 1.0)
+            if m is None:
+                continue
+            if m is EOF:
+                self._mark_exited(f"request {method}")
+                raise CommandError(self.exit_error, kind="server_exited")
+            if m.get("id") == msg_id and "method" not in m:
+                if VERBOSE:
+                    elapsed_ms = (time.time() - started) * 1000.0
+                    result = m.get("result")
+                    err = m.get("error")
+                    log_verbose(
+                        f"response id={msg_id} method={method} ms={elapsed_ms:.1f} "
+                        f"error={json.dumps(err, ensure_ascii=False) if err else 'null'} "
+                        f"result={json.dumps(result, ensure_ascii=False)[:2000]}"
+                    )
+                return m
+            self._handle_message(m)
+        if VERBOSE:
+            log_verbose(f"request timeout id={msg_id} method={method} after {timeout}s")
+        return None
+
+    def request_result(self, method, params, timeout=60.0):
+        raw = self.request_raw(method, params, timeout)
+        if raw is None:
+            return None, f"timeout after {int(timeout)}s", "timeout"
+        if raw.get("error") is not None:
+            return None, rpc_error_message(raw.get("error")), "rpc"
+        return raw.get("result"), None, None
+
+    def set_profile(self, profile):
+        if profile not in ("client", "server"):
+            return f"invalid profile '{profile}'"
+        if profile == self.profile:
+            return None
+        res, err, _kind = self.request_result(
+            "workspace/executeCommand",
+            {
+                "command": "enforceScriptLsp.setDefinesProfile",
+                "arguments": [profile],
             },
-        },
+            timeout=120.0,
+        )
+        if err is not None:
+            return err
+        if res is False:
+            return f"profile switch failed: '{profile}'"
+        self.profile = profile
+        self.doc_symbols_cache.clear()
+        return None
+
+    def open_file(self, path):
+        self.ensure_initialized()
+        self._check_alive("open file")
+        path = Path(path).resolve()
+        uri = path.as_uri()
+        if uri in self.opened:
+            return uri
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as exc:
+            raise CommandError(f"cannot read file {path}: {exc}")
+        if VERBOSE:
+            data = text.encode("utf-8")
+            log_verbose(
+                f"open file={path} uri={uri} bytes={len(data)} "
+                f"sha256={hashlib.sha256(data).hexdigest()}"
+            )
+        try:
+            send(
+                self.p,
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": "enforcescript",
+                            "version": 1,
+                            "text": text,
+                        }
+                    },
+                },
+            )
+        except (BrokenPipeError, OSError) as exc:
+            self._mark_exited("open file", exc)
+            raise CommandError(self.exit_error, kind="server_exited")
+        self.opened.add(uri)
+        self.texts[uri] = text
+        self.diagnostics.pop(uri, None)
+        return uri
+
+    def wait_diagnostics(self, uri, timeout=60.0):
+        self._check_alive("waiting for diagnostics")
+        if uri in self.diagnostics:
+            return self.diagnostics[uri]
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            m = next_msg(self.q, 1.0)
+            if m is None:
+                continue
+            if m is EOF:
+                self._mark_exited("waiting for diagnostics")
+                raise CommandError(self.exit_error, kind="server_exited")
+            self._handle_message(m)
+            if m.get("method") == "textDocument/publishDiagnostics" and uri in self.diagnostics:
+                return self.diagnostics[uri]
+        return None
+
+    def request_document_symbols(self, uri, timeout=60.0):
+        if uri in self.doc_symbols_cache:
+            return self.doc_symbols_cache[uri], None, None
+        res, err, kind = self.request_result(
+            "textDocument/documentSymbol",
+            {"textDocument": {"uri": uri}},
+            timeout,
+        )
+        if err is None:
+            self.doc_symbols_cache[uri] = res
+        return res, err, kind
+
+
+def resolve_query_file(root, file_value):
+    if not isinstance(file_value, str) or not file_value.strip():
+        raise CommandError("missing 'file'")
+    path = Path(file_value).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    path = path.resolve()
+    if not path.is_file():
+        raise CommandError(f"file not found: {path}")
+    return path
+
+
+def lsp_range_contains(rng, line0, col0):
+    if not isinstance(rng, dict):
+        return False
+    start = rng.get("start") or {}
+    end = rng.get("end") or {}
+    sl = start.get("line", 0)
+    sc = start.get("character", 0)
+    el = end.get("line", 0)
+    ec = end.get("character", 0)
+    if sl == el and sc == ec:
+        return line0 == sl and col0 == sc
+    after = line0 > sl or (line0 == sl and col0 >= sc)
+    before = line0 < el or (line0 == el and col0 < ec)
+    return after and before
+
+
+MODIFIER_KEYWORDS = {
+    "static",
+    "override",
+    "modded",
+    "proto",
+    "native",
+    "private",
+    "protected",
+    "public",
+    "const",
+    "ref",
+    "autoptr",
+    "external",
+    "volatile",
+    "owned",
+    "notnull",
+    "obsolete",
+    "event",
+    "local",
+    "sealed",
+    "class",
+    "enum",
+    "typedef",
+    "out",
+    "inout",
+}
+
+
+def word_span_at_position(text, line0, col0):
+    if not isinstance(text, str):
+        return None
+    lines = text.splitlines()
+    if line0 < 0 or line0 >= len(lines):
+        return None
+    line_text = lines[line0]
+    if col0 < 0 or col0 >= len(line_text) or not is_identifier_char(line_text[col0]):
+        return None
+    start = col0
+    while start > 0 and is_identifier_char(line_text[start - 1]):
+        start -= 1
+    end = col0
+    while end + 1 < len(line_text) and is_identifier_char(line_text[end + 1]):
+        end += 1
+    return (line_text[start : end + 1], start, end + 1)
+
+
+def word_at_position(text, line0, col0):
+    span = word_span_at_position(text, line0, col0)
+    return span[0] if span else None
+
+
+def _line_prefix_is_modifiers(line_text, col0, end_col):
+    if end_col <= col0:
+        return False
+    segment = line_text[col0:end_col]
+    if any(ch in ";{}=" for ch in segment):
+        return False
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", segment)
+    return all(tok.lower() in MODIFIER_KEYWORDS for tok in tokens)
+
+
+def find_declaration_signature_symbol(symbols, line0, col0, text=None):
+    if not isinstance(symbols, list):
+        return None
+    flat = []
+
+    def collect(syms):
+        for sym in syms:
+            if not isinstance(sym, dict):
+                continue
+            flat.append(sym)
+            collect(sym.get("children") or [])
+
+    collect(symbols)
+
+    # A position inside any symbol's name (selectionRange) is never a
+    # declaration-signature position.
+    for sym in flat:
+        sel = sym.get("selectionRange")
+        if lsp_range_contains(sel, line0, col0):
+            return None
+
+    # Deepest symbol whose full declaration range contains the position.
+    owner = None
+    owner_depth = -1
+
+    def find_owner(syms, depth):
+        nonlocal owner, owner_depth
+        for sym in syms:
+            if not isinstance(sym, dict):
+                continue
+            rng = sym.get("range")
+            contained = lsp_range_contains(rng, line0, col0)
+            next_depth = depth + 1 if contained else depth
+            if contained and next_depth > owner_depth:
+                owner_depth = next_depth
+                owner = sym
+            find_owner(sym.get("children") or [], next_depth)
+
+    find_owner(symbols, 0)
+
+    if owner is not None:
+        sel = owner.get("selectionRange") or owner.get("range") or {}
+        ss = sel.get("start") or {}
+        sl = ss.get("line", 0)
+        sc = ss.get("character", 0)
+        # Before the name inside the declaration range: type/return type etc.
+        if (line0, col0) < (sl, sc):
+            return owner
+
+    # Modifiers/attributes can lie before range.start (parser spans often start
+    # at the type token). Allow only when the cursor is on a modifier keyword
+    # and the rest of the gap to the declaration start is modifiers/whitespace.
+    if isinstance(text, str):
+        lines = text.splitlines()
+        line_text = lines[line0] if 0 <= line0 < len(lines) else ""
+        word_span = word_span_at_position(text, line0, col0)
+        if word_span is not None and word_span[0].lower() in MODIFIER_KEYWORDS:
+            word_start = word_span[1]
+            candidates = []
+            for sym in flat:
+                sel = sym.get("selectionRange") or sym.get("range") or {}
+                ss = sel.get("start") or {}
+                if ss.get("line", -1) != line0:
+                    continue
+                sel_col = ss.get("character", -1)
+                if sel_col <= col0:
+                    continue
+                rng = sym.get("range") or {}
+                rs = rng.get("start") or {}
+                if rs.get("line", -1) == line0:
+                    range_col = rs.get("character", sel_col)
+                else:
+                    range_col = sel_col
+                if range_col <= col0:
+                    continue
+                if not _line_prefix_is_modifiers(line_text, word_start, range_col):
+                    continue
+                candidates.append((sel_col, sym))
+            if candidates:
+                candidates.sort(key=lambda item: item[0])
+                return candidates[0][1]
+    return None
+
+
+def compute_signature_hint(session, uri, line, col, follow_declaration):
+    symbols, _err, _kind = session.request_document_symbols(uri)
+    text = getattr(session, "texts", {}).get(uri)
+    sym = find_declaration_signature_symbol(symbols, line - 1, col - 1, text)
+    if not sym:
+        return None, None
+    name = sym.get("name", "")
+    kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind"))).lower()
+    sel = sym.get("selectionRange") or {}
+    start = sel.get("start") or {}
+    sel_line0 = start.get("line", 0)
+    sel_col0 = start.get("character", 0)
+    hint = (
+        f"position {line}:{col} is inside declaration signature of "
+        f"'{name}' ({kind}, name at {sel_line0 + 1}:{sel_col0 + 1})"
     )
+    follow_info = None
+    if follow_declaration:
+        follow_info = {
+            "name": name,
+            "line": sel_line0 + 1,
+            "col": sel_col0 + 1,
+        }
+    return hint, follow_info
+
+
+def hover_summary(res):
     if not res:
-        print("(no inlay hints)")
-        return
-    for hint in res:
-        pos = hint.get("position") or {}
-        label = hint.get("label", "")
-        kind = {1: "type", 2: "param"}.get(hint.get("kind"), "hint")
-        print(f"{pos.get('line', 0) + 1}:{pos.get('character', 0) + 1} [{kind}] {label}")
-    print(f"--- {len(res)} inlay hints ---")
+        return None
+    contents = res.get("contents")
+    if contents is None:
+        return None
+    texts = []
+    if isinstance(contents, dict):
+        val = contents.get("value")
+        if isinstance(val, str):
+            texts.append(val)
+    elif isinstance(contents, list):
+        for item in contents:
+            if isinstance(item, dict) and isinstance(item.get("value"), str):
+                texts.append(item["value"])
+            elif isinstance(item, str):
+                texts.append(item)
+    elif isinstance(contents, str):
+        texts.append(contents)
+    for raw_line in "\n".join(texts).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("```"):
+            continue
+        line = line.strip("`").strip()
+        if not line:
+            continue
+        if len(line) > 120:
+            line = line[:117] + "..."
+        return line
+    return None
 
 
-def cmd_code_action(p, q, uri, line):
-    diags = wait_diagnostics(q)
-    line_index = line - 1
-    relevant = [
-        d
-        for d in diags
-        if d["range"]["start"]["line"] <= line_index <= d["range"]["end"]["line"]
-    ]
-    res = request(
-        p,
-        q,
-        2,
-        "textDocument/codeAction",
-        {
-            "textDocument": {"uri": uri},
-            "range": {
-                "start": {"line": line_index, "character": 0},
-                "end": {"line": line_index, "character": 10000},
-            },
-            "context": {"diagnostics": relevant},
-        },
-    )
-    actions = res or []
-    if not actions:
-        print("(no code actions)")
-        return
-    for action in actions:
-        title = action.get("title", "")
-        kind = action.get("kind", "")
-        print(f"{title} [{kind}]")
-        changes = (action.get("edit") or {}).get("changes") or {}
-        for uri_key, edits in changes.items():
-            for edit in edits:
-                rng = edit["range"]
-                print(
-                    f"  {uri_key}:{rng['start']['line'] + 1}:{rng['start']['character'] + 1}"
-                    f" -> {edit.get('newText', '')!r}"
+def workspace_edit_changes(res):
+    if not isinstance(res, dict):
+        return {}
+    changes = {}
+    for uri_key, edits in (res.get("changes") or {}).items():
+        changes.setdefault(uri_key, []).extend(edits)
+    for change in res.get("documentChanges") or []:
+        if not isinstance(change, dict):
+            continue
+        edit_doc = change.get("textDocument") or {}
+        uri_key = edit_doc.get("uri")
+        if uri_key:
+            changes.setdefault(uri_key, []).extend(change.get("edits") or [])
+    return changes
+
+
+def enclosing_label_for_chain(chain):
+    if not chain:
+        return None
+    deepest = chain[-1]
+    parent = chain[-2] if len(chain) >= 2 else None
+    kind = deepest.get("kind")
+    name = deepest.get("name", "")
+    parent_kind = parent.get("kind") if parent else None
+    parent_name = parent.get("name") if parent else None
+    type_parent_kinds = {4, 5, 10, 11, 23}  # package/class/enum/interface/struct
+
+    # Class/enum declaration itself (or nested class inside a class).
+    if kind in (5, 10):
+        if parent and parent_kind in (5, 10):
+            return f"{parent_name}.{name}"
+        return name
+
+    # Method/constructor/function.
+    if kind in (6, 9, 12):
+        if parent and parent_kind in type_parent_kinds:
+            return f"{parent_name}.{name}"
+        return name
+
+    # Field/property/variable/constant/enum member: inside a class/enum the
+    # enclosing context is the owning type (not `Class.Field`).
+    if kind in (7, 8, 13, 14, 22):
+        if parent and parent_kind in type_parent_kinds:
+            return parent_name
+        return name
+
+    if parent and parent_kind in type_parent_kinds:
+        return parent_name
+    return name
+
+
+def enclosing_for_position(symbols, line0, col0):
+    if not isinstance(symbols, list):
+        return None
+    best_chain = None
+
+    def visit(syms, chain):
+        nonlocal best_chain
+        for sym in syms:
+            if not isinstance(sym, dict):
+                continue
+            rng = sym.get("range")
+            contained = lsp_range_contains(rng, line0, col0)
+            next_chain = chain + [sym] if contained else chain
+            if contained and (
+                best_chain is None or len(next_chain) > len(best_chain)
+            ):
+                best_chain = next_chain
+            children = sym.get("children") or []
+            if children:
+                visit(children, next_chain)
+
+    for sym in symbols:
+        visit([sym], [])
+    if best_chain is None:
+        return None
+    return enclosing_label_for_chain(best_chain)
+
+
+def enclosing_for_location(session, loc):
+    if not isinstance(loc, dict):
+        return None
+    uri = loc.get("uri")
+    if not isinstance(uri, str) or not uri:
+        return None
+    rng = loc.get("range") or {}
+    start = rng.get("start") or {}
+    line0 = start.get("line")
+    col0 = start.get("character")
+    if not isinstance(line0, int) or not isinstance(col0, int):
+        return None
+    try:
+        path = uri_to_path(uri)
+        if path is None or not path.is_file():
+            return None
+        opened_uri = session.open_file(path)
+        symbols, err, _kind = session.request_document_symbols(opened_uri)
+    except Exception:
+        return None
+    if err is not None or not isinstance(symbols, list):
+        return None
+    return enclosing_for_position(symbols, line0, col0)
+
+
+def compute_enclosing_list(session, res):
+    locs = locations_from_result(res) if res else []
+    return [enclosing_for_location(session, loc) for loc in locs]
+
+
+def location_display_path(uri):
+    path = uri_to_path(uri)
+    return str(path) if path is not None else uri
+
+
+def group_locations_by_file(locs):
+    counts = {}
+    for loc in locs:
+        key = location_display_path(loc.get("uri", ""))
+        counts[key] = counts.get(key, 0) + 1
+    return [{"path": path, "count": counts[path]} for path in sorted(counts)]
+
+
+BATCH_ALLOWED_FIELDS = {
+    "id",
+    "cmd",
+    "file",
+    "line",
+    "col",
+    "query",
+    "limit",
+    "new_name",
+    "apply",
+    "profile",
+    "enclosing",
+    "files",
+    "count",
+    "follow_declaration",
+}
+
+
+def validate_batch_request(req):
+    if not isinstance(req, dict):
+        raise CommandError("request must be a JSON object")
+    unknown = sorted(field for field in req if field not in BATCH_ALLOWED_FIELDS)
+    if unknown:
+        raise CommandError(f"unknown field '{unknown[0]}'")
+    if not isinstance(req.get("cmd"), str) or not req.get("cmd"):
+        raise CommandError("'cmd' is required string")
+    for field in ("cmd", "file", "query", "new_name", "profile"):
+        value = req.get(field)
+        if value is not None and not isinstance(value, str):
+            raise CommandError(f"'{field}' must be a string")
+    for field in ("line", "col", "limit"):
+        value = req.get(field)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            raise CommandError(f"'{field}' must be an integer")
+    for field in ("apply", "enclosing", "files", "count", "follow_declaration"):
+        value = req.get(field)
+        if value is not None and not isinstance(value, bool):
+            raise CommandError(f"'{field}' must be a boolean")
+    if req.get("files") is True and req.get("count") is True:
+        raise CommandError("'files' and 'count' are mutually exclusive")
+    return req
+
+
+def execute_command(
+    session,
+    cmd_raw,
+    *,
+    file_spec=None,
+    line=None,
+    col=None,
+    query="",
+    limit=None,
+    new_name=None,
+    apply=False,
+    profile=None,
+    follow_declaration=False,
+    enclosing=False,
+    files=False,
+    count=False,
+):
+    cmd = canonical_cmd(cmd_raw) if isinstance(cmd_raw, str) else cmd_raw
+    if not isinstance(cmd, str) or cmd not in COMMANDS:
+        return {
+            "cmd": cmd_raw,
+            "ok": False,
+            "result": None,
+            "error": f"unknown cmd: {cmd_raw}",
+            "_error_kind": "command",
+        }
+    resp = {"cmd": cmd, "ok": False, "result": None}
+    try:
+        if files and count:
+            raise CommandError("'files' and 'count' are mutually exclusive")
+        if cmd in POSITION_COMMANDS:
+            if (
+                not isinstance(line, int)
+                or isinstance(line, bool)
+                or not isinstance(col, int)
+                or isinstance(col, bool)
+            ):
+                raise CommandError("'line' and 'col' are required integers")
+        if cmd == "code-action":
+            if not isinstance(line, int) or isinstance(line, bool):
+                raise CommandError("'line' is required integer")
+        if cmd == "symbols":
+            if query is None:
+                query = ""
+            if not isinstance(query, str):
+                raise CommandError("'query' must be a string")
+            if limit is not None and (
+                not isinstance(limit, int) or isinstance(limit, bool)
+            ):
+                raise CommandError("'limit' must be an integer")
+        if cmd == "rename":
+            if not isinstance(new_name, str) or not new_name:
+                raise CommandError("'new_name' is required")
+
+        path = None
+        if cmd != "symbols":
+            path = resolve_query_file(session.root, file_spec)
+        if profile is not None:
+            err = session.set_profile(profile)
+            if err is not None:
+                raise CommandError(err, kind="profile")
+
+        if cmd == "symbols":
+            session.ensure_initialized()
+            res, err, kind = session.request_result(
+                "workspace/symbol", {"query": query}, timeout=120.0
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            raw_empty = not bool(res)
+            if isinstance(res, list) and limit is not None and limit >= 0:
+                res = res[:limit]
+            resp["result"] = res
+            resp["_symbols_empty"] = raw_empty
+            resp["ok"] = True
+            return resp
+
+        uri = session.open_file(path)
+        resp["_uri"] = uri
+        eff_line, eff_col = line, col
+        if cmd in HINT_COMMANDS:
+            hint, follow_info = compute_signature_hint(
+                session, uri, line, col, bool(follow_declaration)
+            )
+            if hint is not None:
+                resp["hint"] = hint
+            if follow_info is not None:
+                resp["followed_from"] = {"line": line, "col": col}
+                resp["_follow_name"] = follow_info["name"]
+                resp["_follow_line"] = follow_info["line"]
+                resp["_follow_col"] = follow_info["col"]
+                eff_line = follow_info["line"]
+                eff_col = follow_info["col"]
+        resp["_effective_line"] = eff_line
+        resp["_effective_col"] = eff_col
+        pos = None
+        if eff_line is not None and eff_col is not None:
+            pos = {"line": eff_line - 1, "character": eff_col - 1}
+
+        if cmd == "diagnostics":
+            diags = session.wait_diagnostics(uri)
+            if diags is None:
+                raise CommandError("timeout waiting for diagnostics", kind="timeout")
+            resp["result"] = diags
+        elif cmd == "goto":
+            res, err, kind = session.request_result(
+                "textDocument/definition",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "hover":
+            res, err, kind = session.request_result(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "references":
+            res, err, kind = session.request_result(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": pos,
+                    "context": {"includeDeclaration": True},
+                },
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+            hover_res, hover_err, _ = session.request_result(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if hover_err is None:
+                summary = hover_summary(hover_res)
+                if summary:
+                    resp["resolved"] = summary
+        elif cmd == "implementation":
+            res, err, kind = session.request_result(
+                "textDocument/implementation",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "type-definition":
+            res, err, kind = session.request_result(
+                "textDocument/typeDefinition",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "document-symbols":
+            res, err, kind = session.request_document_symbols(uri)
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "rename":
+            res, err, kind = session.request_result(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": pos,
+                    "newName": new_name,
+                },
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            changes = workspace_edit_changes(res) if res else {}
+            total = sum(len(v) for v in changes.values())
+            if res and apply:
+                applied = apply_workspace_edits(changes)
+                resp["result"] = {
+                    "applied": True,
+                    "applied_edits": applied,
+                    "total_edits": total,
+                    "workspace_edit": res,
+                }
+                resp["_workspace_edit"] = res
+                resp["_applied"] = applied
+                resp["_apply"] = True
+            else:
+                resp["result"] = res
+                resp["_workspace_edit"] = res
+                resp["_apply"] = False
+        elif cmd == "completion":
+            res, err, kind = session.request_result(
+                "textDocument/completion",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "inlay-hints":
+            res, err, kind = session.request_result(
+                "textDocument/inlayHint",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 100000, "character": 0},
+                    },
+                },
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        elif cmd == "code-action":
+            diags = session.wait_diagnostics(uri)
+            if diags is None:
+                diags = []
+            line_index = eff_line - 1
+            relevant = [
+                d
+                for d in diags
+                if d["range"]["start"]["line"] <= line_index <= d["range"]["end"]["line"]
+            ]
+            res, err, kind = session.request_result(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": line_index, "character": 0},
+                        "end": {"line": line_index, "character": 10000},
+                    },
+                    "context": {"diagnostics": relevant},
+                },
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            resp["result"] = res
+        if cmd in ("references", "implementation"):
+            if enclosing or files or count:
+                locs = (
+                    locations_from_result(resp.get("result"))
+                    if resp.get("result")
+                    else []
                 )
-    print(f"--- {len(actions)} actions ---")
+                if files:
+                    resp["files"] = group_locations_by_file(locs)
+                    resp["count"] = len(locs)
+                elif count:
+                    resp["count"] = len(locs)
+                elif enclosing:
+                    resp["enclosing"] = [
+                        enclosing_for_location(session, loc) for loc in locs
+                    ]
+        resp["ok"] = True
+        return resp
+    except CommandError as exc:
+        resp["ok"] = False
+        resp["error"] = str(exc)
+        resp["_error_kind"] = exc.kind
+        return resp
+    except Exception as exc:
+        resp["ok"] = False
+        resp["error"] = f"{type(exc).__name__}: {exc}"
+        resp["_error_kind"] = "internal"
+        return resp
+
+
+def json_response(resp, id_value=None, include_id=False):
+    out = {}
+    if include_id:
+        out["id"] = id_value
+    out["cmd"] = resp.get("cmd")
+    out["ok"] = bool(resp.get("ok"))
+    if resp.get("ok"):
+        out["result"] = resp.get("result")
+    if resp.get("error") is not None:
+        out["error"] = resp.get("error")
+    for key in ("resolved", "hint", "followed_from", "enclosing", "files", "count"):
+        if resp.get(key) is not None:
+            out[key] = resp[key]
+    return out
+
+
+def print_json_line(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def render_locations_human(
+    res,
+    empty_msg,
+    summary_word,
+    miss_kind,
+    uri,
+    line,
+    col,
+    files_mode=False,
+    count_mode=False,
+    enclosing=None,
+):
+    locs = locations_from_result(res) if res else []
+    if not locs:
+        if count_mode or files_mode:
+            print(f"--- 0 {summary_word} ---")
+        else:
+            print(empty_msg)
+            if uri is not None and line is not None and col is not None:
+                print_miss_hint(uri, line, col, miss_kind)
+        return
+    if files_mode:
+        for entry in group_locations_by_file(locs):
+            print(f"{entry['count']}  {entry['path']}")
+    elif not count_mode:
+        for idx, loc in enumerate(locs):
+            r = loc["range"]["start"]
+            if enclosing is not None:
+                display = location_display_path(loc.get("uri", ""))
+                enc = enclosing[idx] if idx < len(enclosing) else None
+                suffix = f"  [{enc}]" if enc else ""
+                print(f"{display}:{r['line'] + 1}:{r['character'] + 1}{suffix}")
+            else:
+                print(f"{loc['uri']}:{r['line'] + 1}:{r['character'] + 1}")
+    print(f"--- {len(locs)} {summary_word} ---")
+
+
+def render_human(session, resp, files_mode=False, count_mode=False):
+    cmd = resp.get("cmd")
+    if resp.get("hint"):
+        print(f"lsp_query hint: {resp['hint']}", file=sys.stderr)
+    if resp.get("_follow_name"):
+        print(
+            f"lsp_query: following declaration '{resp['_follow_name']}' "
+            f"to {resp['_follow_line']}:{resp['_follow_col']}",
+            file=sys.stderr,
+        )
+    ok = bool(resp.get("ok"))
+    result = resp.get("result")
+    uri = resp.get("_uri")
+    eff_line = resp.get("_effective_line")
+    eff_col = resp.get("_effective_col")
+    if not ok:
+        message = resp.get("error") or "unknown error"
+        if cmd == "rename":
+            print(f"rename error: {message}", file=sys.stderr)
+            if "No renameable symbol" in str(message) and uri is not None:
+                print_miss_hint(uri, eff_line, eff_col, "rename")
+        else:
+            print(f"lsp_query error: {message}", file=sys.stderr)
+        return
+
+    if cmd == "diagnostics":
+        diags = result if ok and isinstance(result, list) else []
+        errors = warnings = 0
+        for d in sorted(diags, key=lambda d: d["range"]["start"]["line"]):
+            line_no = d["range"]["start"]["line"] + 1
+            sev = d.get("severity")
+            if sev == 1:
+                errors += 1
+            elif sev == 2:
+                warnings += 1
+            print(f"{SEVERITY.get(sev, '?'):5} {line_no:>5}: {d['message']}")
+        print(f"--- {errors} errors, {warnings} warnings, {len(diags)} total ---")
+        return
+
+    if cmd == "goto":
+        if ok and isinstance(result, dict) and result.get("uri"):
+            r = result["range"]["start"]
+            print(f"{result['uri']}:{r['line'] + 1}:{r['character'] + 1}")
+        else:
+            print("(no definition found)")
+            if uri is not None and eff_line is not None and eff_col is not None:
+                print_miss_hint(uri, eff_line, eff_col, "definition")
+        return
+
+    if cmd == "hover":
+        if ok and isinstance(result, dict) and "contents" in result:
+            c = result["contents"]
+            if isinstance(c, dict):
+                print(c.get("value", str(c)))
+            else:
+                print(c)
+        else:
+            print("(no hover info)")
+            if uri is not None and eff_line is not None and eff_col is not None:
+                print_miss_hint(uri, eff_line, eff_col, "hover")
+        return
+
+    if cmd == "references":
+        if resp.get("resolved"):
+            print(f"resolved: {resp['resolved']}")
+        render_locations_human(
+            result if ok else None,
+            "(no references found)",
+            "references",
+            "references",
+            uri,
+            eff_line,
+            eff_col,
+            files_mode,
+            count_mode,
+            resp.get("enclosing"),
+        )
+        return
+
+    if cmd == "implementation":
+        render_locations_human(
+            result if ok else None,
+            "(no implementations found)",
+            "locations",
+            "implementation",
+            uri,
+            eff_line,
+            eff_col,
+            files_mode,
+            count_mode,
+            resp.get("enclosing"),
+        )
+        return
+
+    if cmd == "type-definition":
+        render_locations_human(
+            result if ok else None,
+            "(no type definition found)",
+            "locations",
+            "type definition",
+            uri,
+            eff_line,
+            eff_col,
+            files_mode,
+            count_mode,
+        )
+        return
+
+    if cmd == "document-symbols":
+        if not ok or not result:
+            print("(no symbols found)")
+            return
+        for sym in result:
+            _print_document_symbol(sym, 0)
+        return
+
+    if cmd == "symbols":
+        if not ok or resp.get("_symbols_empty", not result):
+            print("(no symbols found)")
+            return
+        res = result or []
+        for sym in res:
+            name = sym.get("name", "")
+            kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind")))
+            loc = sym.get("location") or {}
+            sym_uri = loc.get("uri", "")
+            rng = loc.get("range") or {}
+            start = rng.get("start") or {}
+            line_no = start.get("line", -1) + 1
+            col_no = start.get("character", -1) + 1
+            container = sym.get("containerName")
+            container_part = f" ({container})" if container else ""
+            print(f"{kind:10} {name}{container_part}  {sym_uri}:{line_no}:{col_no}")
+        print(f"--- {len(res)} symbols ---")
+        return
+
+    if cmd == "rename":
+        raw_res = resp.get("_workspace_edit")
+        if not raw_res:
+            print("(no rename edits)")
+            if uri is not None and eff_line is not None and eff_col is not None:
+                print_miss_hint(uri, eff_line, eff_col, "rename")
+            return
+        changes = workspace_edit_changes(raw_res)
+        total = 0
+        for uri_key, edits in sorted(changes.items()):
+            for edit in edits:
+                s = edit["range"]["start"]
+                e = edit["range"]["end"]
+                total += 1
+                print(
+                    f"{uri_key}:{s['line'] + 1}:{s['character'] + 1}-"
+                    f"{e['line'] + 1}:{e['character'] + 1} -> {edit.get('newText', '')}"
+                )
+        if resp.get("_apply"):
+            print(f"--- {total} edits, applied {resp.get('_applied', 0)} ---")
+        else:
+            print(f"--- {total} edits (dry-run; pass --apply to write) ---")
+        return
+
+    if cmd == "completion":
+        items = None
+        if ok:
+            items = result.get("items") if isinstance(result, dict) else result
+        if not items:
+            print("(no completions)")
+            return
+        for item in items:
+            label = item.get("label", "")
+            detail = item.get("detail")
+            suffix = f"  {detail}" if detail else ""
+            print(f"{label}{suffix}")
+        print(f"--- {len(items)} completions ---")
+        return
+
+    if cmd == "inlay-hints":
+        res = result if ok else None
+        if not res:
+            print("(no inlay hints)")
+            return
+        for hint in res:
+            pos = hint.get("position") or {}
+            label = hint.get("label", "")
+            kind = {1: "type", 2: "param"}.get(hint.get("kind"), "hint")
+            print(
+                f"{pos.get('line', 0) + 1}:{pos.get('character', 0) + 1} [{kind}] {label}"
+            )
+        print(f"--- {len(res)} inlay hints ---")
+        return
+
+    if cmd == "code-action":
+        actions = result if ok else None
+        actions = actions or []
+        if not actions:
+            print("(no code actions)")
+            return
+        for action in actions:
+            title = action.get("title", "")
+            kind = action.get("kind", "")
+            print(f"{title} [{kind}]")
+            changes = (action.get("edit") or {}).get("changes") or {}
+            for uri_key, edits in changes.items():
+                for edit in edits:
+                    rng = edit["range"]
+                    print(
+                        f"  {uri_key}:{rng['start']['line'] + 1}:{rng['start']['character'] + 1}"
+                        f" -> {edit.get('newText', '')!r}"
+                    )
+        print(f"--- {len(actions)} actions ---")
+        return
 
 
 def normalize_argv(argv):
@@ -979,6 +1914,9 @@ def normalize_argv(argv):
             "--index-dependency-usages",
             "--diagnose-dependency-roots",
             "--no-cache",
+            "--json",
+            "--batch-jsonl",
+            "--follow-declaration",
         ):
             front.append(arg)
             i += 1
@@ -1069,7 +2007,31 @@ def main():
         action="store_true",
         help="publish diagnostics for files under dependencyRoots (vanilla/Expansion)",
     )
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print a single JSON line instead of human-readable output",
+    )
+    parser.add_argument(
+        "--batch-jsonl",
+        action="store_true",
+        help=(
+            "read JSONL requests from stdin and print JSONL responses (one LSP session); "
+            "fields: id, cmd, file, line, col, query, limit, new_name, apply, profile, "
+            "enclosing, files, count, follow_declaration"
+        ),
+    )
+    parser.add_argument(
+        "--follow-declaration",
+        action="store_true",
+        help="if the position is inside a declaration signature, follow to the symbol name",
+    )
+    parser.add_argument(
+        "--enclosing",
+        action="store_true",
+        help="annotate references/implementation locations with enclosing symbols",
+    )
+    sub = parser.add_subparsers(dest="cmd")
 
     d = sub.add_parser("diagnostics", help="print diagnostics for a file")
     d.add_argument("file")
@@ -1088,6 +2050,19 @@ def main():
     r.add_argument("file")
     r.add_argument("line", type=int)
     r.add_argument("col", type=int)
+    r_group = r.add_mutually_exclusive_group()
+    r_group.add_argument(
+        "--count", action="store_true", help="print only the total count line"
+    )
+    r_group.add_argument(
+        "--files", action="store_true", help="group locations by file path"
+    )
+    r.add_argument(
+        "--enclosing",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="annotate locations with the enclosing class/method/function",
+    )
 
     imp = sub.add_parser(
         "implementation", help="find overrides/implementations at a position"
@@ -1095,6 +2070,19 @@ def main():
     imp.add_argument("file")
     imp.add_argument("line", type=int)
     imp.add_argument("col", type=int)
+    imp_group = imp.add_mutually_exclusive_group()
+    imp_group.add_argument(
+        "--count", action="store_true", help="print only the total count line"
+    )
+    imp_group.add_argument(
+        "--files", action="store_true", help="group locations by file path"
+    )
+    imp.add_argument(
+        "--enclosing",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="annotate locations with the enclosing class/method/function",
+    )
 
     td = sub.add_parser(
         "type-definition",
@@ -1151,108 +2139,200 @@ def main():
     global VERBOSE
     VERBOSE = bool(args.verbose)
 
+    if args.batch_jsonl and args.cmd:
+        parser.error("--batch-jsonl cannot be combined with a command")
+    if not args.batch_jsonl and not args.cmd:
+        parser.error("the following arguments are required: cmd")
+
+    def make_session(root):
+        settings = load_settings(root)
+        server_defines_arg = list(args.server_define) + list(args.server_defines)
+        deps, defines, profile, server_defines, client_defines, lint_config = query_config(
+            root,
+            settings,
+            args.define,
+            profile_override=args.profile,
+            extra_server_defines=server_defines_arg,
+            lint_max_concat=args.max_concat,
+            lint_max_logical=args.max_logical,
+            verbose=args.verbose,
+        )
+        index_dep_usages = bool(
+            settings.get("enforceScriptLsp.indexDependencyUsages", False)
+        ) or getattr(args, "index_dependency_usages", False)
+        cache_enabled = bool(
+            settings.get("enforceScriptLsp.cacheEnabled", True)
+        ) and not getattr(args, "no_cache", False)
+        diagnose_dependency_roots = bool(
+            settings.get("enforceScriptLsp.diagnoseDependencyRoots", False)
+        ) or getattr(args, "diagnose_dependency_roots", False)
+        non_moddable_classes = _name_list(
+            settings.get("enforceScriptLsp.nonModdableClasses")
+        ) or []
+        unknown_type_severity = settings.get(
+            "enforceScriptLsp.unknownTypeSeverity", "warning"
+        )
+        if unknown_type_severity not in ("warning", "error", "off"):
+            unknown_type_severity = "warning"
+        return LspSession(
+            root,
+            deps,
+            defines,
+            profile,
+            server_defines,
+            client_defines,
+            lint_config,
+            index_dependency_usages=index_dep_usages,
+            cache_enabled=cache_enabled,
+            diagnose_dependency_roots=diagnose_dependency_roots,
+            non_moddable_classes=non_moddable_classes,
+            unknown_type_severity=unknown_type_severity,
+        )
+
+    if args.batch_jsonl:
+        root = resolve_root_dir(args.root, verbose=args.verbose)
+        session = make_session(root)
+        try:
+            for raw_line in sys.stdin:
+                line_text = raw_line.strip()
+                if (
+                    not line_text
+                    or line_text.startswith("#")
+                    or line_text.startswith("//")
+                ):
+                    continue
+                try:
+                    req = json.loads(line_text)
+                except Exception as exc:
+                    print_json_line(
+                        {
+                            "id": None,
+                            "cmd": None,
+                            "ok": False,
+                            "error": f"invalid JSON: {exc}",
+                        }
+                    )
+                    continue
+                if not isinstance(req, dict):
+                    print_json_line(
+                        {
+                            "id": None,
+                            "cmd": None,
+                            "ok": False,
+                            "error": "request must be a JSON object",
+                        }
+                    )
+                    continue
+                try:
+                    validate_batch_request(req)
+                except CommandError as exc:
+                    print_json_line(
+                        {
+                            "id": req.get("id"),
+                            "cmd": req.get("cmd"),
+                            "ok": False,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                req_id = req.get("id")
+                raw_cmd = req.get("cmd")
+                req_enclosing = bool(args.enclosing)
+                if "enclosing" in req and req.get("enclosing") is not None:
+                    req_enclosing = bool(req.get("enclosing"))
+                req_files = bool(req.get("files", False))
+                req_count = bool(req.get("count", False))
+                try:
+                    resp = execute_command(
+                        session,
+                        raw_cmd,
+                        file_spec=req.get("file"),
+                        line=req.get("line"),
+                        col=req.get("col"),
+                        query=req.get("query", ""),
+                        limit=req.get("limit"),
+                        new_name=req.get("new_name"),
+                        apply=bool(req.get("apply", False)),
+                        profile=req.get("profile"),
+                        follow_declaration=bool(req.get("follow_declaration", False)),
+                        enclosing=req_enclosing,
+                        files=req_files,
+                        count=req_count,
+                    )
+                    out = json_response(resp, id_value=req_id, include_id=True)
+                except Exception as exc:
+                    out = {
+                        "id": req_id,
+                        "cmd": raw_cmd,
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                print_json_line(out)
+        finally:
+            session.close()
+        return
+
     if args.cmd == "symbols":
         root = resolve_root_dir(args.root, verbose=args.verbose)
         target = None
     else:
         target = Path(args.file).expanduser().resolve()
         if not target.is_file():
+            if args.json:
+                resp = {
+                    "cmd": canonical_cmd(args.cmd),
+                    "ok": False,
+                    "result": None,
+                    "error": f"file not found: {target}",
+                }
+                print_json_line(json_response(resp, include_id=False))
+                sys.exit(1)
             sys.exit(f"lsp_query: file not found: {target}")
         root = resolve_root(target, args.root, verbose=args.verbose)
 
-    settings = load_settings(root)
-    server_defines_arg = list(args.server_define) + list(args.server_defines)
-    deps, defines, profile, server_defines, client_defines, lint_config = query_config(
-        root,
-        settings,
-        args.define,
-        profile_override=args.profile,
-        extra_server_defines=server_defines_arg,
-        lint_max_concat=args.max_concat,
-        lint_max_logical=args.max_logical,
-        verbose=args.verbose,
-    )
-
-    index_dep_usages = bool(
-        settings.get("enforceScriptLsp.indexDependencyUsages", False)
-    ) or getattr(args, "index_dependency_usages", False)
-    cache_enabled = bool(
-        settings.get("enforceScriptLsp.cacheEnabled", True)
-    ) and not getattr(args, "no_cache", False)
-    diagnose_dependency_roots = bool(
-        settings.get("enforceScriptLsp.diagnoseDependencyRoots", False)
-    ) or getattr(args, "diagnose_dependency_roots", False)
-    non_moddable_classes = _name_list(
-        settings.get("enforceScriptLsp.nonModdableClasses")
-    ) or []
-    unknown_type_severity = settings.get(
-        "enforceScriptLsp.unknownTypeSeverity", "warning"
-    )
-    if unknown_type_severity not in ("warning", "error", "off"):
-        unknown_type_severity = "warning"
-
-    p, q = start()
-    if target is None:
-        initialize_session(
-            p,
-            q,
-            root,
-            deps,
-            defines,
-            profile,
-            server_defines,
-            client_defines,
-            lint_config,
-            index_dependency_usages=index_dep_usages,
-            cache_enabled=cache_enabled,
-            diagnose_dependency_roots=diagnose_dependency_roots,
-            non_moddable_classes=non_moddable_classes,
-            unknown_type_severity=unknown_type_severity,
-        )
-        cmd_symbols(p, q, args.query, args.limit)
-    else:
-        uri = open_file(
-            p,
-            q,
-            root,
-            target,
-            deps,
-            defines,
-            profile,
-            server_defines,
-            client_defines,
-            lint_config,
-            index_dependency_usages=index_dep_usages,
-            cache_enabled=cache_enabled,
-            diagnose_dependency_roots=diagnose_dependency_roots,
-            non_moddable_classes=non_moddable_classes,
-            unknown_type_severity=unknown_type_severity,
-        )
-
-        if args.cmd == "diagnostics":
-            cmd_diagnostics(q)
-        elif args.cmd == "goto":
-            cmd_goto(p, q, uri, args.line, args.col)
-        elif args.cmd == "hover":
-            cmd_hover(p, q, uri, args.line, args.col)
-        elif args.cmd == "references":
-            cmd_references(p, q, uri, args.line, args.col)
-        elif args.cmd == "implementation":
-            cmd_implementation(p, q, uri, args.line, args.col)
-        elif args.cmd in ("type-definition", "typedefinition", "type_definition"):
-            cmd_type_definition(p, q, uri, args.line, args.col)
-        elif args.cmd in ("document-symbols", "outline"):
-            cmd_document_symbols(p, q, uri)
-        elif args.cmd == "rename":
-            cmd_rename(p, q, uri, args.line, args.col, args.new_name, args.apply)
-        elif args.cmd == "completion":
-            cmd_completion(p, q, uri, args.line, args.col)
-        elif args.cmd == "inlay-hints":
-            cmd_inlay_hints(p, q, uri)
-        elif args.cmd == "code-action":
-            cmd_code_action(p, q, uri, args.line)
-
-    p.terminate()
+    session = make_session(root)
+    exit_code = 0
+    try:
+        if target is None:
+            resp = execute_command(
+                session,
+                args.cmd,
+                query=args.query,
+                limit=args.limit,
+            )
+        else:
+            files_flag = bool(getattr(args, "files", False))
+            count_flag = bool(getattr(args, "count", False))
+            resp = execute_command(
+                session,
+                args.cmd,
+                file_spec=str(target),
+                line=getattr(args, "line", None),
+                col=getattr(args, "col", None),
+                query=getattr(args, "query", ""),
+                limit=getattr(args, "limit", None),
+                new_name=getattr(args, "new_name", None),
+                apply=bool(getattr(args, "apply", False)),
+                follow_declaration=bool(getattr(args, "follow_declaration", False)),
+                enclosing=bool(getattr(args, "enclosing", False)),
+                files=files_flag,
+                count=count_flag,
+            )
+        if args.json:
+            print_json_line(json_response(resp, include_id=False))
+        else:
+            render_human(
+                session,
+                resp,
+                files_mode=bool(getattr(args, "files", False)),
+                count_mode=bool(getattr(args, "count", False)),
+            )
+        if not resp.get("ok"):
+            exit_code = 1
+    finally:
+        session.close()
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

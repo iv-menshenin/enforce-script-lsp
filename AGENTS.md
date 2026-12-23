@@ -227,6 +227,11 @@ false; find-references then lists project usages only). Open files are reindexed
 `index_text_multi` across **both** profile define sets; `index_text_with_options` preserves the
 owning module key (needed for duplicate-class env selection). `file_env_signatures` hashes only
 environment-relevant declarations per file so body-only edits keep the env cache valid.
+`resolve_object_type("super")`: inside a `modded class X` declared in the same file, `super`
+resolves to the origin class `X` (or to the explicit `extends` parent if the modded declaration
+has one); otherwise it resolves to `class_parents[X]`, as before. Declaration name spans
+(`symbol_name_spans` / `name_span_for_symbol`) are stored for project files (rename); workspace
+symbols use them for name positions with a full-span fallback for dependency roots.
 
 ### 5.1 Persistent dependency cache (`src/cache.rs`)
 Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params,
@@ -383,7 +388,13 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Hover Information** - Display symbol types, kinds, and definitions with Markdown formatting
 - **Go to Definition** - Navigate to symbol definitions using symbol table lookups (cross-file)
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file (resolves a
-  global / class-member / local identity; member access resolves through the object's type)
+  global / class-member / local identity; member access resolves through the object's type).
+  `super.Member` in a `modded class` resolves to the origin class member; references include
+  `modded`-chain declarations across modules while rename keeps the strict same-module filter.
+- **Symbol positions** - `textDocument/documentSymbol` returns full declaration `range` and
+  `selectionRange` at the name (`name_span`); `workspace/symbol` locations use the indexed
+  name span (fallback to the full span for dependency roots), so CLI `file:line:col` output is
+  directly usable with hover/references/implementation.
 - **Go to Implementation** - Overrides/implementations in derived classes for methods
   (and derived classes for a class); uses `class_parents`, excludes the declaration under cursor
 - **Go to Type Definition** - Class/enum definition of a variable/field/parameter/member
@@ -408,6 +419,11 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 ### Implemented Extras
 - **Inlay Hints** - Parameter names/modifiers at call sites and inferred types for `auto`
   locals (`document_inlay_hints`, range-filtered)
+- **CLI (`tools/lsp_query.py`)** - headless LSP client: diagnostics/navigation/symbols/rename/
+  code actions; `--json` (single JSON object), `--batch-jsonl` (JSONL requests in one LSP
+  session, per-request `profile`/`enclosing`), `--files`/`--count` aggregation,
+  `--enclosing` (`[Class.Method]` context for references/implementation), declaration-signature
+  hint + `--follow-declaration`, `references` prints a `resolved:` hover summary.
 - **Code Actions** - Quick Fix `Add missing ';'` for parser `Missing ';'` warnings
   (`missing_semicolon_edit`; inserts `;` before trailing whitespace/comment)
 

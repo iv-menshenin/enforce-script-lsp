@@ -34,7 +34,7 @@ exhaustive module-by-module reference (data structures, every check, every optio
 | `src/perf_log.rs` | JSONL performance logging (phase timings, cache/env events, requests, RSS, `memory.trim` via `malloc_trim`). |
 | `src/lsp.rs` | `tower-lsp` backend: `initialize`/`initialized`, document sync, diagnostics publishing, all LSP feature handlers, debounced `config.cpp`/`.styles` rebuilds, profile switching command, env cache, memory trimming. |
 | `src/utils/` | `Position`/`Span`, error/diagnostic helpers. |
-| `tools/lsp_query.py` | Headless CLI LSP client for diagnostics/navigation/symbols/rename/code actions (used for E2E checks and quick config verification). |
+| `tools/lsp_query.py` | Headless CLI LSP client for diagnostics/navigation/symbols/rename/code actions; supports `--json`, `--batch-jsonl` (one session), `--files`/`--count`, `--enclosing`, declaration-signature hints and `resolved:` summaries (used for E2E checks and quick config verification). |
 | `tools/perf_report.py` | Aggregates perf JSONL logs (startup phases, cache hit/miss, env/request timings). |
 | `editor/vscode/` | Local VS Code/Cursor extension (language definition, TextMate grammar, settings → `initializationOptions`, `Set Defines Profile` command). |
 
@@ -83,6 +83,12 @@ request (hover/goto/references/completion/rename/…)
   dependency data).
 - **Duplicate classes**: determinism by choosing the declaration from the same module,
   then `requiredAddons[]` dependencies, then a deterministic URI.
+- **Symbol positions and references**: `documentSymbol` returns full declaration `range`
+  plus `selectionRange` pointing at the name (`name_span`); `workspace/symbol` uses the
+  indexed declaration name spans (`name_span_for_symbol`, fallback to the full span for
+  dependency roots). References resolve `super.Member` in `modded class X` to the origin
+  class `X` (`extends`-case to the parent), and include cross-module `modded`-chain
+  declarations for references while rename keeps the strict same-module filter.
 - **Layout integration**: `.layout` files are validated with known widget classes,
   attributes, styles, `scriptclass`/`ScriptParamsClass` (reference fields), and `layout`
   templates; `CreateWidgets`/`FindAnyWidget` in `.c` are checked against the layout index
