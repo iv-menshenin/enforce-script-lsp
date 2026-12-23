@@ -9,7 +9,10 @@ Usage:
   lsp_query.py implementation <file> <line> <col> [--root DIR] [--files|--count] [--enclosing]
   lsp_query.py type-definition <file> <line> <col> [--root DIR]
   lsp_query.py document-symbols <file> [--root DIR]
-  lsp_query.py symbols <query> [--root DIR] [--limit N]
+  lsp_query.py symbols <query> [--root DIR] [--scope {all,root,deps}]
+      [--class NAME] [--container NAME] [--module NAME] [--exact]
+      [--kind {class,enum,function,method,field,variable,enumvariant}]
+      [--limit N]
   lsp_query.py rename <file> <line> <col> <new-name> [--apply] [--root DIR]
   lsp_query.py completion <file> <line> <col> [--root DIR]
   lsp_query.py inlay-hints <file> [--root DIR]
@@ -20,13 +23,14 @@ Usage:
 
 Output modes:
   --json             single JSON line: {"cmd","ok","result", optional "resolved",
-                     "hint","followed_from","enclosing","files","count"}.
+                     "hint","warning","followed_from","enclosing","files","count"}.
   --batch-jsonl      JSONL requests from stdin, one JSON response per line, all in
                      one LSP session (initialize/index once). Request fields: id,
                      cmd, file (relative to --root or absolute), line, col, query,
-                     limit, new_name, apply, profile, enclosing, files, count,
-                     follow_declaration; unknown/mistyped fields return ok:false for
-                     that line and processing continues.
+                     limit, scope, class, container, module, exact, kind, new_name,
+                     apply, profile, enclosing, files, count, follow_declaration;
+                     unknown/mistyped fields return ok:false for that line and
+                     processing continues.
   --files / --count  for references/implementation: group locations per file
                      (N  path) or print only the total (also available as JSON
                      fields "files"/"count" and batch request fields).
@@ -37,6 +41,26 @@ Output modes:
                      type/modifiers), query the symbol name position instead.
   references         starts with a "resolved: ..." summary of the symbol at the
                      query position (JSON field "resolved").
+
+`symbols`:
+  Bare `symbols <query>` uses the standard LSP `workspace/symbol` request.
+  Any extended flag (`--scope`, `--class`, `--container`, `--module`, `--exact`,
+  `--kind`, `--limit`) or a dotted `Class.Method` query uses the custom
+  `enforceScriptLsp.workspaceSymbols` command, which returns extended entries
+  (name, kind, containerName, location, origin, module, relation, declaration)
+  plus `hint`. If the server does not support the custom command, the CLI falls
+  back to standard `workspace/symbol` with client-side filtering and reports
+  `warning` (the 200-symbol server cap may already have cut results).
+  `--class NAME` performs hierarchy-aware member lookup (self + ancestors);
+  `--container NAME` filters exact `containerName` without hierarchy;
+  `--module NAME` filters the config.cpp module (case-insensitive);
+  `--scope root|deps|all` filters project/dependency symbols;
+  `--kind` filters the symbol kind; `--exact` keeps exact name matches only;
+  `--limit 0` means the server default (200), the maximum is 1000.
+  Human output for extended entries:
+  `method Check (OSD_ObjectiveDispatch) [origin:inherit] [project:OneShotDevaliada]  uri:line:col`
+  (dependency entries show `[dep:<module>]`). An empty extended result prints
+  `(no symbols found)` followed by the server hint.
 
 Exit code: non-zero for a failed single request (errors are printed to stderr as
 "lsp_query error: ..."); in --batch-jsonl each failed line has ok:false and the
@@ -1460,6 +1484,12 @@ BATCH_ALLOWED_FIELDS = {
     "col",
     "query",
     "limit",
+    "scope",
+    "class",
+    "container",
+    "module",
+    "exact",
+    "kind",
     "new_name",
     "apply",
     "profile",
@@ -1468,6 +1498,97 @@ BATCH_ALLOWED_FIELDS = {
     "count",
     "follow_declaration",
 }
+
+WORKSPACE_SYMBOL_COMMAND = "enforceScriptLsp.workspaceSymbols"
+WORKSPACE_SYMBOL_SCOPES = ("all", "root", "deps")
+WORKSPACE_SYMBOL_KINDS = (
+    "class",
+    "enum",
+    "function",
+    "method",
+    "field",
+    "variable",
+    "enumvariant",
+)
+WORKSPACE_SYMBOL_MAX_LIMIT = 1000
+WORKSPACE_SYMBOL_DEFAULT_LIMIT = 200
+WORKSPACE_SYMBOL_FALLBACK_WARNING = (
+    "server does not support enforceScriptLsp.workspaceSymbols; "
+    "filtering client-side after cap 200"
+)
+WORKSPACE_SYMBOL_KIND_BY_LSP = {
+    5: "class",
+    6: "method",
+    8: "field",
+    10: "enum",
+    12: "function",
+    13: "variable",
+    22: "enumvariant",
+}
+
+
+def normalize_workspace_symbol_scope(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CommandError("'scope' must be a string")
+    normalized = value.strip().lower()
+    if normalized not in WORKSPACE_SYMBOL_SCOPES:
+        raise CommandError(
+            f"unknown scope '{value}' (expected all, root or deps)"
+        )
+    return normalized
+
+
+def normalize_workspace_symbol_kind(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CommandError("'kind' must be a string")
+    normalized = value.strip().lower()
+    if normalized not in WORKSPACE_SYMBOL_KINDS:
+        raise CommandError(
+            f"unknown kind '{value}' (expected class, enum, function, method, "
+            "field, variable or enumvariant)"
+        )
+    return normalized
+
+
+def normalize_workspace_symbol_name(value, field):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CommandError(f"'{field}' must be a string")
+    trimmed = value.strip()
+    if not trimmed:
+        raise CommandError(f"'{field}' must not be empty")
+    return trimmed
+
+
+def normalize_workspace_symbol_limit(value):
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise CommandError("'limit' must be an integer")
+    if value < 0:
+        raise CommandError("'limit' must not be negative")
+    if value > WORKSPACE_SYMBOL_MAX_LIMIT:
+        raise CommandError(
+            f"'limit' must not exceed {WORKSPACE_SYMBOL_MAX_LIMIT}"
+        )
+    return value
+
+
+def validate_workspace_symbol_options(query, symbol_class, container):
+    if symbol_class is not None and container is not None:
+        raise CommandError("'class' and 'container' cannot be used together")
+    if symbol_class is not None and "." in query:
+        class_part = query.split(".", 1)[0].strip()
+        if class_part.lower() != symbol_class.lower():
+            raise CommandError(
+                f"query class '{class_part}' does not match 'class' "
+                f"'{symbol_class}'"
+            )
 
 
 def validate_batch_request(req):
@@ -1478,7 +1599,18 @@ def validate_batch_request(req):
         raise CommandError(f"unknown field '{unknown[0]}'")
     if not isinstance(req.get("cmd"), str) or not req.get("cmd"):
         raise CommandError("'cmd' is required string")
-    for field in ("cmd", "file", "query", "new_name", "profile"):
+    for field in (
+        "cmd",
+        "file",
+        "query",
+        "scope",
+        "class",
+        "container",
+        "module",
+        "kind",
+        "new_name",
+        "profile",
+    ):
         value = req.get(field)
         if value is not None and not isinstance(value, str):
             raise CommandError(f"'{field}' must be a string")
@@ -1488,13 +1620,350 @@ def validate_batch_request(req):
             isinstance(value, bool) or not isinstance(value, int)
         ):
             raise CommandError(f"'{field}' must be an integer")
-    for field in ("apply", "enclosing", "files", "count", "follow_declaration"):
+    for field in (
+        "apply",
+        "enclosing",
+        "files",
+        "count",
+        "follow_declaration",
+        "exact",
+    ):
         value = req.get(field)
         if value is not None and not isinstance(value, bool):
             raise CommandError(f"'{field}' must be a boolean")
     if req.get("files") is True and req.get("count") is True:
         raise CommandError("'files' and 'count' are mutually exclusive")
+    normalize_workspace_symbol_scope(req.get("scope"))
+    normalize_workspace_symbol_kind(req.get("kind"))
+    symbol_class = normalize_workspace_symbol_name(req.get("class"), "class")
+    container = normalize_workspace_symbol_name(req.get("container"), "container")
+    normalize_workspace_symbol_name(req.get("module"), "module")
+    query = req.get("query")
+    if not isinstance(query, str):
+        query = ""
+    validate_workspace_symbol_options(query, symbol_class, container)
+    if canonical_cmd(req.get("cmd")) == "symbols":
+        normalize_workspace_symbol_limit(req.get("limit"))
     return req
+
+
+def workspace_symbol_custom_unsupported(err, kind):
+    if kind != "rpc":
+        return False
+    message = str(err or "").lower()
+    return (
+        "unknown command" in message
+        or "method not found" in message
+        or "not found" in message
+        or "unsupported" in message
+        or "invalid command" in message
+        or "-32601" in message
+    )
+
+
+def workspace_symbol_origin(uri, root, deps):
+    path = uri_to_path(uri) if isinstance(uri, str) else None
+    if path is None:
+        return "dep"
+    path_text = str(path)
+    for dep in deps or []:
+        try:
+            dep_text = str(Path(dep).expanduser().resolve())
+        except OSError:
+            dep_text = str(dep)
+        prefix = dep_text.rstrip("/") + "/"
+        if path_text.startswith(prefix):
+            return "dep"
+    if root is not None:
+        try:
+            root_text = str(Path(root).expanduser().resolve())
+        except OSError:
+            root_text = str(root)
+        if path_text.startswith(root_text.rstrip("/") + "/"):
+            return "project"
+    return "dep"
+
+
+def workspace_symbol_module_name(uri):
+    path = uri_to_path(uri) if isinstance(uri, str) else None
+    if path is None:
+        return None
+    for directory in (path.parent, *path.parent.parents):
+        if (directory / "config.cpp").is_file():
+            return directory.name or None
+    return None
+
+
+def workspace_symbol_match_quality(name, query_lower):
+    if not query_lower:
+        return 2
+    lowered = name.lower()
+    if lowered == query_lower:
+        return 0
+    if lowered.startswith(query_lower):
+        return 1
+    return 2
+
+
+def filter_workspace_symbols_fallback(
+    symbols,
+    query,
+    scope,
+    symbol_class,
+    container,
+    module,
+    exact,
+    kind,
+    limit,
+    root,
+    deps,
+):
+    if not isinstance(symbols, list):
+        return []
+    query = query or ""
+    member_query = query
+    class_filter = symbol_class.lower() if isinstance(symbol_class, str) else None
+    if "." in query:
+        class_part, _sep, member_query = query.partition(".")
+        if class_filter is None:
+            class_filter = class_part.strip().lower()
+    container_filter = container.lower() if isinstance(container, str) else None
+    module_filter = module.lower() if isinstance(module, str) else None
+    query_lower = member_query.strip().lower()
+    exact_target = query_lower
+    filtered = []
+    for sym in symbols:
+        if not isinstance(sym, dict):
+            continue
+        name = sym.get("name")
+        if not isinstance(name, str):
+            continue
+        container_name = sym.get("containerName")
+        container_lower = (
+            container_name.lower() if isinstance(container_name, str) else None
+        )
+        if class_filter is not None and container_lower != class_filter:
+            continue
+        if container_filter is not None and container_lower != container_filter:
+            continue
+        if "." in query and query_lower and query_lower not in name.lower():
+            continue
+        if exact and name.lower() != exact_target:
+            continue
+        if kind is not None:
+            kind_name = WORKSPACE_SYMBOL_KIND_BY_LSP.get(sym.get("kind"))
+            if kind_name != kind:
+                continue
+        loc = sym.get("location") or {}
+        uri = loc.get("uri", "")
+        origin = workspace_symbol_origin(uri, root, deps)
+        if scope == "root" and origin != "project":
+            continue
+        if scope == "deps" and origin != "dep":
+            continue
+        if module_filter is not None:
+            module_name = workspace_symbol_module_name(uri)
+            if module_name is None or module_name.lower() != module_filter:
+                continue
+        filtered.append((sym, origin, uri))
+    filtered.sort(
+        key=lambda item: (
+            workspace_symbol_match_quality(item[0].get("name", ""), query_lower),
+            0 if item[1] == "project" else 1,
+            str(item[0].get("name", "")).lower(),
+            str(item[0].get("name", "")),
+            item[2],
+            (item[0].get("location") or {}).get("range", {})
+            .get("start", {})
+            .get("line", 0),
+            (item[0].get("location") or {}).get("range", {})
+            .get("start", {})
+            .get("character", 0),
+        )
+    )
+    result = [item[0] for item in filtered]
+    if limit is not None:
+        effective = limit if limit > 0 else WORKSPACE_SYMBOL_DEFAULT_LIMIT
+        result = result[:effective]
+    return result
+
+
+def format_symbol_human(sym):
+    raw_kind = sym.get("kind")
+    kind_label = SYMBOL_KIND.get(raw_kind, str(raw_kind))
+    loc = sym.get("location") or {}
+    sym_uri = loc.get("uri", "")
+    rng = loc.get("range") or {}
+    start = rng.get("start") or {}
+    line_no = start.get("line", -1) + 1
+    col_no = start.get("character", -1) + 1
+    name = sym.get("name", "")
+    container = sym.get("containerName")
+    container_part = f" ({container})" if container else ""
+    extended = any(
+        key in sym for key in ("origin", "module", "relation", "declaration")
+    )
+    if not extended:
+        return (
+            f"{kind_label:10} {name}{container_part}  "
+            f"{sym_uri}:{line_no}:{col_no}"
+        )
+    extras = []
+    relation = sym.get("relation")
+    declaration = sym.get("declaration")
+    if relation is not None or declaration is not None:
+        extras.append(f"[{relation or ''}:{declaration or ''}]")
+    origin = sym.get("origin")
+    module = sym.get("module")
+    if origin is not None or module is not None:
+        if origin is not None and module:
+            origin_text = f"{origin}:{module}"
+        elif origin is not None:
+            origin_text = str(origin)
+        else:
+            origin_text = str(module)
+        extras.append(f"[{origin_text}]")
+    suffix = (" " + " ".join(extras)) if extras else ""
+    return (
+        f"{str(kind_label).lower():10} {name}{container_part}{suffix}  "
+        f"{sym_uri}:{line_no}:{col_no}"
+    )
+
+
+def fallback_workspace_symbols(
+    session,
+    resp,
+    query,
+    limit,
+    scope,
+    symbol_class,
+    container,
+    module,
+    exact,
+    kind,
+):
+    res, err, err_kind = session.request_result(
+        "workspace/symbol", {"query": query}, timeout=120.0
+    )
+    if err is not None:
+        raise CommandError(err, kind=err_kind)
+    symbols = filter_workspace_symbols_fallback(
+        res,
+        query,
+        scope,
+        symbol_class,
+        container,
+        module,
+        exact,
+        kind,
+        limit,
+        getattr(session, "root", None),
+        getattr(session, "deps", []) or [],
+    )
+    resp["result"] = symbols
+    resp["_symbols_empty"] = not symbols
+    resp["warning"] = WORKSPACE_SYMBOL_FALLBACK_WARNING
+    resp["ok"] = True
+    return resp
+
+
+def run_symbols_command(
+    session,
+    resp,
+    query,
+    limit,
+    scope,
+    symbol_class,
+    container,
+    module,
+    exact,
+    kind,
+):
+    extended = (
+        scope is not None
+        or symbol_class is not None
+        or container is not None
+        or module is not None
+        or exact
+        or kind is not None
+        or limit is not None
+        or "." in query
+    )
+    session.ensure_initialized()
+    if not extended:
+        res, err, err_kind = session.request_result(
+            "workspace/symbol", {"query": query}, timeout=120.0
+        )
+        if err is not None:
+            raise CommandError(err, kind=err_kind)
+        raw_empty = not bool(res)
+        if isinstance(res, list) and limit is not None and limit >= 0:
+            res = res[:limit]
+        resp["result"] = res
+        resp["_symbols_empty"] = raw_empty
+        resp["ok"] = True
+        return resp
+
+    payload = {"query": query}
+    if scope is not None:
+        payload["scope"] = scope
+    if symbol_class is not None:
+        payload["class"] = symbol_class
+    if container is not None:
+        payload["container"] = container
+    if module is not None:
+        payload["module"] = module
+    if exact:
+        payload["exact"] = True
+    if kind is not None:
+        payload["kind"] = kind
+    if limit is not None:
+        payload["limit"] = limit
+    res, err, err_kind = session.request_result(
+        "workspace/executeCommand",
+        {"command": WORKSPACE_SYMBOL_COMMAND, "arguments": [payload]},
+        timeout=120.0,
+    )
+    if err is not None:
+        if workspace_symbol_custom_unsupported(err, err_kind):
+            return fallback_workspace_symbols(
+                session,
+                resp,
+                query,
+                limit,
+                scope,
+                symbol_class,
+                container,
+                module,
+                exact,
+                kind,
+            )
+        raise CommandError(err, kind=err_kind)
+    if res is None:
+        return fallback_workspace_symbols(
+            session,
+            resp,
+            query,
+            limit,
+            scope,
+            symbol_class,
+            container,
+            module,
+            exact,
+            kind,
+        )
+    if not isinstance(res, dict) or not isinstance(res.get("symbols"), list):
+        raise CommandError(
+            "unexpected enforceScriptLsp.workspaceSymbols result", kind="rpc"
+        )
+    symbols = res["symbols"]
+    resp["result"] = symbols
+    resp["_symbols_empty"] = not symbols
+    hint = res.get("hint")
+    if isinstance(hint, str) and hint:
+        resp["hint"] = hint
+    resp["ok"] = True
+    return resp
 
 
 def execute_command(
@@ -1506,6 +1975,12 @@ def execute_command(
     col=None,
     query="",
     limit=None,
+    scope=None,
+    symbol_class=None,
+    container=None,
+    module=None,
+    exact=False,
+    kind=None,
     new_name=None,
     apply=False,
     profile=None,
@@ -1543,10 +2018,17 @@ def execute_command(
                 query = ""
             if not isinstance(query, str):
                 raise CommandError("'query' must be a string")
-            if limit is not None and (
-                not isinstance(limit, int) or isinstance(limit, bool)
-            ):
-                raise CommandError("'limit' must be an integer")
+            scope = normalize_workspace_symbol_scope(scope)
+            symbol_class = normalize_workspace_symbol_name(symbol_class, "class")
+            container = normalize_workspace_symbol_name(container, "container")
+            module = normalize_workspace_symbol_name(module, "module")
+            if exact is None:
+                exact = False
+            if not isinstance(exact, bool):
+                raise CommandError("'exact' must be a boolean")
+            kind = normalize_workspace_symbol_kind(kind)
+            limit = normalize_workspace_symbol_limit(limit)
+            validate_workspace_symbol_options(query, symbol_class, container)
         if cmd == "rename":
             if not isinstance(new_name, str) or not new_name:
                 raise CommandError("'new_name' is required")
@@ -1560,19 +2042,18 @@ def execute_command(
                 raise CommandError(err, kind="profile")
 
         if cmd == "symbols":
-            session.ensure_initialized()
-            res, err, kind = session.request_result(
-                "workspace/symbol", {"query": query}, timeout=120.0
+            return run_symbols_command(
+                session,
+                resp,
+                query,
+                limit,
+                scope,
+                symbol_class,
+                container,
+                module,
+                exact,
+                kind,
             )
-            if err is not None:
-                raise CommandError(err, kind=kind)
-            raw_empty = not bool(res)
-            if isinstance(res, list) and limit is not None and limit >= 0:
-                res = res[:limit]
-            resp["result"] = res
-            resp["_symbols_empty"] = raw_empty
-            resp["ok"] = True
-            return resp
 
         uri = session.open_file(path)
         resp["_uri"] = uri
@@ -1794,7 +2275,15 @@ def json_response(resp, id_value=None, include_id=False):
         out["result"] = resp.get("result")
     if resp.get("error") is not None:
         out["error"] = resp.get("error")
-    for key in ("resolved", "hint", "followed_from", "enclosing", "files", "count"):
+    for key in (
+        "resolved",
+        "hint",
+        "warning",
+        "followed_from",
+        "enclosing",
+        "files",
+        "count",
+    ):
         if resp.get(key) is not None:
             out[key] = resp[key]
     return out
@@ -1844,7 +2333,9 @@ def render_locations_human(
 
 def render_human(session, resp, files_mode=False, count_mode=False):
     cmd = resp.get("cmd")
-    if resp.get("hint"):
+    if resp.get("warning"):
+        print(f"warning: {resp['warning']}", file=sys.stderr)
+    if resp.get("hint") and cmd != "symbols":
         print(f"lsp_query hint: {resp['hint']}", file=sys.stderr)
     if resp.get("_follow_name"):
         print(
@@ -1979,22 +2470,16 @@ def render_human(session, resp, files_mode=False, count_mode=False):
         return
 
     if cmd == "symbols":
-        if not ok or resp.get("_symbols_empty", not result):
+        res = result if ok and isinstance(result, list) else []
+        if not ok or not res or resp.get("_symbols_empty", False):
             print("(no symbols found)")
+            if resp.get("hint"):
+                print(resp["hint"])
             return
-        res = result or []
         for sym in res:
-            name = sym.get("name", "")
-            kind = SYMBOL_KIND.get(sym.get("kind"), str(sym.get("kind")))
-            loc = sym.get("location") or {}
-            sym_uri = loc.get("uri", "")
-            rng = loc.get("range") or {}
-            start = rng.get("start") or {}
-            line_no = start.get("line", -1) + 1
-            col_no = start.get("character", -1) + 1
-            container = sym.get("containerName")
-            container_part = f" ({container})" if container else ""
-            print(f"{kind:10} {name}{container_part}  {sym_uri}:{line_no}:{col_no}")
+            print(format_symbol_human(sym))
+        if resp.get("hint"):
+            print(resp["hint"])
         print(f"--- {len(res)} symbols ---")
         return
 
@@ -2198,9 +2683,10 @@ def main():
         action="store_true",
         help=(
             "read JSONL requests from stdin and print JSONL responses (one LSP session); "
-            "fields: id, cmd, file, line, col, query, limit, new_name, apply, profile, "
-            "enclosing, files, count, follow_declaration; cmd accepts any CLI command "
-            "including incoming-calls/outgoing-calls"
+            "fields: id, cmd, file, line, col, query, limit, scope, class, container, "
+            "module, exact, kind, new_name, apply, profile, enclosing, files, count, "
+            "follow_declaration; cmd accepts any CLI command including "
+            "incoming-calls/outgoing-calls"
         ),
     )
     parser.add_argument(
@@ -2305,15 +2791,68 @@ def main():
     ds.add_argument("file")
 
     sy = sub.add_parser(
-        "symbols", help="search symbols across workspace+dependencies"
+        "symbols",
+        help=(
+            "search symbols across workspace+dependencies; extended flags or a "
+            "Class.Method query use the enforceScriptLsp.workspaceSymbols command "
+            "(with fallback warning when unsupported)"
+        ),
+        description=(
+            "Search symbols across workspace and dependency roots. Bare "
+            "`symbols <query>` uses standard LSP workspace/symbol; any extended flag "
+            "(--scope, --class, --container, --module, --exact, --kind, --limit) or "
+            "a dotted Class.Method query uses the "
+            "enforceScriptLsp.workspaceSymbols command. If the server does not "
+            "support that command, the CLI falls back to standard workspace/symbol "
+            "with client-side filtering and prints a warning (the 200-symbol server "
+            "cap may already have cut results)."
+        ),
     )
     sy.add_argument("query")
+    sy.add_argument(
+        "--scope",
+        choices=("all", "root", "deps"),
+        default=None,
+        help=("symbol origin scope: all (project+deps), root (project only) or "
+              "deps (dependency roots only); default all"),
+    )
+    sy.add_argument(
+        "--class",
+        dest="symbol_class",
+        default=None,
+        metavar="NAME",
+        help=("hierarchy-aware member lookup on class NAME (self + ancestors; "
+              "same as Class.Method query)"),
+    )
+    sy.add_argument(
+        "--container",
+        default=None,
+        metavar="NAME",
+        help="exact containerName filter without hierarchy (mutually exclusive with --class)",
+    )
+    sy.add_argument(
+        "--module",
+        default=None,
+        metavar="NAME",
+        help="filter by module name (config.cpp directory, case-insensitive)",
+    )
+    sy.add_argument(
+        "--exact",
+        action="store_true",
+        help="only exact name matches",
+    )
+    sy.add_argument(
+        "--kind",
+        choices=WORKSPACE_SYMBOL_KINDS,
+        default=None,
+        help="filter by symbol kind",
+    )
     sy.add_argument(
         "--limit",
         type=int,
         default=None,
         metavar="N",
-        help="limit number of printed symbols (server caps at 200)",
+        help="limit number of symbols (0 = default 200, max 1000)",
     )
 
     rn = sub.add_parser(
@@ -2457,6 +2996,12 @@ def main():
                         col=req.get("col"),
                         query=req.get("query", ""),
                         limit=req.get("limit"),
+                        scope=req.get("scope"),
+                        symbol_class=req.get("class"),
+                        container=req.get("container"),
+                        module=req.get("module"),
+                        exact=req.get("exact"),
+                        kind=req.get("kind"),
                         new_name=req.get("new_name"),
                         apply=bool(req.get("apply", False)),
                         profile=req.get("profile"),
@@ -2505,6 +3050,12 @@ def main():
                 args.cmd,
                 query=args.query,
                 limit=args.limit,
+                scope=getattr(args, "scope", None),
+                symbol_class=getattr(args, "symbol_class", None),
+                container=getattr(args, "container", None),
+                module=getattr(args, "module", None),
+                exact=bool(getattr(args, "exact", False)),
+                kind=getattr(args, "kind", None),
             )
         else:
             files_flag = bool(getattr(args, "files", False))
