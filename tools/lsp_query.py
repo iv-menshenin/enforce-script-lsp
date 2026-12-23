@@ -1516,6 +1516,17 @@ WORKSPACE_SYMBOL_FALLBACK_WARNING = (
     "server does not support enforceScriptLsp.workspaceSymbols; "
     "filtering client-side after cap 200"
 )
+WORKSPACE_SYMBOL_FALLBACK_CLASS_NOTE = (
+    "; --class degrades to exact containerName filter without ancestor hierarchy"
+)
+
+
+def workspace_symbol_fallback_warning(symbol_class):
+    if symbol_class is not None:
+        return WORKSPACE_SYMBOL_FALLBACK_WARNING + WORKSPACE_SYMBOL_FALLBACK_CLASS_NOTE
+    return WORKSPACE_SYMBOL_FALLBACK_WARNING
+
+
 WORKSPACE_SYMBOL_KIND_BY_LSP = {
     5: "class",
     6: "method",
@@ -1721,9 +1732,10 @@ def filter_workspace_symbols_fallback(
     if not isinstance(symbols, list):
         return []
     query = query or ""
+    dotted_query = "." in query
     member_query = query
     class_filter = symbol_class.lower() if isinstance(symbol_class, str) else None
-    if "." in query:
+    if dotted_query:
         class_part, _sep, member_query = query.partition(".")
         if class_filter is None:
             class_filter = class_part.strip().lower()
@@ -1746,10 +1758,18 @@ def filter_workspace_symbols_fallback(
             continue
         if container_filter is not None and container_lower != container_filter:
             continue
-        if "." in query and query_lower and query_lower not in name.lower():
+        if dotted_query and query_lower and query_lower not in name.lower():
             continue
-        if exact and name.lower() != exact_target:
-            continue
+        if exact:
+            name_lower = name.lower()
+            if dotted_query:
+                if name_lower not in (
+                    query.strip().lower(),
+                    member_query.strip().lower(),
+                ):
+                    continue
+            elif name_lower != exact_target:
+                continue
         if kind is not None:
             kind_name = WORKSPACE_SYMBOL_KIND_BY_LSP.get(sym.get("kind"))
             if kind_name != kind:
@@ -1862,7 +1882,7 @@ def fallback_workspace_symbols(
     )
     resp["result"] = symbols
     resp["_symbols_empty"] = not symbols
-    resp["warning"] = WORKSPACE_SYMBOL_FALLBACK_WARNING
+    resp["warning"] = workspace_symbol_fallback_warning(symbol_class)
     resp["ok"] = True
     return resp
 
@@ -1897,8 +1917,6 @@ def run_symbols_command(
         if err is not None:
             raise CommandError(err, kind=err_kind)
         raw_empty = not bool(res)
-        if isinstance(res, list) and limit is not None and limit >= 0:
-            res = res[:limit]
         resp["result"] = res
         resp["_symbols_empty"] = raw_empty
         resp["ok"] = True

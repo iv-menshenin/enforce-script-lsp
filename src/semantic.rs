@@ -391,23 +391,291 @@ pub struct GlobalEnvironment {
     /// inheritance chain (a parent file that fails to parse) doesn't flood
     /// "undefined identifier" noise.
     pub all_members: HashSet<String>,
+    /// Dependency-root base layer (None for flat environments, including
+    /// synthetic unit-test environments). The fields above hold the overlay
+    /// (visible project declarations) when a base is present.
+    pub(crate) base: Option<Arc<GlobalEnvironment>>,
+    /// Classes whose dependency-root entries are shadowed by an overlay plain
+    /// class declaration (its members, parent and metadata are ignored).
+    pub(crate) masked_classes: HashSet<String>,
+    /// Member names that only exist in masked base classes and therefore must
+    /// not count as known members via the base layer.
+    pub(crate) excluded_all_members: HashSet<String>,
 }
 
 impl GlobalEnvironment {
+    /// Effective parent of `class` in this environment (overlay first, then
+    /// the dependency base unless the class is masked by an overlay plain
+    /// declaration).
+    pub fn class_parent(&self, class: &str) -> Option<String> {
+        if let Some(parent) = self.class_parents.get(class) {
+            return parent.clone();
+        }
+        if self.masked_classes.contains(class) {
+            return None;
+        }
+        self.base
+            .as_ref()
+            .and_then(|base| base.class_parents.get(class).cloned().flatten())
+    }
+
+    /// Whether `class` has an effective parent entry (even if `None`).
+    pub fn has_class_parent_entry(&self, class: &str) -> bool {
+        if self.class_parents.contains_key(class) {
+            return true;
+        }
+        !self.masked_classes.contains(class)
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.class_parents.contains_key(class))
+    }
+
+    /// Whether `name` is a global symbol (class, enum, typedef, function,
+    /// variable) in the overlay or the dependency base.
+    pub fn contains_global(&self, name: &str) -> bool {
+        self.globals.contains(name)
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.globals.contains(name))
+    }
+
+    /// Whether `name` is a known class/enum/typedef type name.
+    pub fn contains_type(&self, name: &str) -> bool {
+        self.types.contains(name)
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.types.contains(name))
+    }
+
+    /// Whether `name` is known as a type via any of the environment maps
+    /// (types, class parent entries or member classes).
+    pub fn is_known_env_type(&self, name: &str) -> bool {
+        if self.types.contains(name)
+            || self.class_parents.contains_key(name)
+            || self.class_members.contains_key(name)
+        {
+            return true;
+        }
+        if self.masked_classes.contains(name) {
+            return false;
+        }
+        self.base.as_ref().is_some_and(|base| {
+            base.types.contains(name)
+                || base.class_parents.contains_key(name)
+                || base.class_members.contains_key(name)
+        })
+    }
+
+    /// Whether `name` is declared as a member of `class` itself (no ancestor
+    /// walk).
+    pub fn class_has_member(&self, class: &str, name: &str) -> bool {
+        if self
+            .class_members
+            .get(class)
+            .is_some_and(|members| members.contains(name))
+        {
+            return true;
+        }
+        !self.masked_classes.contains(class)
+            && self.base.as_ref().is_some_and(|base| {
+                base.class_members
+                    .get(class)
+                    .is_some_and(|members| members.contains(name))
+            })
+    }
+
     /// Whether `name` is a member of `class` or any of its ancestors.
     pub fn has_member(&self, class: &str, name: &str) -> bool {
         let mut current = Some(class.to_string());
+        let mut guard = 0;
         while let Some(c) = current {
-            if let Some(members) = self.class_members.get(&c)
-                && members.contains(name)
-            {
+            if self.class_has_member(&c, name) {
                 return true;
             }
-            current = self.class_parents.get(&c).cloned().flatten();
+            current = self.class_parent(&c);
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
         }
         false
     }
 
+    /// Whether `name` is a member of any class (lenient fallback).
+    pub fn has_any_member(&self, name: &str) -> bool {
+        if self.all_members.contains(name) {
+            return true;
+        }
+        !self.excluded_all_members.contains(name)
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.all_members.contains(name))
+    }
+
+    /// Declared type of member `name` on `class` (overlay overrides base;
+    /// masked classes ignore the base).
+    pub fn member_type(&self, class: &str, name: &str) -> Option<&TypeRef> {
+        if let Some(ty) = self
+            .class_member_types
+            .get(class)
+            .and_then(|members| members.get(name))
+        {
+            return Some(ty);
+        }
+        if self.masked_classes.contains(class) {
+            return None;
+        }
+        self.base
+            .as_ref()
+            .and_then(|base| base.class_member_types.get(class).and_then(|m| m.get(name)))
+    }
+
+    /// Parameters of member `name` on `class`, or `None` when the member is
+    /// overloaded/ambiguous across the visible declarations.
+    pub fn member_params(&self, class: &str, name: &str) -> Option<&[Parameter]> {
+        if self.member_is_ambiguous(class, name) {
+            return None;
+        }
+        if let Some(params) = self
+            .class_member_params
+            .get(class)
+            .and_then(|members| members.get(name))
+        {
+            return Some(params.as_slice());
+        }
+        if self.masked_classes.contains(class) {
+            return None;
+        }
+        self.base.as_ref().and_then(|base| {
+            base.class_member_params
+                .get(class)
+                .and_then(|members| members.get(name))
+                .map(Vec::as_slice)
+        })
+    }
+
+    /// Whether `(class, member)` has multiple visible method declarations
+    /// (within the overlay, within the base, or one in each layer).
+    pub fn member_is_ambiguous(&self, class: &str, name: &str) -> bool {
+        let pair = (class.to_string(), name.to_string());
+        if self.ambiguous_members.contains(&pair) {
+            return true;
+        }
+        if self.masked_classes.contains(class) {
+            return false;
+        }
+        let Some(base) = &self.base else {
+            return false;
+        };
+        if base.ambiguous_members.contains(&pair) {
+            return true;
+        }
+        self.class_member_params
+            .get(class)
+            .and_then(|members| members.get(name))
+            .is_some()
+            && base
+                .class_member_params
+                .get(class)
+                .and_then(|members| members.get(name))
+                .is_some()
+    }
+
+    /// Generic template parameter names of class `name`.
+    pub fn template_params_of(&self, name: &str) -> Option<&Vec<String>> {
+        self.class_template_params.get(name).or_else(|| {
+            self.base
+                .as_ref()
+                .and_then(|base| base.class_template_params.get(name))
+        })
+    }
+
+    /// Underlying type of typedef alias `name`.
+    pub fn type_alias_of(&self, name: &str) -> Option<&TypeRef> {
+        self.type_aliases.get(name).or_else(|| {
+            self.base
+                .as_ref()
+                .and_then(|base| base.type_aliases.get(name))
+        })
+    }
+
+    fn has_own_global_function(&self, name: &str) -> bool {
+        self.global_function_params.contains_key(name)
+            || self.global_function_types.contains_key(name)
+    }
+
+    /// Whether a global function `name` has conflicting definitions within a
+    /// layer or across overlay and base.
+    pub fn is_ambiguous_global_function(&self, name: &str) -> bool {
+        if self.ambiguous_functions.contains(name) {
+            return true;
+        }
+        let Some(base) = &self.base else {
+            return false;
+        };
+        if base.ambiguous_functions.contains(name) {
+            return true;
+        }
+        self.has_own_global_function(name)
+            && (base.global_function_params.contains_key(name)
+                || base.global_function_types.contains_key(name))
+    }
+
+    /// Parameters of global function `name` (`None` when ambiguous).
+    pub fn global_params(&self, name: &str) -> Option<&[Parameter]> {
+        if self.is_ambiguous_global_function(name) {
+            return None;
+        }
+        if let Some(params) = self.global_function_params.get(name) {
+            return Some(params.as_slice());
+        }
+        self.base
+            .as_ref()
+            .and_then(|base| base.global_function_params.get(name).map(Vec::as_slice))
+    }
+
+    /// Return type of global function `name` (`None` when ambiguous).
+    pub fn global_return_type(&self, name: &str) -> Option<&TypeRef> {
+        if self.is_ambiguous_global_function(name) {
+            return None;
+        }
+        if let Some(ty) = self.global_function_types.get(name) {
+            return Some(ty);
+        }
+        if self.has_own_global_function(name) {
+            return None;
+        }
+        self.base
+            .as_ref()
+            .and_then(|base| base.global_function_types.get(name))
+    }
+
+    /// Collect known type candidate names from both layers for "did you mean"
+    /// suggestions and derived-member hints.
+    pub fn collect_type_candidates(&self, out: &mut BTreeSet<String>) {
+        out.extend(self.types.iter().cloned());
+        out.extend(self.class_parents.keys().cloned());
+        out.extend(self.class_members.keys().cloned());
+        if let Some(base) = &self.base {
+            out.extend(base.types.iter().cloned());
+            out.extend(
+                base.class_parents
+                    .keys()
+                    .filter(|name| !self.masked_classes.contains(*name))
+                    .cloned(),
+            );
+            out.extend(
+                base.class_members
+                    .keys()
+                    .filter(|name| !self.masked_classes.contains(*name))
+                    .cloned(),
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1343,14 +1611,14 @@ impl SemanticAnalyzer {
                     // *unrelated* class is undefined (strict namespace model),
                     // unless `lenient_member_scope` opts back into the
                     // "member of any class" fallback.
-                    let known_global = self.global_env.globals.contains(name);
+                    let known_global = self.global_env.contains_global(name);
                     let inherited = self
                         .symbol_table
                         .current_class
                         .as_deref()
                         .is_some_and(|c| self.global_env.has_member(c, name));
                     let lenient_known = self.lenient_member_scope
-                        && self.global_env.all_members.contains(name);
+                        && self.global_env.has_any_member(name);
                     let engine_known = KNOWN_ENGINE_CONSTANTS.contains(&name.as_str());
                     if !self.suppress_undefined
                         && !name.contains('.')
@@ -1642,11 +1910,7 @@ impl SemanticAnalyzer {
         let explicit = if let Some(parent) = self.class_hierarchy.get(class) {
             parent.clone()
         } else {
-            self.global_env
-                .class_parents
-                .get(class)
-                .cloned()
-                .flatten()
+            self.global_env.class_parent(class)
         };
         if explicit.is_some() {
             return explicit;
@@ -2041,9 +2305,7 @@ impl SemanticAnalyzer {
     fn suggest_known_type(&self, name: &str) -> Option<String> {
         let lower = name.to_lowercase();
         let mut candidates: BTreeSet<String> = BTreeSet::new();
-        candidates.extend(self.global_env.types.iter().cloned());
-        candidates.extend(self.global_env.class_parents.keys().cloned());
-        candidates.extend(self.global_env.class_members.keys().cloned());
+        self.global_env.collect_type_candidates(&mut candidates);
         for symbol in self.symbol_table.get_all_symbols() {
             if matches!(symbol.kind, SymbolKind::Class | SymbolKind::Enum) {
                 candidates.insert(symbol.name.clone());
@@ -2080,9 +2342,7 @@ impl SemanticAnalyzer {
     /// Whether `name` is a known class/enum/typedef type.
     fn is_known_type(&self, name: &str) -> bool {
         self.class_hierarchy.contains_key(name)
-            || self.global_env.types.contains(name)
-            || self.global_env.class_parents.contains_key(name)
-            || self.global_env.class_members.contains_key(name)
+            || self.global_env.is_known_env_type(name)
             || self
                 .symbol_table
                 .get_all_symbols()
@@ -2128,12 +2388,7 @@ impl SemanticAnalyzer {
             {
                 return true;
             }
-            if self
-                .global_env
-                .class_members
-                .get(&c)
-                .is_some_and(|m| m.contains(member))
-            {
+            if self.global_env.class_has_member(&c, member) {
                 return true;
             }
             current = self.parent_of(&c);
@@ -2151,9 +2406,7 @@ impl SemanticAnalyzer {
     fn find_derived_member_owner(&self, class: &str, member: &str) -> Option<String> {
         let mut names = BTreeSet::new();
         names.extend(self.class_hierarchy.keys().cloned());
-        names.extend(self.global_env.class_parents.keys().cloned());
-        names.extend(self.global_env.types.iter().cloned());
-        names.extend(self.global_env.class_members.keys().cloned());
+        self.global_env.collect_type_candidates(&mut names);
 
         let mut best: Option<(usize, String)> = None;
         for name in names {
@@ -2210,12 +2463,7 @@ impl SemanticAnalyzer {
             {
                 return Some(t.clone());
             }
-            if let Some(t) = self
-                .global_env
-                .class_member_types
-                .get(&c)
-                .and_then(|m| m.get(member))
-            {
+            if let Some(t) = self.global_env.member_type(&c, member) {
                 return Some(t.clone());
             }
             current = self.parent_of(&c);
@@ -2255,29 +2503,15 @@ impl SemanticAnalyzer {
                     parameters: symbol.parameters.clone(),
                 });
             }
-            if self
-                .global_env
-                .ambiguous_members
-                .contains(&(c.clone(), name.to_string()))
-            {
-                return None;
-            }
-            if let Some(parameters) = self
-                .global_env
-                .class_member_params
-                .get(&c)
-                .and_then(|m| m.get(name))
-            {
-                let return_type = self
-                    .global_env
-                    .class_member_types
-                    .get(&c)
-                    .and_then(|m| m.get(name))
-                    .cloned();
+            if let Some(parameters) = self.global_env.member_params(&c, name) {
+                let return_type = self.global_env.member_type(&c, name).cloned();
                 return Some(CallableInfo {
                     return_type,
-                    parameters: parameters.clone(),
+                    parameters: parameters.to_vec(),
                 });
+            }
+            if self.global_env.member_is_ambiguous(&c, name) {
+                return None;
             }
             current = self.parent_of(&c);
             guard += 1;
@@ -2324,16 +2558,16 @@ impl SemanticAnalyzer {
                 {
                     return Some(info);
                 }
-                if self.global_env.ambiguous_functions.contains(name) {
+                if self.global_env.is_ambiguous_global_function(name) {
                     return None;
                 }
-                if let Some(parameters) = self.global_env.global_function_params.get(name) {
+                if let Some(parameters) = self.global_env.global_params(name) {
                     return Some(CallableInfo {
-                        return_type: self.global_env.global_function_types.get(name).cloned(),
-                        parameters: parameters.clone(),
+                        return_type: self.global_env.global_return_type(name).cloned(),
+                        parameters: parameters.to_vec(),
                     });
                 }
-                if let Some(return_type) = self.global_env.global_function_types.get(name) {
+                if let Some(return_type) = self.global_env.global_return_type(name) {
                     return Some(CallableInfo {
                         return_type: Some(return_type.clone()),
                         parameters: Vec::new(),
@@ -2395,7 +2629,7 @@ impl SemanticAnalyzer {
             _ => self
                 .template_params
                 .get(name)
-                .or_else(|| self.global_env.class_template_params.get(name))?
+                .or_else(|| self.global_env.template_params_of(name))?
                 .clone(),
         };
         if params.is_empty() {
@@ -2594,7 +2828,7 @@ impl SemanticAnalyzer {
             let alias = self
                 .type_aliases
                 .get(&base)
-                .or_else(|| self.global_env.type_aliases.get(&base))
+                .or_else(|| self.global_env.type_alias_of(&base))
                 .cloned();
             match alias {
                 Some(alias_ty) => {
@@ -3251,8 +3485,7 @@ impl SemanticAnalyzer {
             return symbol.type_ref.as_ref().map(type_ref_base_name);
         }
         self.global_env
-            .global_function_types
-            .get(name)
+            .global_return_type(name)
             .map(type_ref_base_name)
     }
 

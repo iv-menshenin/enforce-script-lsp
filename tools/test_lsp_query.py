@@ -1017,10 +1017,14 @@ class TestSymbolsExecuteCommand(unittest.TestCase):
         self.assertEqual(sym["name"], "Check")
         self.assertEqual(sym["location"]["uri"], root_uri)
         self.assertEqual(sym["location"]["range"]["start"]["line"], 5)
-        self.assertEqual(resp["warning"], q.WORKSPACE_SYMBOL_FALLBACK_WARNING)
+        expected_warning = q.workspace_symbol_fallback_warning(
+            "OSD_ObjectiveDispatch"
+        )
+        self.assertEqual(resp["warning"], expected_warning)
+        self.assertIn("containerName", resp["warning"])
         self.assertFalse(resp["_symbols_empty"])
         out = q.json_response(resp)
-        self.assertEqual(out["warning"], q.WORKSPACE_SYMBOL_FALLBACK_WARNING)
+        self.assertEqual(out["warning"], expected_warning)
 
     def test_fallback_handles_null_custom_result_and_container_filter(self):
         root_uri = "file:///workspace/root/src/A.c"

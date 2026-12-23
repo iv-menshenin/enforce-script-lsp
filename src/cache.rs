@@ -23,7 +23,7 @@ use crate::semantic::{Symbol, SymbolKind};
 use crate::workspace::Workspace;
 
 const MAGIC: &[u8; 8] = b"ENFDC001";
-const FORMAT_VERSION: u32 = 6;
+const FORMAT_VERSION: u32 = 7;
 
 fn valid_profile_mask(mask: u8) -> bool {
     mask != 0 && (mask & !PROFILE_BOTH) == 0
@@ -303,7 +303,7 @@ impl Writer {
             self.u8(mask);
         }
     }
-    fn usage(&mut self, u: &IndexedUsage, profiles: u8) {
+    fn usage(&mut self, u: &IndexedUsage) {
         self.str(&u.name);
         self.str(&u.uri);
         self.span(&u.span);
@@ -317,11 +317,6 @@ impl Writer {
             None => self.u8(0),
         }
         self.opt_str(&u.object_name);
-        self.u8(if valid_profile_mask(profiles) {
-            profiles
-        } else {
-            PROFILE_BOTH
-        });
     }
     fn file_data(&mut self, d: &FileIndexData) {
         self.str(&d.uri);
@@ -366,26 +361,31 @@ impl Writer {
                 self.str(param);
             }
         }
+        self.masks(&d.class_template_profiles, d.class_template_params.len());
         self.usize(d.type_aliases.len());
         for (name, ty) in &d.type_aliases {
             self.str(name);
             self.type_ref(ty);
         }
+        self.masks(&d.type_alias_profiles, d.type_aliases.len());
         self.usize(d.local_types.len());
         for (k, v) in &d.local_types {
             self.str(k);
             self.str(v);
         }
         self.usize(d.usages.len());
-        for (i, u) in d.usages.iter().enumerate() {
-            let mask = d
-                .usage_profiles
-                .get(i)
-                .copied()
-                .unwrap_or(u.profiles);
-            self.usage(u, mask);
+        for u in &d.usages {
+            self.usage(u);
         }
-        self.masks(&d.usage_profiles, d.usages.len());
+        let usage_masks: Vec<u8> = (0..d.usages.len())
+            .map(|i| {
+                d.usage_profiles
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| d.usages.get(i).map(|u| u.profiles).unwrap_or(PROFILE_BOTH))
+            })
+            .collect();
+        self.masks(&usage_masks, d.usages.len());
         self.usize(d.symbol_name_spans.len());
         for (name, start, end, name_span) in &d.symbol_name_spans {
             self.str(name);
@@ -585,10 +585,6 @@ impl<'a> Reader<'a> {
             _ => return None,
         };
         let object_name = self.opt_str()?;
-        let profiles = self.u8()?;
-        if !valid_profile_mask(profiles) {
-            return None;
-        }
         Some(IndexedUsage {
             name,
             uri,
@@ -597,7 +593,7 @@ impl<'a> Reader<'a> {
             enclosing_class,
             enclosing_method_line,
             object_name,
-            profiles,
+            profiles: PROFILE_BOTH,
         })
     }
     fn file_data(&mut self) -> Option<FileIndexData> {
@@ -643,11 +639,13 @@ impl<'a> Reader<'a> {
             }
             class_template_params.push((name, params));
         }
+        let class_template_profiles = self.masks(class_template_params.len())?;
         let an = self.count(1_000_000)?;
         let mut type_aliases = Vec::with_capacity(an.min(1024));
         for _ in 0..an {
             type_aliases.push((self.string()?, self.type_ref()?));
         }
+        let type_alias_profiles = self.masks(type_aliases.len())?;
         let ln = self.count(10_000_000)?;
         let mut local_types = HashMap::new();
         for _ in 0..ln {
@@ -690,7 +688,9 @@ impl<'a> Reader<'a> {
             class_decl_parents,
             class_decl_parent_masks,
             class_template_params,
+            class_template_profiles,
             type_aliases,
+            type_alias_profiles,
             usages,
             usage_profiles,
             local_types,
@@ -1191,10 +1191,12 @@ mod tests {
             class_decl_parents: vec![("Foo".to_string(), Some("Base".to_string()))],
             class_decl_parent_masks: vec![PROFILE_BOTH],
             class_template_params: vec![("Box".to_string(), vec!["T".to_string()])],
+            class_template_profiles: vec![PROFILE_SERVER],
             type_aliases: vec![(
                 "Strings".to_string(),
                 TypeRef::Template("array".to_string(), vec![TypeRef::Primitive("string".to_string())]),
             )],
+            type_alias_profiles: vec![PROFILE_CLIENT],
             local_types: HashMap::from([("x".to_string(), "Foo".to_string())]),
             symbol_name_spans: vec![("Foo".to_string(), span.start.offset, span.end.offset, span.clone())],
             local_defs: vec![crate::index::LocalDef {
@@ -1235,6 +1237,8 @@ mod tests {
             f.class_template_params,
             vec![("Box".to_string(), vec!["T".to_string()])]
         );
+        assert_eq!(f.class_template_profiles, vec![PROFILE_SERVER]);
+        assert_eq!(f.type_alias_profiles, vec![PROFILE_CLIENT]);
         assert_eq!(f.local_types.get("x").map(String::as_str), Some("Foo"));
         assert_eq!(f.usages.len(), 1);
         assert_eq!(f.usages[0].enclosing_method_line, Some(7));
@@ -1246,9 +1250,9 @@ mod tests {
     }
 
     #[test]
-    fn format_version_5_snapshot_is_rejected() {
+    fn format_version_6_snapshot_is_rejected() {
         let mut bytes = encode_snapshot("fp", &[sample_data()]);
-        bytes[8..12].copy_from_slice(&5u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&6u32.to_le_bytes());
         assert!(decode_snapshot(&bytes).is_none());
     }
 

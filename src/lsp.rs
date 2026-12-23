@@ -12,9 +12,9 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 use crate::lexer::Lexer;
 use crate::index::{
-    has_preprocessor_directives, identity_for_callable, mentions_any_define, DeclarationKind,
-    IndexedSymbol, IndexedUsage, MemberRelation, ScopeView, SymbolIndex, UsageRole, PROFILE_BOTH,
-    PROFILE_CLIENT, PROFILE_SERVER,
+    has_preprocessor_directives, identity_for_callable, mentions_any_define, same_uri,
+    DeclarationKind, IndexedSymbol, IndexedUsage, MemberRelation, ScopeView, SymbolIndex,
+    UsageRole, PROFILE_BOTH, PROFILE_CLIENT, PROFILE_SERVER,
 };
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms, trim_memory};
@@ -267,7 +267,7 @@ fn defines_fingerprint(defines: &HashSet<String>) -> String {
     format!("{:016x}", hash)
 }
 
-const ENV_CACHE_LIMIT: usize = 2;
+const ENV_CACHE_LIMIT: usize = 16;
 
 fn profile_mask_for_name(profile: &str) -> u8 {
     if profile == "server" {
@@ -297,9 +297,13 @@ fn profile_label(profile: u8) -> &'static str {
 
 struct EnvCacheState {
     generation: u64,
+    /// Scope-overlay environments keyed by `(module, profile)`.
     entries: HashMap<(Option<String>, u8), (Arc<GlobalEnvironment>, u64)>,
+    /// Dependency-root base environments keyed by profile.
+    base_entries: HashMap<u8, Arc<GlobalEnvironment>>,
     tick: u64,
     builds: u64,
+    base_builds: u64,
     hits: u64,
 }
 
@@ -308,8 +312,10 @@ impl Default for EnvCacheState {
         EnvCacheState {
             generation: u64::MAX,
             entries: HashMap::new(),
+            base_entries: HashMap::new(),
             tick: 0,
             builds: 0,
+            base_builds: 0,
             hits: 0,
         }
     }
@@ -320,14 +326,18 @@ impl Default for EnvCacheState {
 /// were actually released.
 fn clear_env_cache(env_cache: &Arc<Mutex<EnvCacheState>>, reason: &str) -> usize {
     let mut state = env_cache.lock().unwrap();
-    let cleared = state.entries.len();
+    let entries_cleared = state.entries.len();
+    let base_entries_cleared = state.base_entries.len();
+    let cleared = entries_cleared + base_entries_cleared;
     if cleared > 0 {
         state.entries.clear();
+        state.base_entries.clear();
         event(
             "env.cache_clear",
             serde_json::json!({
                 "reason": reason,
-                "entries_cleared": cleared,
+                "entries_cleared": entries_cleared,
+                "base_entries_cleared": base_entries_cleared,
                 "generation": state.generation,
             }),
         );
@@ -370,8 +380,10 @@ fn cached_global_environment(
     if state.generation != generation {
         let old_generation = state.generation;
         let entries_cleared = state.entries.len();
+        let base_entries_cleared = state.base_entries.len();
         state.generation = generation;
         state.entries.clear();
+        state.base_entries.clear();
         if old_generation != u64::MAX {
             event(
                 "env.cache_clear",
@@ -380,6 +392,7 @@ fn cached_global_environment(
                     "old_generation": old_generation,
                     "new_generation": generation,
                     "entries_cleared": entries_cleared,
+                    "base_entries_cleared": base_entries_cleared,
                 }),
             );
         }
@@ -391,6 +404,36 @@ fn cached_global_environment(
     let scope = match workspace_scope {
         Some(scope) => scope,
         None => index.global_scope(),
+    };
+    let base = if scope.all_dependency_roots && !index.dependency_roots().is_empty() {
+        let existing_base = state.base_entries.get(&profile).cloned();
+        Some(if let Some(base) = existing_base {
+            base
+        } else {
+            let build_start = Instant::now();
+            let built = index.environment_base(profile);
+            let build_ms = ms(build_start);
+            state.base_builds += 1;
+            state.base_entries.insert(profile, built.clone());
+            event(
+                "env.build",
+                serde_json::json!({
+                    "ms": build_ms,
+                    "base": true,
+                    "key": format!("base|{}", profile_label(profile)),
+                    "generation": state.generation,
+                    "entries": state.entries.len(),
+                    "base_entries": state.base_entries.len(),
+                    "builds": state.builds,
+                    "base_builds": state.base_builds,
+                    "hits": state.hits,
+                    "rss_mb": crate::perf_log::rss_mb(),
+                }),
+            );
+            built
+        })
+    } else {
+        None
     };
     let module_key = if has_workspace_scope {
         workspace_module
@@ -425,7 +468,7 @@ fn cached_global_environment(
         return (Some(env), true, ms(start));
     }
     let build_start = Instant::now();
-    let env = index.environment_for_scope(key.0.as_deref(), &scope, profile);
+    let env = index.environment_overlay_for_scope(key.0.as_deref(), &scope, profile, base);
     let build_ms = ms(build_start);
     state.builds += 1;
     if state.entries.len() >= ENV_CACHE_LIMIT
@@ -442,10 +485,13 @@ fn cached_global_environment(
         "env.build",
         serde_json::json!({
             "ms": build_ms,
+            "base": false,
             "key": key_label,
             "generation": state.generation,
             "entries": state.entries.len(),
+            "base_entries": state.base_entries.len(),
             "builds": state.builds,
+            "base_builds": state.base_builds,
             "hits": state.hits,
             "rss_mb": crate::perf_log::rss_mb(),
         }),
@@ -501,6 +547,40 @@ fn analyzer_for_document(
     analyzer.set_check_unknown_types(has_dependency_roots);
     analyzer.set_unknown_type_severity(*unknown_type_severity.read().unwrap());
     (analyzer, hit, ems)
+}
+
+/// Sort open documents by owning module (`config.cpp`) so scope-overlay cache
+/// entries stay hot for all files of the same module during a re-analysis
+/// pass (DashMap iteration order is otherwise arbitrary).
+fn sort_document_pairs_by_module(
+    mut docs: Vec<(String, String)>,
+    workspace: &Arc<RwLock<Option<Workspace>>>,
+) -> Vec<(String, String)> {
+    let guard = workspace.read().unwrap();
+    let ws_ref = guard.as_ref();
+    docs.sort_by_cached_key(|(uri, _)| {
+        let module = ws_ref
+            .and_then(|ws| {
+                Url::parse(uri)
+                    .ok()
+                    .and_then(|url| url.to_file_path().ok())
+                    .and_then(|path| ws.module_key_for(&path))
+            })
+            .unwrap_or_default();
+        (module, uri.clone())
+    });
+    docs
+}
+
+fn sorted_open_document_pairs(
+    documents: &Arc<DashMap<String, DocumentData>>,
+    workspace: &Arc<RwLock<Option<Workspace>>>,
+) -> Vec<(String, String)> {
+    let docs: Vec<(String, String)> = documents
+        .iter()
+        .map(|d| (d.key().clone(), d.value().text.clone()))
+        .collect();
+    sort_document_pairs_by_module(docs, workspace)
 }
 
 /// Whether the file must be parsed a second time for the alternate profile:
@@ -725,11 +805,7 @@ impl Backend {
 
     async fn reanalyze_open_documents(&self) {
         let start = Instant::now();
-        let docs: Vec<(String, String)> = self
-            .documents
-            .iter()
-            .map(|d| (d.key().clone(), d.value().text.clone()))
-            .collect();
+        let docs = sorted_open_document_pairs(&self.documents, &self.workspace);
         let count = docs.len();
         for (uri, text) in docs {
             self.analyze_document(&uri, &text).await;
@@ -797,6 +873,7 @@ impl Backend {
             "profile_switch",
             serde_json::json!({"from": old_profile, "to": profile}),
         );
+        clear_env_cache(&self.env_cache, "profile_switch");
         let t = Instant::now();
         self.reanalyze_open_documents().await;
         event(
@@ -875,10 +952,7 @@ impl Backend {
                 "config_change_rebuild",
                 serde_json::json!({}),
             );
-            let open: Vec<(String, String)> = documents
-                .iter()
-                .map(|d| (d.key().clone(), d.value().text.clone()))
-                .collect();
+            let open = sorted_open_document_pairs(&documents, &workspace);
             let docs_count = open.len();
             let t = Instant::now();
             for (uri, text) in open {
@@ -1107,13 +1181,15 @@ impl Backend {
             }
             let index_ms = ms(t);
             // Re-analyze open documents so their diagnostics reflect the new index.
-            let open: Vec<(String, String)> = documents
-                .iter()
-                .map(|d| (d.key().clone(), d.value().text.clone()))
-                .collect();
+            let open = sorted_open_document_pairs(&documents, &workspace);
             let docs_count = open.len();
             let t = Instant::now();
+            let mut aborted = false;
             for (uri, text) in open {
+                if generation != gen_counter.load(Ordering::SeqCst) {
+                    aborted = true;
+                    break;
+                }
                 Backend::analyze_document_impl(
                     &uri,
                     &text,
@@ -1146,6 +1222,7 @@ impl Backend {
                     "index_ms": index_ms,
                     "reanalyze_docs": docs_count,
                     "reanalyze_ms": ms(t),
+                    "aborted": aborted,
                     "total_ms": ms(total_start),
                     "env_changed": env_changed,
                     "index_generation": index_generation.load(Ordering::SeqCst),
@@ -1414,22 +1491,14 @@ impl Backend {
             let workspace_guard = workspace.read().unwrap();
             let index_guard = symbol_index.read().unwrap();
             match (index_guard.as_ref(), workspace_guard.as_ref()) {
-                (Some(index), Some(ws)) => {
-                    let scope = Url::parse(uri)
-                        .ok()
-                        .and_then(|u| u.to_file_path().ok())
-                        .map(|path| ws.input_scope_for_path(&path))
-                        .unwrap_or_else(|| ws.global_scope());
-                    duplicate_class_diagnostics(
-                        prog,
-                        uri,
-                        ws,
-                        index,
-                        &scope,
-                        active_profile,
-                        suppress_dependency_diagnostics,
-                    )
-                }
+                (Some(index), Some(ws)) => duplicate_class_diagnostics(
+                    prog,
+                    uri,
+                    ws,
+                    index,
+                    active_profile,
+                    suppress_dependency_diagnostics,
+                ),
                 _ => Vec::new(),
             }
         };
@@ -2846,6 +2915,12 @@ fn workspace_symbol_hierarchy_search(
     member_query: &str,
     classifier: &mut WorkspaceSymbolClassifier,
 ) -> WorkspaceSymbolResult {
+    if query.exact && member_query.trim().is_empty() {
+        return WorkspaceSymbolResult {
+            entries: Vec::new(),
+            hint: None,
+        };
+    }
     let module_filter = query
         .module
         .as_deref()
@@ -2900,10 +2975,16 @@ fn workspace_symbol_hierarchy_search(
             })
             .collect()
     };
+    let mut unique_scopes: Vec<ModuleScope> = Vec::new();
+    for scope in module_scopes {
+        if !unique_scopes.iter().any(|existing| existing == &scope) {
+            unique_scopes.push(scope);
+        }
+    }
     let member_lower = member_query.trim().to_lowercase();
     let mut seen: HashSet<(String, usize, usize, String, Option<String>)> = HashSet::new();
     let mut ranked: Vec<(u8, usize, u8, u8, String, WorkspaceSymbolEntry)> = Vec::new();
-    for scope in &module_scopes {
+    for scope in &unique_scopes {
         for hit in index.class_member_hierarchy_hits(&canonical, scope, profile) {
             let sym = &hit.occ.symbol;
             let Some(quality) = workspace_symbol_match_quality(&sym.name.to_lowercase(), &member_lower)
@@ -3028,6 +3109,12 @@ fn workspace_symbol_search(
         None => index.global_scope(),
     };
     let query_text = query.query.trim();
+    if query.exact && query_text.is_empty() {
+        return WorkspaceSymbolResult {
+            entries: Vec::new(),
+            hint: None,
+        };
+    }
     let class_field = query
         .class
         .as_deref()
@@ -3068,6 +3155,31 @@ fn workspace_symbol_search(
             None => (String::new(), query_text.to_string()),
         }
     };
+    // Dotted queries without an explicit `--class` may name an enum variant
+    // (`Enum.Variant`). When the class-qualified resolver finds no class, fall
+    // back to a global search on the full dotted string (standard + custom
+    // commands); explicit `--class` never falls back.
+    if class_field.is_none()
+        && container_field.is_none()
+        && index
+            .resolve_class_name_in_scope(&class_part, &scope, profile)
+            .is_none()
+    {
+        let entries = workspace_symbol_global_entries(
+            index,
+            workspace,
+            &scope,
+            profile,
+            query,
+            &mut classifier,
+        );
+        if !entries.is_empty() {
+            return WorkspaceSymbolResult {
+                entries,
+                hint: None,
+            };
+        }
+    }
     workspace_symbol_hierarchy_search(
         index,
         workspace,
@@ -3988,7 +4100,11 @@ fn visible_identity_declaration_uri(
                     }
                     let modded_only = index
                         .class_decl_is_modded_in_profile(class_name, &occ.uri, profile)
-                        && !index.class_decl_is_plain_in(class_name, &occ.uri);
+                        && !index.class_decl_is_plain_in_profile(
+                            class_name,
+                            &occ.uri,
+                            profile,
+                        );
                     candidates.push((modded_only as u8, occ));
                 }
             }
@@ -4001,7 +4117,7 @@ fn visible_identity_declaration_uri(
             {
                 let modded_only = occ.symbol.kind == SymbolKind::Class
                     && index.class_decl_is_modded_in_profile(name, &occ.uri, profile)
-                    && !index.class_decl_is_plain_in(name, &occ.uri);
+                    && !index.class_decl_is_plain_in_profile(name, &occ.uri, profile);
                 candidates.push((modded_only as u8, occ));
             }
         }
@@ -5207,7 +5323,7 @@ fn type_definition_location(
 }
 
 // ---------------------------------------------------------------------------
-// Rename helpers (scope-aware via SymbolIndex::by_identity)
+// Rename helpers (scope-aware via scoped SymbolIndex identity resolution)
 // ---------------------------------------------------------------------------
 
 /// Whether `name` is a valid Enforce Script identifier and not a keyword/primitive.
@@ -5611,8 +5727,9 @@ fn reference_locations_for_doc(
             &input_scope,
             profile,
         );
+        let query_view = ScopeView::new(index, query_scope, profile);
         let mut locations: Vec<Location> = index
-            .identity_occurrences_in_scope(&identity, &query_scope, profile)
+            .identity_occurrences_in_scope_with_view(&query_view, &identity)
             .into_iter()
             .filter_map(|(u, span)| {
                 Some(Location {
@@ -5622,13 +5739,13 @@ fn reference_locations_for_doc(
             })
             .collect();
         if include_declaration {
-            for (decl_uri, span) in collect_identity_declaration_spans_in_scope(
+            for (decl_uri, span) in collect_identity_declaration_spans_with_view(
                 index,
                 workspace,
                 candidate,
                 uri_str,
                 &identity,
-                &query_scope,
+                &query_view,
                 &input_scope,
                 profile,
             ) {
@@ -5940,6 +6057,29 @@ fn collect_identity_declaration_spans_in_scope(
     input_scope: &ModuleScope,
     profile: u8,
 ) -> Vec<(String, Span)> {
+    let view = ScopeView::new(index, scope.clone(), profile);
+    collect_identity_declaration_spans_with_view(
+        index,
+        workspace,
+        doc,
+        doc_uri,
+        identity,
+        &view,
+        input_scope,
+        profile,
+    )
+}
+
+fn collect_identity_declaration_spans_with_view(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    doc: &DocumentData,
+    doc_uri: &str,
+    identity: &str,
+    view: &ScopeView<'_>,
+    input_scope: &ModuleScope,
+    profile: u8,
+) -> Vec<(String, Span)> {
     let mut result = Vec::new();
 
     if identity.starts_with("l:") {
@@ -5962,7 +6102,7 @@ fn collect_identity_declaration_spans_in_scope(
         for occ in index.lookup(name) {
             if occ.symbol.parent.is_none()
                 && is_definition_kind(&occ.symbol.kind)
-                && index.symbol_visible(occ, scope, profile)
+                && view.is_visible(occ)
             {
                 let span = index
                     .name_span_for_symbol(&occ.uri, &occ.symbol)
@@ -5975,8 +6115,9 @@ fn collect_identity_declaration_spans_in_scope(
             let modded_in = |uri: &str| -> bool {
                 index.class_decl_is_modded_in_profile(class_name, uri, profile)
             };
-            let plain_in =
-                |uri: &str| -> bool { index.class_decl_is_plain_in(class_name, uri) };
+            let plain_in = |uri: &str| -> bool {
+                index.class_decl_is_plain_in_profile(class_name, uri, profile)
+            };
             let current_modded = modded_in(doc_uri)
                 || doc.program.as_ref().is_some_and(|program| {
                     program.declarations.iter().any(|decl| {
@@ -6025,7 +6166,7 @@ fn collect_identity_declaration_spans_in_scope(
                             occ.symbol.kind,
                             SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
                         )
-                        || !index.symbol_visible(occ, scope, profile)
+                        || !view.is_visible(occ)
                     {
                         continue;
                     }
@@ -6314,13 +6455,13 @@ fn build_rename_edit_with_workspace(
     let mut dependency_decl_seen = false;
     let mut decl_count = 0usize;
     for target_identity in &target_identities {
-        let decl_spans = collect_identity_declaration_spans_in_scope(
+        let decl_spans = collect_identity_declaration_spans_with_view(
             index,
             workspace_ref,
             candidate,
             uri,
             target_identity,
-            &query_scope,
+            &query_view,
             &input_scope,
             profile,
         );
@@ -6333,7 +6474,7 @@ fn build_rename_edit_with_workspace(
             spans_by_uri.entry(decl_uri).or_default().push(span);
         }
         let occurrences =
-            index.identity_occurrences_in_scope(target_identity, &query_scope, profile);
+            index.identity_occurrences_in_scope_with_view(&query_view, target_identity);
         for (occ_uri, span) in occurrences {
             if uri_is_in_dependency_workspace(workspace_ref, &occ_uri) {
                 continue;
@@ -6623,7 +6764,16 @@ impl LanguageServer for Backend {
             edits
         };
         let mut pending_applied = 0usize;
-        for (uri, text) in &pending {
+        let mut pending_sorted = pending;
+        pending_sorted.sort_by_cached_key(|(uri, _)| {
+            let module = Url::parse(uri)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .and_then(|path| active_workspace.module_key_for(&path))
+                .unwrap_or_default();
+            (module, uri.clone())
+        });
+        for (uri, text) in &pending_sorted {
             if is_layout_uri(uri) {
                 continue;
             }
@@ -6652,9 +6802,9 @@ impl LanguageServer for Backend {
         let t = Instant::now();
         self.reanalyze_open_documents().await;
         let reanalyze_ms = ms(t);
-        let (env_builds, env_hits) = {
+        let (env_builds, env_base_builds, env_hits) = {
             let state = self.env_cache.lock().unwrap();
-            (state.builds, state.hits)
+            (state.builds, state.base_builds, state.hits)
         };
         trim_memory("startup_ready");
         event(
@@ -6666,6 +6816,7 @@ impl LanguageServer for Backend {
                 "open_docs": self.documents.len(),
                 "pending_edits": pending_applied,
                 "env_builds": env_builds,
+                "env_base_builds": env_base_builds,
                 "env_hits": env_hits,
                 "index_generation": index_gen,
                 "workspace_generation": self.workspace_generation.load(Ordering::SeqCst),
@@ -7074,15 +7225,6 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
-        // Ensure identities are up to date (a file may have changed since the
-        // index was last resolved).
-        {
-            let mut guard = self.symbol_index.write().unwrap();
-            if let Some(index) = guard.as_mut() {
-                index.ensure_identities();
-            }
-        }
-
         let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
         let workspace_guard = self.workspace.read().unwrap();
         let workspace_ref = workspace_guard.as_ref();
@@ -7115,12 +7257,6 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
-        {
-            let mut guard = self.symbol_index.write().unwrap();
-            if let Some(index) = guard.as_mut() {
-                index.ensure_identities();
-            }
-        }
         let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
         let workspace_guard = self.workspace.read().unwrap();
         let workspace_ref = workspace_guard.as_ref();
@@ -7146,12 +7282,6 @@ impl LanguageServer for Backend {
         let item = params.item;
         let uri_str = item.uri.to_string();
         let _log = self.request_log("incoming_calls", uri_str);
-        {
-            let mut guard = self.symbol_index.write().unwrap();
-            if let Some(index) = guard.as_mut() {
-                index.ensure_identities();
-            }
-        }
         let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
         let profile = call_hierarchy_item_profile(&item, active_profile);
         let item_uri = item.uri.as_str().to_string();
@@ -7190,12 +7320,6 @@ impl LanguageServer for Backend {
         let item = params.item;
         let uri_str = item.uri.to_string();
         let _log = self.request_log("outgoing_calls", uri_str.clone());
-        {
-            let mut guard = self.symbol_index.write().unwrap();
-            if let Some(index) = guard.as_mut() {
-                index.ensure_identities();
-            }
-        }
         let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
         let profile = call_hierarchy_item_profile(&item, active_profile);
         let item_uri = item.uri.as_str().to_string();
@@ -7427,13 +7551,14 @@ impl LanguageServer for Backend {
             &input_scope,
             profile,
         );
-        let decls = collect_identity_declaration_spans_in_scope(
+        let query_view = ScopeView::new(index, query_scope, profile);
+        let decls = collect_identity_declaration_spans_with_view(
             index,
             workspace_ref,
             candidate,
             &uri_str,
             &identity,
-            &query_scope,
+            &query_view,
             &input_scope,
             profile,
         );
@@ -7458,12 +7583,6 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
-        {
-            let mut guard = self.symbol_index.write().unwrap();
-            if let Some(index) = guard.as_mut() {
-                index.ensure_identities();
-            }
-        }
         let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
         let workspace_guard = self.workspace.read().unwrap();
         let workspace_ref = workspace_guard.as_ref();
@@ -7837,9 +7956,10 @@ fn duplicate_class_diagnostic(
     }
 }
 
-/// ERROR diagnostics for plain classes declared more than once in the visible
-/// input scope of `uri` and the active profile. Only compiled project files
-/// produce diagnostics (dependency-root/uncompiled files stay quiet); the
+/// ERROR diagnostics for plain classes declared more than once in the query
+/// scope (declaration module closure + dependent modules) of `uri` and the
+/// active profile. Only compiled project files produce diagnostics
+/// (dependency-root/uncompiled files stay quiet); the
 /// current file's own declarations come from `program`, other files from the
 /// index (occurrences in the current URI are skipped so stale index copies
 /// never self-conflict).
@@ -7848,7 +7968,6 @@ fn duplicate_class_diagnostics(
     uri: &str,
     ws: &Workspace,
     index: &SymbolIndex,
-    scope: &ModuleScope,
     profile: u8,
     suppressed_dependency: bool,
 ) -> Vec<Diagnostic> {
@@ -7864,6 +7983,7 @@ fn duplicate_class_diagnostics(
     let Some(module) = ws.module_key_for(&path) else {
         return Vec::new();
     };
+    let scope = ws.symbol_query_scope_for_module(&module);
     let current_path = path.display().to_string();
     let current_module = ws.module_display_name(&module);
     let plain_classes: Vec<&Class> = program
@@ -7890,8 +8010,8 @@ fn duplicate_class_diagnostics(
                 ));
             }
         }
-        for occ in index.lookup_in_scope(&class.name, scope, profile) {
-            if occ.uri == uri
+        for occ in index.lookup_in_scope(&class.name, &scope, profile) {
+            if same_uri(&occ.uri, uri)
                 || occ.symbol.kind != SymbolKind::Class
                 || occ.symbol.parent.is_some()
                 || is_modded(&occ.symbol)
@@ -10497,7 +10617,11 @@ class Test {
         let ws = dup_workspace(
             &[
                 ("/proj/modA/config.cpp", &[], &["/proj/modA/4_World"]),
-                ("/proj/modB/config.cpp", &[], &["/proj/modB/4_World"]),
+                (
+                    "/proj/modB/config.cpp",
+                    &["/proj/modA/config.cpp"],
+                    &["/proj/modB/4_World"],
+                ),
             ],
             &[],
         );
@@ -10521,22 +10645,12 @@ class Test {
             true,
             Some("/proj/modB/config.cpp".to_string()),
         );
-        let scope = ModuleScope {
-            modules: [
-                "/proj/modA/config.cpp".to_string(),
-                "/proj/modB/config.cpp".to_string(),
-            ]
-            .into_iter()
-            .collect(),
-            all_dependency_roots: true,
-        };
         let program_a = dup_parse(code_a, &empty);
         let diags_a = duplicate_class_diagnostics(
             &program_a,
             &uri_a,
             &ws,
             &index,
-            &scope,
             PROFILE_BOTH,
             false,
         );
@@ -10560,7 +10674,6 @@ class Test {
             &uri_b,
             &ws,
             &index,
-            &scope,
             PROFILE_BOTH,
             false,
         );
@@ -10602,14 +10715,12 @@ class Test {
             true,
             Some("/dep/vanilla/config.cpp".to_string()),
         );
-        let scope = ws.input_scope_for_path(std::path::Path::new("/proj/modA/4_World/A.c"));
         let program = dup_parse(code, &empty);
         let diags = duplicate_class_diagnostics(
             &program,
             &project_uri,
             &ws,
             &index,
-            &scope,
             PROFILE_BOTH,
             false,
         );
@@ -10621,13 +10732,11 @@ class Test {
         );
         assert!(diags[0].message.contains("(vanilla)"), "{}", diags[0].message);
 
-        let dep_scope = ws.input_scope_for_path(std::path::Path::new("/dep/vanilla/4_World/V.c"));
         let dep_diags = duplicate_class_diagnostics(
             &program,
             &dep_uri,
             &ws,
             &index,
-            &dep_scope,
             PROFILE_BOTH,
             false,
         );
@@ -10637,7 +10746,6 @@ class Test {
             &project_uri,
             &ws,
             &index,
-            &scope,
             PROFILE_BOTH,
             true,
         );
@@ -10678,15 +10786,6 @@ class Test {
             true,
             Some("/proj/modB/config.cpp".to_string()),
         );
-        let scope = ModuleScope {
-            modules: [
-                "/proj/modA/config.cpp".to_string(),
-                "/proj/modB/config.cpp".to_string(),
-            ]
-            .into_iter()
-            .collect(),
-            all_dependency_roots: true,
-        };
         let modded_program = dup_parse(modded, &empty);
         assert!(
             duplicate_class_diagnostics(
@@ -10694,7 +10793,6 @@ class Test {
                 &uri_a,
                 &ws,
                 &index,
-                &scope,
                 PROFILE_BOTH,
                 false,
             )
@@ -10717,7 +10815,6 @@ class Test {
                 &ifdef_uri,
                 &ws,
                 &ifdef_index,
-                &scope,
                 PROFILE_CLIENT,
                 false,
             )
@@ -10730,7 +10827,6 @@ class Test {
                 &ifdef_uri,
                 &ws,
                 &ifdef_index,
-                &scope,
                 PROFILE_SERVER,
                 false,
             )
@@ -10743,12 +10839,18 @@ class Test {
         let ws = dup_workspace(
             &[
                 ("/proj/modA/config.cpp", &[], &["/proj/modA/4_World"]),
-                ("/proj/modB/config.cpp", &[], &["/proj/modB/4_World"]),
+                (
+                    "/proj/modB/config.cpp",
+                    &["/proj/modA/config.cpp"],
+                    &["/proj/modB/4_World"],
+                ),
+                ("/proj/modC/config.cpp", &[], &["/proj/modC/4_World"]),
             ],
             &[],
         );
         let uri_a = dup_uri("/proj/modA/4_World/A.c");
         let uri_b = dup_uri("/proj/modB/4_World/B.c");
+        let uri_c = dup_uri("/proj/modC/4_World/C.c");
         let empty: HashSet<String> = HashSet::new();
         let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
         let profiles = vec![
@@ -10757,6 +10859,7 @@ class Test {
         ];
         let code_a = "class X {}\n";
         let code_b = "#ifdef SERVER\nclass X {}\n#endif\n";
+        let code_c = "class X {}\n";
         let mut index = SymbolIndex::default();
         index.index_text_with_options(
             &uri_a,
@@ -10772,15 +10875,13 @@ class Test {
             true,
             Some("/proj/modB/config.cpp".to_string()),
         );
-        let scope_both = ModuleScope {
-            modules: [
-                "/proj/modA/config.cpp".to_string(),
-                "/proj/modB/config.cpp".to_string(),
-            ]
-            .into_iter()
-            .collect(),
-            all_dependency_roots: true,
-        };
+        index.index_text_with_options(
+            &uri_c,
+            code_c,
+            &empty,
+            true,
+            Some("/proj/modC/config.cpp".to_string()),
+        );
         let program_a = dup_parse(code_a, &empty);
         // Active client profile: the server-only duplicate in modB is hidden.
         assert!(
@@ -10789,38 +10890,30 @@ class Test {
                 &uri_a,
                 &ws,
                 &index,
-                &scope_both,
                 PROFILE_CLIENT,
                 false,
             )
             .is_empty()
         );
-        // Active server profile: the duplicate is visible.
+        // Active server profile: the duplicate in the dependent module is visible.
         let server_diags = duplicate_class_diagnostics(
             &program_a,
             &uri_a,
             &ws,
             &index,
-            &scope_both,
             PROFILE_SERVER,
             false,
         );
         assert_eq!(server_diags.len(), 1, "{:?}", server_diags);
-
-        // Invisible sibling module: modA's input scope does not include modB.
-        let sibling_scope =
-            ws.input_scope_for_path(std::path::Path::new("/proj/modA/4_World/A.c"));
         assert!(
-            duplicate_class_diagnostics(
-                &program_a,
-                &uri_a,
-                &ws,
-                &index,
-                &sibling_scope,
-                PROFILE_SERVER,
-                false,
-            )
-            .is_empty()
+            server_diags[0].message.contains("/proj/modB/4_World/B.c:2"),
+            "{}",
+            server_diags[0].message
+        );
+        assert!(
+            !server_diags[0].message.contains("/proj/modC/4_World/C.c"),
+            "unrelated sibling leaked: {}",
+            server_diags[0].message
         );
 
         // File outside compiled dirs: no new noise.
@@ -10831,7 +10924,6 @@ class Test {
                 &uncompiled_uri,
                 &ws,
                 &index,
-                &scope_both,
                 PROFILE_BOTH,
                 false,
             )
@@ -10849,17 +10941,12 @@ class Test {
         let code = "class Twin {}\nclass Twin {}\n";
         let empty: HashSet<String> = HashSet::new();
         let index = SymbolIndex::default();
-        let scope = ModuleScope {
-            modules: ["/proj/modA/config.cpp".to_string()].into_iter().collect(),
-            all_dependency_roots: true,
-        };
         let program = dup_parse(code, &empty);
         let diags = duplicate_class_diagnostics(
             &program,
             &uri,
             &ws,
             &index,
-            &scope,
             PROFILE_BOTH,
             false,
         );
@@ -12279,5 +12366,628 @@ class Test {
         assert!(empty_json["hint"]
             .as_str()
             .is_some_and(|hint| hint.contains("не объявлен в Class")));
+    }
+
+    #[test]
+    fn test_duplicate_plain_class_one_way_dependency_flags_both_and_excludes_unrelated() {
+        let ws = dup_workspace(
+            &[
+                (
+                    "/proj/modA/config.cpp",
+                    &["/proj/modB/config.cpp"],
+                    &["/proj/modA/4_World"],
+                ),
+                ("/proj/modB/config.cpp", &[], &["/proj/modB/4_World"]),
+                ("/proj/modC/config.cpp", &[], &["/proj/modC/4_World"]),
+            ],
+            &[],
+        );
+        let uri_a = dup_uri("/proj/modA/4_World/A.c");
+        let uri_b = dup_uri("/proj/modB/4_World/B.c");
+        let uri_c = dup_uri("/proj/modC/4_World/C.c");
+        let code = "class Dup {}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            &uri_a,
+            code,
+            &empty,
+            true,
+            Some("/proj/modA/config.cpp".to_string()),
+        );
+        index.index_text_with_options(
+            &uri_b,
+            code,
+            &empty,
+            true,
+            Some("/proj/modB/config.cpp".to_string()),
+        );
+        index.index_text_with_options(
+            &uri_c,
+            code,
+            &empty,
+            true,
+            Some("/proj/modC/config.cpp".to_string()),
+        );
+        let program = dup_parse(code, &empty);
+        let diags_a = duplicate_class_diagnostics(
+            &program,
+            &uri_a,
+            &ws,
+            &index,
+            PROFILE_BOTH,
+            false,
+        );
+        assert_eq!(diags_a.len(), 1, "{:?}", diags_a);
+        assert!(diags_a[0].message.contains("/proj/modB/4_World/B.c:1"));
+        let diags_b = duplicate_class_diagnostics(
+            &program,
+            &uri_b,
+            &ws,
+            &index,
+            PROFILE_BOTH,
+            false,
+        );
+        assert_eq!(diags_b.len(), 1, "{:?}", diags_b);
+        assert!(diags_b[0].message.contains("/proj/modA/4_World/A.c:1"));
+        let diags_c = duplicate_class_diagnostics(
+            &program,
+            &uri_c,
+            &ws,
+            &index,
+            PROFILE_BOTH,
+            false,
+        );
+        assert!(diags_c.is_empty(), "{:?}", diags_c);
+    }
+
+    #[test]
+    fn test_duplicate_class_same_uri_percent_encoded_is_not_self_duplicate() {
+        let ws = dup_workspace(
+            &[(
+                "/proj/My Mod/config.cpp",
+                &[],
+                &["/proj/My Mod/4_World"],
+            )],
+            &[],
+        );
+        let doc_uri = dup_uri("/proj/My Mod/4_World/A.b.c");
+        let index_uri = "file:///proj/My%20Mod/4_World/A%2eb.c".to_string();
+        let code = "class X {}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            &index_uri,
+            code,
+            &empty,
+            true,
+            Some("/proj/My Mod/config.cpp".to_string()),
+        );
+        let program = dup_parse(code, &empty);
+        let diags = duplicate_class_diagnostics(
+            &program,
+            &doc_uri,
+            &ws,
+            &index,
+            PROFILE_BOTH,
+            false,
+        );
+        assert!(diags.is_empty(), "{:?}", diags);
+    }
+
+    #[test]
+    fn test_references_and_rename_follow_scoped_profile_parents() {
+        let mod_cfg = "/proj/mod/config.cpp";
+        let ws = dup_workspace(&[(mod_cfg, &[], &["/proj/mod/4_World"])], &[]);
+        let uri = dup_uri("/proj/mod/4_World/Man.c");
+        let code = "#ifdef SERVER\nclass ServerBase\n{\n    void Foo() {}\n}\nclass Man extends ServerBase {}\n#else\nclass ClientBase\n{\n    void Foo() {}\n}\nclass Man extends ClientBase {}\n#endif\nclass Use\n{\n    void Run(Man m)\n    {\n        m.Foo();\n    }\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let profiles = vec![
+            (empty.clone(), PROFILE_CLIENT),
+            (server.clone(), PROFILE_SERVER),
+        ];
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(
+            &uri,
+            code,
+            &profiles,
+            true,
+            Some(mod_cfg.to_string()),
+        );
+        index.resolve_identities();
+        let foo_positions: Vec<Position> = code
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| {
+                text.find("void Foo()").map(|idx| {
+                    Position::new(line as u32, (idx + "void ".len()) as u32)
+                })
+            })
+            .collect();
+        assert_eq!(foo_positions.len(), 2);
+        let use_line = code
+            .lines()
+            .position(|line| line.contains("m.Foo();"))
+            .unwrap() as u32;
+        let server_doc = parse_doc_with_defines(code, &server);
+        let client_doc = parse_doc_with_defines(code, &empty);
+
+        let server_locs = reference_locations_for_doc(
+            &server_doc,
+            &index,
+            Some(&ws),
+            &uri,
+            foo_positions[0],
+            false,
+            PROFILE_SERVER,
+        )
+        .expect("server references");
+        assert_eq!(server_locs.len(), 1, "{:?}", server_locs);
+        assert_eq!(server_locs[0].range.start.line, use_line);
+        let server_in_client = reference_locations_for_doc(
+            &server_doc,
+            &index,
+            Some(&ws),
+            &uri,
+            foo_positions[0],
+            false,
+            PROFILE_CLIENT,
+        )
+        .unwrap_or_default();
+        assert!(
+            server_in_client
+                .iter()
+                .all(|loc| loc.range.start.line != use_line),
+            "{:?}",
+            server_in_client
+        );
+
+        let client_locs = reference_locations_for_doc(
+            &client_doc,
+            &index,
+            Some(&ws),
+            &uri,
+            foo_positions[1],
+            false,
+            PROFILE_CLIENT,
+        )
+        .expect("client references");
+        assert_eq!(client_locs.len(), 1, "{:?}", client_locs);
+        assert_eq!(client_locs[0].range.start.line, use_line);
+        let client_in_server = reference_locations_for_doc(
+            &client_doc,
+            &index,
+            Some(&ws),
+            &uri,
+            foo_positions[1],
+            false,
+            PROFILE_SERVER,
+        )
+        .unwrap_or_default();
+        assert!(
+            client_in_server
+                .iter()
+                .all(|loc| loc.range.start.line != use_line),
+            "{:?}",
+            client_in_server
+        );
+
+        let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
+        documents.insert(
+            uri.clone(),
+            DocumentData {
+                text: code.to_string(),
+                program: None,
+                symbol_table: None,
+                diagnostics: Vec::new(),
+                generation: 0,
+                widget_refs: Vec::new(),
+                alternate: None,
+            },
+        );
+        let workspace = Arc::new(RwLock::new(Some(ws)));
+        let server_edit = build_rename_edit(
+            &server_doc,
+            &index,
+            &uri,
+            foo_positions[0],
+            "RenamedFoo",
+            &documents,
+            &workspace,
+            PROFILE_SERVER,
+        )
+        .expect("server rename")
+        .expect("edits");
+        let server_edits = server_edit.changes.unwrap().into_values().next().unwrap();
+        let server_lines: HashSet<u32> = server_edits
+            .iter()
+            .map(|edit| edit.range.start.line)
+            .collect();
+        assert!(server_lines.contains(&foo_positions[0].line), "{:?}", server_edits);
+        assert!(server_lines.contains(&use_line), "{:?}", server_edits);
+        assert!(
+            !server_lines.contains(&foo_positions[1].line),
+            "{:?}",
+            server_edits
+        );
+        let client_edit = build_rename_edit(
+            &client_doc,
+            &index,
+            &uri,
+            foo_positions[1],
+            "RenamedFoo",
+            &documents,
+            &workspace,
+            PROFILE_CLIENT,
+        )
+        .expect("client rename")
+        .expect("edits");
+        let client_edits = client_edit.changes.unwrap().into_values().next().unwrap();
+        let client_lines: HashSet<u32> = client_edits
+            .iter()
+            .map(|edit| edit.range.start.line)
+            .collect();
+        assert!(client_lines.contains(&foo_positions[1].line), "{:?}", client_edits);
+        assert!(client_lines.contains(&use_line), "{:?}", client_edits);
+        assert!(
+            !client_lines.contains(&foo_positions[0].line),
+            "{:?}",
+            client_edits
+        );
+    }
+
+    #[test]
+    fn test_references_and_rename_follow_scoped_duplicate_class_parents() {
+        let mod_a = "/proj/modA/config.cpp";
+        let mod_b = "/proj/modB/config.cpp";
+        let ws = dup_workspace(
+            &[
+                (mod_a, &[], &["/proj/modA/4_World"]),
+                (mod_b, &[], &["/proj/modB/4_World"]),
+            ],
+            &[],
+        );
+        let uri_a = dup_uri("/proj/modA/4_World/Use.c");
+        let uri_b = dup_uri("/proj/modB/4_World/Use.c");
+        let code_a = "class BaseA\n{\n    void Foo() {}\n}\nclass Dup extends BaseA {}\nclass UseA\n{\n    void Run(Dup d)\n    {\n        d.Foo();\n    }\n}\n";
+        let code_b = "class BaseB\n{\n    void Foo() {}\n}\nclass Dup extends BaseB {}\nclass UseB\n{\n    void Run(Dup d)\n    {\n        d.Foo();\n    }\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(&uri_a, code_a, &empty, true, Some(mod_a.to_string()));
+        index.index_text_with_options(&uri_b, code_b, &empty, true, Some(mod_b.to_string()));
+        index.resolve_identities();
+        let doc_a = parse_doc_with_defines(code_a, &empty);
+        let doc_b = parse_doc_with_defines(code_b, &empty);
+        let foo_a_pos = position_of(code_a, "Foo()");
+        let foo_b_pos = position_of(code_b, "Foo()");
+        let use_line_a = code_a
+            .lines()
+            .position(|line| line.contains("d.Foo();"))
+            .unwrap() as u32;
+        let use_line_b = code_b
+            .lines()
+            .position(|line| line.contains("d.Foo();"))
+            .unwrap() as u32;
+
+        let locs_a = reference_locations_for_doc(
+            &doc_a,
+            &index,
+            Some(&ws),
+            &uri_a,
+            foo_a_pos,
+            false,
+            PROFILE_BOTH,
+        )
+        .expect("references modA");
+        assert!(!locs_a.is_empty(), "{:?}", locs_a);
+        assert!(locs_a.iter().all(|loc| loc.uri.as_str() == uri_a), "{:?}", locs_a);
+        assert!(locs_a.iter().any(|loc| loc.range.start.line == use_line_a), "{:?}", locs_a);
+        let locs_b = reference_locations_for_doc(
+            &doc_b,
+            &index,
+            Some(&ws),
+            &uri_b,
+            foo_b_pos,
+            false,
+            PROFILE_BOTH,
+        )
+        .expect("references modB");
+        assert!(!locs_b.is_empty(), "{:?}", locs_b);
+        assert!(locs_b.iter().all(|loc| loc.uri.as_str() == uri_b), "{:?}", locs_b);
+        assert!(locs_b.iter().any(|loc| loc.range.start.line == use_line_b), "{:?}", locs_b);
+
+        let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
+        for (uri, code) in [(&uri_a, code_a), (&uri_b, code_b)] {
+            documents.insert(
+                uri.to_string(),
+                DocumentData {
+                    text: code.to_string(),
+                    program: None,
+                    symbol_table: None,
+                    diagnostics: Vec::new(),
+                    generation: 0,
+                    widget_refs: Vec::new(),
+                    alternate: None,
+                },
+            );
+        }
+        let workspace = Arc::new(RwLock::new(Some(ws)));
+        let edit_a = build_rename_edit(
+            &doc_a,
+            &index,
+            &uri_a,
+            foo_a_pos,
+            "RenamedFoo",
+            &documents,
+            &workspace,
+            PROFILE_BOTH,
+        )
+        .expect("rename modA")
+        .expect("edits");
+        let changes_a = edit_a.changes.unwrap();
+        let changed_a: HashSet<String> = changes_a.keys().map(|url| url.to_string()).collect();
+        assert!(changed_a.contains(&uri_a), "{:?}", changed_a);
+        assert!(!changed_a.contains(&uri_b), "modB edited from modA rename: {:?}", changed_a);
+        let edits_a = changes_a.get(&Url::parse(&uri_a).unwrap()).unwrap();
+        let lines_a: HashSet<u32> = edits_a.iter().map(|edit| edit.range.start.line).collect();
+        assert!(lines_a.contains(&foo_a_pos.line), "{:?}", edits_a);
+        assert!(lines_a.contains(&use_line_a), "{:?}", edits_a);
+
+        let edit_b = build_rename_edit(
+            &doc_b,
+            &index,
+            &uri_b,
+            foo_b_pos,
+            "RenamedFoo",
+            &documents,
+            &workspace,
+            PROFILE_BOTH,
+        )
+        .expect("rename modB")
+        .expect("edits");
+        let changes_b = edit_b.changes.unwrap();
+        let changed_b: HashSet<String> = changes_b.keys().map(|url| url.to_string()).collect();
+        assert!(changed_b.contains(&uri_b), "{:?}", changed_b);
+        assert!(!changed_b.contains(&uri_a), "modA edited from modB rename: {:?}", changed_b);
+        let edits_b = changes_b.get(&Url::parse(&uri_b).unwrap()).unwrap();
+        let lines_b: HashSet<u32> = edits_b.iter().map(|edit| edit.range.start.line).collect();
+        assert!(lines_b.contains(&foo_b_pos.line), "{:?}", edits_b);
+        assert!(lines_b.contains(&use_line_b), "{:?}", edits_b);
+    }
+
+    #[test]
+    fn test_workspace_symbol_hierarchy_classification_uses_member_span() {
+        let mod_cfg = "/proj/mod/config.cpp";
+        let ws = dup_workspace(&[(mod_cfg, &[], &["/proj/mod/4_World"])], &[]);
+        let uri = dup_uri("/proj/mod/4_World/X.c");
+        let code = "class X\n{\n    void a() {}\n}\nmodded class X\n{\n    override void b() {}\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(&uri, code, &empty, true, Some(mod_cfg.to_string()));
+        let a = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("X.a"),
+        );
+        assert_eq!(a.entries.len(), 1, "{:?}", a.entries);
+        assert_eq!(a.entries[0].declaration, Some("inherit"));
+        let b = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("X.b"),
+        );
+        assert_eq!(b.entries.len(), 1, "{:?}", b.entries);
+        assert_eq!(b.entries[0].declaration, Some("modded"));
+    }
+
+    #[test]
+    fn test_workspace_symbol_search_dotted_enum_variant_falls_back_to_global() {
+        let mod_cfg = "/proj/mod/config.cpp";
+        let ws = dup_workspace(&[(mod_cfg, &[], &["/proj/mod/4_World"])], &[]);
+        let uri = dup_uri("/proj/mod/4_World/Enums.c");
+        let code = "enum ObjIntersect\n{\n    View,\n    Fire,\n}\nclass Class\n{\n    void Other() {}\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(&uri, code, &empty, true, Some(mod_cfg.to_string()));
+        let standard = workspace_symbols(&index, "ObjIntersect.View");
+        assert_eq!(standard.len(), 1, "{:?}", standard);
+        assert_eq!(standard[0].name, "ObjIntersect.View");
+        let custom = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("ObjIntersect.View"),
+        );
+        assert_eq!(custom.entries.len(), 1, "{:?}", custom.entries);
+        assert_eq!(custom.entries[0].info.name, "ObjIntersect.View");
+        assert_eq!(
+            custom.entries[0].info.container_name.as_deref(),
+            Some("ObjIntersect")
+        );
+        assert!(custom.hint.is_none(), "{:?}", custom.hint);
+        let mut exact = symbol_search_query("ObjIntersect.View");
+        exact.exact = true;
+        let exact_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &exact);
+        assert_eq!(exact_result.entries.len(), 1, "{:?}", exact_result.entries);
+        assert!(exact_result.hint.is_none(), "{:?}", exact_result.hint);
+
+        let class_check = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &symbol_search_query("Class.Check"),
+        );
+        assert!(class_check.entries.is_empty());
+        assert!(class_check.hint.is_some());
+
+        let explicit = symbol_search_with(
+            "ObjIntersect.View",
+            Some("ObjIntersect"),
+            None,
+            None,
+        );
+        let explicit_result =
+            workspace_symbol_search(&index, Some(&ws), PROFILE_BOTH, &explicit);
+        assert!(explicit_result.entries.is_empty());
+        assert!(explicit_result.hint.is_some());
+
+        let mut exact_empty_class = symbol_search_with("", Some("Class"), None, None);
+        exact_empty_class.exact = true;
+        let exact_empty_result = workspace_symbol_search(
+            &index,
+            Some(&ws),
+            PROFILE_BOTH,
+            &exact_empty_class,
+        );
+        assert!(exact_empty_result.entries.is_empty());
+        assert!(exact_empty_result.hint.is_none());
+    }
+
+    #[test]
+    fn test_env_cache_layers_base_once_per_profile_and_clears_both() {
+        let ws = dup_workspace(
+            &[
+                ("/proj/modA/config.cpp", &[], &["/proj/modA/4_World"]),
+                ("/proj/modB/config.cpp", &[], &["/proj/modB/4_World"]),
+            ],
+            &["/dep"],
+        );
+        let mut index = SymbolIndex::default();
+        index.set_dependency_roots_for_test(vec![PathBuf::from("/dep")]);
+        let _dep_uri = index_symbol_module_file(
+            &mut index,
+            "/dep/scripts/config.cpp",
+            "/dep/scripts/Dep.c",
+            "class DepOnly { int depField; }\n",
+        );
+        let uri_a = index_symbol_module_file(
+            &mut index,
+            "/proj/modA/config.cpp",
+            "/proj/modA/4_World/A.c",
+            "class AClass { int aField; }\n",
+        );
+        let uri_b = index_symbol_module_file(
+            &mut index,
+            "/proj/modB/config.cpp",
+            "/proj/modB/4_World/B.c",
+            "class BClass { int bField; }\n",
+        );
+        let workspace = Arc::new(RwLock::new(Some(ws)));
+        let symbol_index = Arc::new(RwLock::new(Some(index)));
+        let env_cache = Arc::new(Mutex::new(EnvCacheState::default()));
+        let index_generation = Arc::new(AtomicU64::new(0));
+
+        let (env_a, hit, _) = cached_global_environment(
+            &uri_a,
+            &workspace,
+            &symbol_index,
+            &env_cache,
+            &index_generation,
+            PROFILE_SERVER,
+        );
+        let env_a = env_a.expect("env for modA");
+        assert!(!hit);
+        assert!(env_a.contains_global("DepOnly"));
+        assert!(env_a.contains_type("DepOnly"));
+        assert!(env_a.contains_global("AClass"));
+        assert!(!env_a.contains_global("BClass"));
+        assert!(env_a.has_member("DepOnly", "depField"));
+        {
+            let state = env_cache.lock().unwrap();
+            assert_eq!(state.base_builds, 1, "base built once");
+            assert_eq!(state.builds, 1, "one overlay");
+            assert_eq!(state.base_entries.len(), 1);
+        }
+
+        let (env_a2, hit, _) = cached_global_environment(
+            &uri_a,
+            &workspace,
+            &symbol_index,
+            &env_cache,
+            &index_generation,
+            PROFILE_SERVER,
+        );
+        assert!(hit);
+        assert!(env_a2.is_some());
+        {
+            let state = env_cache.lock().unwrap();
+            assert_eq!(state.base_builds, 1);
+            assert_eq!(state.builds, 1);
+            assert_eq!(state.hits, 1);
+        }
+
+        let (env_b, hit, _) = cached_global_environment(
+            &uri_b,
+            &workspace,
+            &symbol_index,
+            &env_cache,
+            &index_generation,
+            PROFILE_SERVER,
+        );
+        let env_b = env_b.expect("env for modB");
+        assert!(!hit);
+        assert!(env_b.contains_global("BClass"));
+        assert!(!env_b.contains_global("AClass"));
+        assert!(env_b.contains_global("DepOnly"));
+        {
+            let state = env_cache.lock().unwrap();
+            assert_eq!(state.base_builds, 1, "switching module reuses base");
+            assert_eq!(state.builds, 2, "one overlay per module");
+        }
+
+        let (env_a3, hit, _) = cached_global_environment(
+            &uri_a,
+            &workspace,
+            &symbol_index,
+            &env_cache,
+            &index_generation,
+            PROFILE_SERVER,
+        );
+        assert!(hit, "overlay for modA stays cached");
+        assert!(env_a3.is_some());
+
+        let (client_env, hit, _) = cached_global_environment(
+            &uri_a,
+            &workspace,
+            &symbol_index,
+            &env_cache,
+            &index_generation,
+            PROFILE_CLIENT,
+        );
+        let client_env = client_env.expect("client env");
+        assert!(!hit);
+        assert!(client_env.contains_global("AClass"));
+        {
+            let state = env_cache.lock().unwrap();
+            assert_eq!(state.base_builds, 2, "base is per profile");
+            assert_eq!(state.builds, 3);
+            assert_eq!(state.base_entries.len(), 2);
+        }
+
+        let cleared = clear_env_cache(&env_cache, "test_clear");
+        assert_eq!(cleared, 3 + 2, "overlays + bases cleared");
+        {
+            let state = env_cache.lock().unwrap();
+            assert!(state.entries.is_empty());
+            assert!(state.base_entries.is_empty());
+        }
+
+        let (_, hit, _) = cached_global_environment(
+            &uri_a,
+            &workspace,
+            &symbol_index,
+            &env_cache,
+            &index_generation,
+            PROFILE_SERVER,
+        );
+        assert!(!hit);
+        {
+            let state = env_cache.lock().unwrap();
+            assert_eq!(state.base_builds, 3, "base rebuilt after clear");
+        }
     }
 }
