@@ -233,6 +233,19 @@ has one); otherwise it resolves to `class_parents[X]`, as before. Declaration na
 (`symbol_name_spans` / `name_span_for_symbol`) are stored for project files (rename); workspace
 symbols use them for name positions with a full-span fallback for dependency roots.
 
+Call hierarchy helpers: `usages_for_identity` (matches `by_identity` occurrences back to
+`by_usage` metadata), `declaration_for_identity` / `declaration_for_identity_with_preference`
+(Method/Function only; `prefer_plain` ranks base/plain declarations above modded overrides for
+`super` calls), `call_hierarchy_family_identities` (base + override classes declaring the same
+method; used only for call hierarchy, references/rename keep lexical identities),
+`callable_declaration_at_line`, `incoming_calls_for` (override-family usages grouped by caller
+declaration with `from_ranges` spans; caller lookups grouped per `(uri, line)`),
+`outgoing_calls_for` (usages inside a caller method resolved to callee declarations; uses the
+in-memory `usage_names_by_method` map, `super.Method` → base/plain declaration). Known
+limitation: usages whose receiver has no resolved `object_name` (chained calls like
+`GetGame().GetWorkspace().CreateWidgets(...)`, casts on literals) are not in the index
+usages/call hierarchy.
+
 ### 5.1 Persistent dependency cache (`src/cache.rs`)
 Only dependency roots are cached (`vec<FileIndexData>` — definitions/class parents/params,
 class template params, typedef aliases; no AST `Parameter.default_value`, signature is already
@@ -395,6 +408,12 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
   `selectionRange` at the name (`name_span`); `workspace/symbol` locations use the indexed
   name span (fallback to the full span for dependency roots), so CLI `file:line:col` output is
   directly usable with hover/references/implementation.
+- **Call Hierarchy** - `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`,
+  `callHierarchy/outgoingCalls` for methods/functions (`method`/`function` only; dependency
+  usages only when `indexDependencyUsages`; override families aggregated; `super.Method` points
+  to the base/plain declaration; `modded` declarations share an identity); items carry `range`
+  (full declaration), `selection_range` (name span) and `data` `{identity, line}`; CLI commands
+  `incoming-calls`/`outgoing-calls`.
 - **Go to Implementation** - Overrides/implementations in derived classes for methods
   (and derived classes for a class); uses `class_parents`, excludes the declaration under cursor
 - **Go to Type Definition** - Class/enum definition of a variable/field/parameter/member
@@ -423,7 +442,8 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
   code actions; `--json` (single JSON object), `--batch-jsonl` (JSONL requests in one LSP
   session, per-request `profile`/`enclosing`), `--files`/`--count` aggregation,
   `--enclosing` (`[Class.Method]` context for references/implementation), declaration-signature
-  hint + `--follow-declaration`, `references` prints a `resolved:` hover summary.
+  hint + `--follow-declaration`, `references` prints a `resolved:` hover summary; call hierarchy
+  commands `incoming-calls`/`outgoing-calls`.
 - **Code Actions** - Quick Fix `Add missing ';'` for parser `Missing ';'` warnings
   (`missing_semicolon_edit`; inserts `;` before trailing whitespace/comment)
 

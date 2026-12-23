@@ -27,14 +27,14 @@ exhaustive module-by-module reference (data structures, every check, every optio
 | `src/parser.rs` | Recursive-descent AST parser: declarations, statements, expressions, templates, casts, C-style arrays (`TypeRef::Array`), attributes, spans for navigation/rename. Tolerant of vanilla syntax and incomplete code. |
 | `src/semantic.rs` | Per-file symbol tables, scopes, class hierarchy, `GlobalEnvironment` (cross-file globals/types/members/parameters/typedef aliases/template params), type inference, type/operator/context/layout checks, diagnostics. |
 | `src/workspace.rs` | Discovers every `config.cpp` under the root (and dependency roots), builds `compiled_dirs`, prefix map, defines (module `defines[]`, dependency configs, preload `#define`s), `.styles` names/locations, and the `.layout` index. |
-| `src/index.rs` | `SymbolIndex`: name → definitions + usages, class parents, template params, typedef aliases, per-file local types; built leniently from the client/server workspaces with parallel parsing; supports find-references identities (`g:`/`m:`/`l:`). |
+| `src/index.rs` | `SymbolIndex`: name → definitions + usages, class parents, template params, typedef aliases, per-file local types; built leniently from the client/server workspaces with parallel parsing; supports find-references identities (`g:`/`m:`/`l:`) and call-hierarchy helpers (`usages_for_identity`, `declaration_for_identity`, `incoming_calls_for`, `outgoing_calls_for`). |
 | `src/cache.rs` | Persistent dependency snapshot cache: content-addressed binary snapshot (format v5) validated by format version, checksum and fingerprint; streamed incrementally while merging (`DependencySnapshotBuilder`); atomic writes with eviction. |
 | `src/lint.rs` | Enforce-specific lint rules (chain limits, ternary, line break after `.`, reserved names, `ToLower`/`ToUpper` in `+`, `array-swap-remove-order`), stable rule ids and inline `lint:allow` suppression. |
 | `src/layout.rs` | `.layout` parser/validator and `LayoutIndex` (widgets, positions, `layout` templates, prefix aliases) powering layout diagnostics and navigation. |
 | `src/perf_log.rs` | JSONL performance logging (phase timings, cache/env events, requests, RSS, `memory.trim` via `malloc_trim`). |
 | `src/lsp.rs` | `tower-lsp` backend: `initialize`/`initialized`, document sync, diagnostics publishing, all LSP feature handlers, debounced `config.cpp`/`.styles` rebuilds, profile switching command, env cache, memory trimming. |
 | `src/utils/` | `Position`/`Span`, error/diagnostic helpers. |
-| `tools/lsp_query.py` | Headless CLI LSP client for diagnostics/navigation/symbols/rename/code actions; supports `--json`, `--batch-jsonl` (one session), `--files`/`--count`, `--enclosing`, declaration-signature hints and `resolved:` summaries (used for E2E checks and quick config verification). |
+| `tools/lsp_query.py` | Headless CLI LSP client for diagnostics/navigation/symbols/rename/code actions and call hierarchy (`incoming-calls`/`outgoing-calls`); supports `--json`, `--batch-jsonl` (one session), `--files`/`--count`, `--enclosing`, declaration-signature hints and `resolved:` summaries (used for E2E checks and quick config verification). |
 | `tools/perf_report.py` | Aggregates perf JSONL logs (startup phases, cache hit/miss, env/request timings). |
 | `editor/vscode/` | Local VS Code/Cursor extension (language definition, TextMate grammar, settings → `initializationOptions`, `Set Defines Profile` command). |
 
@@ -83,6 +83,16 @@ request (hover/goto/references/completion/rename/…)
   dependency data).
 - **Duplicate classes**: determinism by choosing the declaration from the same module,
   then `requiredAddons[]` dependencies, then a deterministic URI.
+- **Call hierarchy**: `prepareCallHierarchy` resolves the callable identity at the position
+  (same identity resolution as references), `incomingCalls` aggregates usages across the
+  override family (`call_hierarchy_family_identities`: base + derived overrides) and groups them
+  by caller declaration (`enclosing_class`/`enclosing_method_line`), `outgoingCalls` resolves
+  usages inside the caller method to callee declarations (`super.Method` prefers the base/plain
+  declaration). Items use name-span `selection_range` and carry `{identity, line}` in `data`.
+  Performance: `usage_names_by_method` (in-memory, not in the cache) limits outgoing scans to
+  the caller method; incoming groups caller lookups per `(uri, line)`. Known limitation: member
+  calls on chains/literals (`GetGame().GetWorkspace().CreateWidgets(...)`) have no resolved
+  receiver identity and are not listed.
 - **Symbol positions and references**: `documentSymbol` returns full declaration `range`
   plus `selectionRange` pointing at the name (`name_span`); `workspace/symbol` uses the
   indexed declaration name spans (`name_span_for_symbol`, fallback to the full span for

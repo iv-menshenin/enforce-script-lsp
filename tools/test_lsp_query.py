@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for tools/lsp_query.py pure helpers (no LSP server required)."""
 
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -226,6 +229,340 @@ class TestHoverSummary(unittest.TestCase):
         self.assertIsNone(q.hover_summary({"contents": {"value": "```\n```"}}))
 
 
+class TestCallHierarchyFormatting(unittest.TestCase):
+    def target_item(self):
+        return {
+            "name": "Check",
+            "detail": "X",
+            "uri": "file:///tmp/mod/X.c",
+            "range": rng(2, 4, 6, 5),
+            "selectionRange": rng(2, 16, 2, 21),
+        }
+
+    def test_target_info_prefers_selection_range(self):
+        info = q.call_hierarchy_target_info(self.target_item())
+        self.assertEqual(info["name"], "Check")
+        self.assertEqual(info["detail"], "X")
+        self.assertEqual(info["path"], "/tmp/mod/X.c")
+        self.assertEqual(info["line"], 3)
+        self.assertEqual(info["col"], 17)
+        self.assertIsNone(q.call_hierarchy_target_info(None))
+
+    def test_target_info_normalizes_name_to_string(self):
+        info = q.call_hierarchy_target_info(
+            {"name": 42, "uri": "file:///tmp/mod/X.c", "selectionRange": rng(0, 0, 0, 2)}
+        )
+        self.assertEqual(info["name"], "42")
+        info = q.call_hierarchy_target_info(
+            {"name": None, "uri": "file:///tmp/mod/X.c", "selectionRange": rng(0, 0, 0, 2)}
+        )
+        self.assertEqual(info["name"], "")
+
+    def test_header_with_and_without_detail(self):
+        self.assertEqual(
+            q.call_hierarchy_header("incoming", self.target_item()),
+            "incoming calls for Check (X) /tmp/mod/X.c:3:17:",
+        )
+        no_detail = self.target_item()
+        no_detail.pop("detail")
+        self.assertEqual(
+            q.call_hierarchy_header("outgoing", no_detail),
+            "outgoing calls for Check /tmp/mod/X.c:3:17:",
+        )
+
+    def test_format_incoming_calls_uses_from_uri(self):
+        # Caller is in Y.c, callee (target) is in X.c; fromRanges belong to
+        # the caller (`from.uri`).
+        calls = [
+            {
+                "from": {
+                    "name": "Start",
+                    "detail": "X",
+                    "uri": "file:///tmp/mod/Y.c",
+                    "selectionRange": rng(0, 9, 0, 14),
+                },
+                "fromRanges": [rng(4, 8, 4, 13), rng(5, 8, 5, 13)],
+            }
+        ]
+        self.assertEqual(
+            q.format_call_hierarchy_calls("incoming", self.target_item(), calls),
+            [
+                "incoming calls for Check (X) /tmp/mod/X.c:3:17:",
+                "- Start (X)  /tmp/mod/Y.c:1:10",
+                "    from /tmp/mod/Y.c:5:9",
+                "    from /tmp/mod/Y.c:6:9",
+                "--- 1 incoming calls ---",
+            ],
+        )
+
+    def test_format_outgoing_calls_uses_caller_uri(self):
+        # Caller (requested item) is in X.c, callee is in Y.c; fromRanges
+        # belong to the caller item, not to the callee (`to.uri`).
+        calls = [
+            {
+                "to": {
+                    "name": "Helper",
+                    "detail": "X",
+                    "uri": "file:///tmp/mod/Y.c",
+                    "selectionRange": rng(8, 4, 8, 10),
+                },
+                "fromRanges": [rng(4, 8, 4, 14)],
+            }
+        ]
+        self.assertEqual(
+            q.format_call_hierarchy_calls("outgoing", self.target_item(), calls),
+            [
+                "outgoing calls for Check (X) /tmp/mod/X.c:3:17:",
+                "- Helper (X)  /tmp/mod/Y.c:9:5",
+                "    from /tmp/mod/X.c:5:9",
+                "--- 1 outgoing calls ---",
+            ],
+        )
+
+    def test_format_handles_no_calls(self):
+        lines = q.format_call_hierarchy_calls("incoming", self.target_item(), None)
+        self.assertEqual(
+            lines,
+            [
+                "incoming calls for Check (X) /tmp/mod/X.c:3:17:",
+                "--- 0 incoming calls ---",
+            ],
+        )
+
+    def test_format_counts_only_formatted_items(self):
+        calls = [
+            {
+                "from": {
+                    "name": "Start",
+                    "uri": "file:///tmp/mod/Y.c",
+                    "selectionRange": rng(0, 9, 0, 14),
+                },
+                "fromRanges": [rng(4, 8, 4, 13)],
+            },
+            "not a dict",
+            {},
+            {"from": "not a dict"},
+            {"from": {"uri": "file:///tmp/mod/Z.c"}},
+            {"from": {"name": "NoUri"}},
+        ]
+        lines = q.format_call_hierarchy_calls(
+            "incoming", self.target_item(), calls
+        )
+        self.assertEqual(lines[-1], "--- 1 incoming calls ---")
+        self.assertEqual(len([line for line in lines if line.startswith("- ")]), 1)
+
+
+class TestCallHierarchyHumanOutput(unittest.TestCase):
+    def target_item(self):
+        return {
+            "name": "Check",
+            "detail": "X",
+            "uri": "file:///tmp/mod/X.c",
+            "range": rng(2, 4, 6, 5),
+            "selectionRange": rng(2, 16, 2, 21),
+        }
+
+    def render(self, resp):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            q.render_human(None, resp)
+        return out.getvalue(), err.getvalue()
+
+    def test_render_empty_prepare(self):
+        resp = {
+            "cmd": "incoming-calls",
+            "ok": True,
+            "result": None,
+            "_prepare_empty": True,
+        }
+        stdout, _stderr = self.render(resp)
+        self.assertIn("(no call hierarchy item found)", stdout)
+        self.assertNotIn("incoming calls", stdout)
+
+    def test_render_empty_calls_list(self):
+        for cmd, label in (
+            ("incoming-calls", "incoming"),
+            ("outgoing-calls", "outgoing"),
+        ):
+            resp = {
+                "cmd": cmd,
+                "ok": True,
+                "result": [],
+                "_call_item": self.target_item(),
+            }
+            stdout, _stderr = self.render(resp)
+            self.assertIn(
+                f"{label} calls for Check (X) /tmp/mod/X.c:3:17:", stdout
+            )
+            self.assertIn(f"(no {label} calls found)", stdout)
+            self.assertIn(f"--- 0 {label} calls ---", stdout)
+
+
+class TestCallHierarchyFollowDeclaration(unittest.TestCase):
+    def make_session(self, root, uri, text):
+        item = {
+            "name": "Process",
+            "detail": None,
+            "uri": uri,
+            "range": rng(0, 0, 3, 1),
+            "selectionRange": rng(0, 5, 0, 12),
+            "data": {"identity": "g:Process", "line": 1},
+        }
+        incoming = [{"from": item, "fromRanges": [rng(0, 5, 0, 12)]}]
+        outgoing = [{"to": item, "fromRanges": [rng(0, 5, 0, 12)]}]
+
+        class FakeSession:
+            def __init__(self):
+                self.root = root
+                self.texts = {uri: text}
+                self.requests = []
+
+            def open_file(self, path):
+                return uri
+
+            def request_document_symbols(self, doc_uri):
+                return (
+                    [sym("Process", 12, rng(0, 0, 0, 20), rng(0, 5, 0, 12))],
+                    None,
+                    None,
+                )
+
+            def request_result(self, method, params, timeout=60.0):
+                self.requests.append((method, params))
+                if method == "textDocument/prepareCallHierarchy":
+                    return ([item], None, None)
+                if method == "callHierarchy/incomingCalls":
+                    return (incoming, None, None)
+                if method == "callHierarchy/outgoingCalls":
+                    return (outgoing, None, None)
+                return (None, f"unexpected method {method}", "rpc")
+
+        return FakeSession()
+
+    def test_follow_declaration_incoming_and_outgoing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "Test.c"
+            text = "bool Process(int x)\n{\n    return true;\n}\n"
+            source.write_text(text, encoding="utf-8")
+            uri = source.as_uri()
+            for cmd, method in (
+                ("incoming-calls", "callHierarchy/incomingCalls"),
+                ("outgoing-calls", "callHierarchy/outgoingCalls"),
+            ):
+                session = self.make_session(root, uri, text)
+                resp = q.execute_command(
+                    session,
+                    cmd,
+                    file_spec="Test.c",
+                    line=1,
+                    col=3,
+                    follow_declaration=True,
+                )
+                self.assertTrue(resp["ok"], resp)
+                self.assertIn(
+                    "inside declaration signature of 'Process'", resp["hint"]
+                )
+                # `followed_from` is the originally requested position (col 3).
+                self.assertEqual(resp["followed_from"], {"line": 1, "col": 3})
+                prepare = [
+                    params
+                    for method_name, params in session.requests
+                    if method_name == "textDocument/prepareCallHierarchy"
+                ]
+                self.assertEqual(len(prepare), 1)
+                # Followed from `bool` (col 3) to `Process` (line 1, col 6)
+                # -> LSP 0-based position {line: 0, character: 5}.
+                self.assertEqual(
+                    prepare[0]["position"], {"line": 0, "character": 5}
+                )
+                self.assertTrue(
+                    any(name == method for name, _ in session.requests)
+                )
+                out = q.json_response(resp)
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["result"], resp["result"])
+                self.assertNotIn("_call_item", out)
+                self.assertNotIn("_prepare_empty", out)
+                self.assertEqual(
+                    out["followed_from"], {"line": 1, "col": 3}
+                )
+
+    def test_execute_command_empty_prepare_and_empty_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "Test.c"
+            text = "bool Process(int x)\n{\n    return true;\n}\n"
+            source.write_text(text, encoding="utf-8")
+            uri = source.as_uri()
+            item = {
+                "name": "Process",
+                "detail": None,
+                "uri": uri,
+                "range": rng(0, 0, 3, 1),
+                "selectionRange": rng(0, 5, 0, 12),
+                "data": {"identity": "g:Process", "line": 1},
+            }
+
+            class FakeSession:
+                def __init__(self, prepare_items, calls):
+                    self.root = root
+                    self.texts = {uri: text}
+                    self.prepare_items = prepare_items
+                    self.calls = calls
+                    self.requests = []
+
+                def open_file(self, path):
+                    return uri
+
+                def request_document_symbols(self, doc_uri):
+                    return ([], None, None)
+
+                def request_result(self, method, params, timeout=60.0):
+                    self.requests.append((method, params))
+                    if method == "textDocument/prepareCallHierarchy":
+                        return (self.prepare_items, None, None)
+                    if method in (
+                        "callHierarchy/incomingCalls",
+                        "callHierarchy/outgoingCalls",
+                    ):
+                        return (self.calls, None, None)
+                    return (None, f"unexpected method {method}", "rpc")
+
+            for cmd, expected_method in (
+                ("incoming-calls", "callHierarchy/incomingCalls"),
+                ("outgoing-calls", "callHierarchy/outgoingCalls"),
+            ):
+                session = FakeSession([], [])
+                resp = q.execute_command(
+                    session, cmd, file_spec="Test.c", line=1, col=1
+                )
+                self.assertTrue(resp["ok"], resp)
+                self.assertIsNone(resp["result"])
+                self.assertTrue(resp.get("_prepare_empty"))
+                self.assertEqual(
+                    [name for name, _ in session.requests],
+                    ["textDocument/prepareCallHierarchy"],
+                )
+                out = q.json_response(resp)
+                self.assertTrue(out["ok"])
+                self.assertIsNone(out["result"])
+                self.assertNotIn("_prepare_empty", out)
+
+                session = FakeSession([item], [])
+                resp = q.execute_command(
+                    session, cmd, file_spec="Test.c", line=1, col=1
+                )
+                self.assertTrue(resp["ok"], resp)
+                self.assertEqual(resp["result"], [])
+                self.assertNotIn("_prepare_empty", resp)
+                self.assertEqual(
+                    [name for name, _ in session.requests],
+                    ["textDocument/prepareCallHierarchy", expected_method],
+                )
+
+
 class TestJsonAndBatchValidation(unittest.TestCase):
     def test_json_response_filters_internal_and_keeps_optional_fields(self):
         resp = {
@@ -299,6 +636,15 @@ class TestJsonAndBatchValidation(unittest.TestCase):
         self.assertIn("mutually exclusive", str(ctx.exception))
         with self.assertRaises(q.CommandError):
             q.validate_batch_request({"id": 1})
+        call_req = {
+            "id": "c1",
+            "cmd": "incoming-calls",
+            "file": "a.c",
+            "line": 3,
+            "col": 10,
+            "follow_declaration": True,
+        }
+        self.assertIs(q.validate_batch_request(call_req), call_req)
 
 
 if __name__ == "__main__":

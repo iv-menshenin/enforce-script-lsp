@@ -204,6 +204,10 @@ python3 tools/lsp_query.py --root examples/tutorial-mod \
 # Rename (dry-run by default; add --apply to write edits)
 python3 tools/lsp_query.py --root examples/tutorial-mod rename "$F" 15 6 GetHitPoints
 
+# Call hierarchy (methods/functions: incoming callers / outgoing callees)
+python3 tools/lsp_query.py --root examples/tutorial-mod incoming-calls "$F" 20 7
+python3 tools/lsp_query.py --root examples/tutorial-mod outgoing-calls "$F" 73 7
+
 # Layout diagnostics and navigation
 L=examples/tutorial-mod/tutorial_mod/gui/layouts/TutorialHud.layout
 python3 tools/lsp_query.py --root examples/tutorial-mod diagnostics "$L"
@@ -243,7 +247,7 @@ Useful flags:
 | `--diagnose-dependency-roots` | Publish diagnostics for dependency-root files too (off by default). |
 | `--verbose` | Print resolved root/settings/profiles, server binary fingerprint/pid/log dir, initialize options and timings. |
 | `--json` | Print one JSON object (`{"cmd","ok","result",...}`) instead of human text; hints/errors stay off stdout. |
-| `--batch-jsonl` | Read one JSON request per line from stdin and write one JSON response per line from a single LSP session. Allowed fields: `id`, `cmd`, `file` (relative to `--root` or absolute), `line`, `col`, `query`, `limit`, `new_name`, `apply`, `profile`, `enclosing`, `files`, `count`, `follow_declaration`; unknown/mistyped fields return `ok:false` for that line without stopping the batch. |
+| `--batch-jsonl` | Read one JSON request per line from stdin and write one JSON response per line from a single LSP session. `cmd` can be any CLI command, including `incoming-calls`/`outgoing-calls`. Allowed fields: `id`, `cmd`, `file` (relative to `--root` or absolute), `line`, `col`, `query`, `limit`, `new_name`, `apply`, `profile`, `enclosing`, `files`, `count`, `follow_declaration`; unknown/mistyped fields return `ok:false` for that line without stopping the batch. |
 | `--follow-declaration` | For `hover`/`references`/`implementation`/`goto`/`type-definition`: if the position falls inside a declaration signature (return type/modifiers), follow it to the symbol name automatically. |
 | `--files`, `--count` | For `references`/`implementation`: group locations per file (`N  path`) or print only the total count. With `--json`/batch they add `"files": [{"path","count"}]` + `"count"` (or only `"count"`); `--enclosing` is skipped in these modes. |
 | `--enclosing` | For `references`/`implementation`: append the nearest enclosing symbol, e.g. `path/File.c:12:9  [Class.Method]` (`[Class]` for class-level code, `[Function]` for top-level functions). Also available as a per-request `"enclosing": true` field in batch mode and as an `"enclosing"` array in JSON output. |
@@ -255,6 +259,23 @@ Notes on output:
   directly to `hover`/`references`/`implementation`. Positions on a declaration signature
   (return type, `static`, field type) get a hint in `lsp_query hint:` form; use
   `--follow-declaration` to jump to the name automatically.
+- `incoming-calls` / `outgoing-calls` (aliases `incoming` / `outgoing`) run the LSP call
+  hierarchy (`textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls` /
+  `outgoingCalls`) for a method/function at the position (declaration name or call site):
+  ```
+  incoming calls for SetHealth (TutorialBase) .../TutorialMod.c:20:7:
+  - Init (TutorialMod)  .../TutorialMod.c:73:7
+      from .../TutorialMod.c:76:10
+  --- 1 incoming calls ---
+  ```
+  Hover out the caller/callee item to see its declaration (name position); `from` lines are
+  the call sites inside the caller. Overrides are aggregated as one callable family (incoming
+  calls on `TutorialBase.GetHealth` include calls through `TutorialDerived`), and a `super.Method`
+  call points to the base/plain declaration. Limitations: call hierarchy covers methods/functions
+  only; calls inside dependency roots are listed only when `indexDependencyUsages` is enabled;
+  member calls on chains/literals/call results (for example
+  `GetGame().GetWorkspace().CreateWidgets(...)` or `TutorialTextWidget.Cast(...)`) have no
+  resolved receiver identity in the index and are not included.
 - `references` starts with a `resolved: ...` line (short hover summary of the symbol at the
   query position), e.g. `resolved: (class) OSD_ObjectiveData`, so type usages are not confused
   with method usages.
@@ -715,6 +736,9 @@ The fixtures show every feature without needing a DayZ installation.
   layout index (`.c` warnings for missing files/widgets). Goto works from `.c` to the
   layout/widget and inside `.layout` to `.styles`/class/layout. Example:
   `TutorialHud.layout` + `TutorialMod.ShowHud()`.
+- **Call hierarchy**: `incoming-calls`/`outgoing-calls` in the CLI (and standard LSP
+  `prepareCallHierarchy`/`incomingCalls`/`outgoingCalls` for editors) show callers and callees
+  of a method/function using the cross-file index (including `super`/`modded` chains).
 - **Navigation**: go to definition/member/type, go to implementation (overrides),
   find references (scope-aware, cross-file; dependency-root usages only when
   `indexDependencyUsages` is on), document/workspace symbols, hover with signatures and

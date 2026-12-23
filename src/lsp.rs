@@ -11,7 +11,9 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 use crate::lexer::Lexer;
-use crate::index::{IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole};
+use crate::index::{
+    identity_for_callable, IndexedSymbol, IndexedUsage, SymbolIndex, UsageRole,
+};
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms, trim_memory};
 use crate::parser::{
@@ -69,6 +71,15 @@ impl LaunchConfig {
     fn effective_defaults(&self) -> Vec<String> {
         self.effective_defaults_for(&self.active_profile)
     }
+}
+
+/// Whether dependency-root files should collect identifier usages. Used by
+/// `did_close` reindexing so closing an open dependency file keeps usages when
+/// `indexDependencyUsages` is enabled (instead of reverting to `false`).
+fn dependency_usages_enabled(launch: &Option<LaunchConfig>) -> bool {
+    launch
+        .as_ref()
+        .is_some_and(|config| config.index_dependency_usages)
 }
 
 /// Build the workspace/index across the client and server define profiles.
@@ -3930,6 +3941,207 @@ fn resolve_rename_target(
     Some((identity, symbol_name, range))
 }
 
+/// Resolve the scope-aware identity under `position` (same logic as
+/// find-references: member context + enclosing class/method + local types).
+fn usage_identity_at_position(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    position: Position,
+) -> Option<String> {
+    let symbol_name = find_symbol_at_position(&doc.text, position)?;
+    let (role, object_name) = match find_member_context(&doc.text, position) {
+        Some((object, _)) if object != symbol_name => {
+            (UsageRole::MemberMember, Some(object))
+        }
+        _ => (UsageRole::Bare, None),
+    };
+    let enclosing_class = doc
+        .program
+        .as_ref()
+        .and_then(|p| enclosing_class(p, position));
+    let method_span = doc
+        .program
+        .as_ref()
+        .and_then(|p| enclosing_method(p, position));
+    let enclosing_method_line = method_span.as_ref().map(|s| s.start.line);
+    let local_types = local_types_from_doc(doc, method_span.as_ref());
+    let usage = IndexedUsage {
+        name: symbol_name,
+        uri: uri.to_string(),
+        span: Span::new(
+            crate::parser::Position::new(0, 0, 0),
+            crate::parser::Position::new(0, 0, 0),
+        ),
+        role,
+        object_name,
+        enclosing_class,
+        enclosing_method_line,
+    };
+    index.resolve_usage_identity(&usage, &local_types)
+}
+
+/// Module key of a document: prefer the index assignment, fall back to the
+/// workspace config.cpp lookup for not-yet-indexed/open files.
+fn target_module_for_uri(
+    index: &SymbolIndex,
+    workspace: &Arc<RwLock<Option<Workspace>>>,
+    uri: &str,
+) -> Option<String> {
+    index.preferred_module_for_uri(uri).or_else(|| {
+        let path = Url::parse(uri).ok()?.to_file_path().ok()?;
+        workspace
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|ws| ws.module_key_for(&path))
+    })
+}
+
+/// LSP call hierarchy item for a callable declaration. `selection_range` is
+/// the exact name token span (falling back to the full span for cached
+/// dependency symbols that do not store name spans).
+fn call_hierarchy_item(
+    index: &SymbolIndex,
+    identity: &str,
+    occ: &IndexedSymbol,
+) -> Option<CallHierarchyItem> {
+    let uri = Url::parse(&occ.uri).ok()?;
+    let kind = match occ.symbol.kind {
+        SymbolKind::Method => tower_lsp::lsp_types::SymbolKind::METHOD,
+        SymbolKind::Function => tower_lsp::lsp_types::SymbolKind::FUNCTION,
+        _ => return None,
+    };
+    let name_span = index
+        .name_span_for_symbol(&occ.uri, &occ.symbol)
+        .unwrap_or_else(|| occ.symbol.span.clone());
+    Some(CallHierarchyItem {
+        name: occ.symbol.name.clone(),
+        kind,
+        tags: None,
+        detail: occ.symbol.parent.clone(),
+        uri,
+        range: span_to_range(&occ.symbol.span),
+        selection_range: span_to_range(&name_span),
+        data: Some(serde_json::json!({
+            "identity": identity,
+            "line": occ.symbol.span.start.line,
+        })),
+    })
+}
+
+/// Parser 1-based start line of the callable represented by a call hierarchy
+/// item (from `data`, falling back to the full declaration range).
+fn call_hierarchy_item_line(item: &CallHierarchyItem) -> usize {
+    if let Some(line) = item
+        .data
+        .as_ref()
+        .and_then(|data| data.get("line"))
+        .and_then(|line| line.as_u64())
+        && line > 0
+    {
+        return line as usize;
+    }
+    item.range.start.line as usize + 1
+}
+
+/// Valid callable identity stored in `data.identity` (`m:`/`g:` only).
+fn call_hierarchy_data_identity(item: &CallHierarchyItem) -> Option<&str> {
+    let identity = item.data.as_ref()?.get("identity")?.as_str()?;
+    if identity.starts_with("m:") || identity.starts_with("g:") {
+        Some(identity)
+    } else {
+        None
+    }
+}
+
+/// Recover the canonical identity from a call hierarchy item: valid
+/// `data.identity` (`m:`/`g:`) when present, otherwise by locating the
+/// callable declaration at the item's URI/line. Invalid stored identities
+/// (`l:`, locals, garbage) are rejected.
+fn call_hierarchy_identity_from_item(
+    index: &SymbolIndex,
+    item: &CallHierarchyItem,
+) -> Option<String> {
+    if let Some(data) = item.data.as_ref()
+        && let Some(value) = data.get("identity")
+    {
+        let identity = value.as_str()?;
+        if identity.starts_with("m:") || identity.starts_with("g:") {
+            return Some(identity.to_string());
+        }
+        return None;
+    }
+    let decl = index.callable_declaration_at_line(
+        item.uri.as_str(),
+        call_hierarchy_item_line(item),
+    )?;
+    identity_for_callable(&decl.symbol)
+}
+
+/// Resolve the caller method/function start line for an outgoing call
+/// hierarchy request. Prefer a valid `data.identity` (verify its declaration
+/// URI and item kind match), falling back to the item's range line when no
+/// identity data is present.
+fn call_hierarchy_outgoing_caller_line(
+    index: &SymbolIndex,
+    item: &CallHierarchyItem,
+    target_module: Option<&str>,
+) -> Option<usize> {
+    if let Some(identity) = call_hierarchy_data_identity(item) {
+        let decl = index.declaration_for_identity(identity, target_module)?;
+        if decl.uri != item.uri.as_str() {
+            return None;
+        }
+        let expected_kind = match decl.symbol.kind {
+            SymbolKind::Method => tower_lsp::lsp_types::SymbolKind::METHOD,
+            SymbolKind::Function => tower_lsp::lsp_types::SymbolKind::FUNCTION,
+            _ => return None,
+        };
+        if item.kind != expected_kind {
+            return None;
+        }
+        return Some(decl.symbol.span.start.line);
+    }
+    let line = call_hierarchy_item_line(item);
+    let decl = index.callable_declaration_at_line(item.uri.as_str(), line)?;
+    Some(decl.symbol.span.start.line)
+}
+
+fn call_hierarchy_incoming_calls(
+    index: &SymbolIndex,
+    identity: &str,
+) -> Vec<CallHierarchyIncomingCall> {
+    let mut calls = Vec::new();
+    for target in index.incoming_calls_for(identity) {
+        let Some(from) = call_hierarchy_item(index, &target.identity, &target.declaration)
+        else {
+            continue;
+        };
+        let from_ranges = target.spans.iter().map(span_to_range).collect();
+        calls.push(CallHierarchyIncomingCall { from, from_ranges });
+    }
+    calls
+}
+
+fn call_hierarchy_outgoing_calls(
+    index: &SymbolIndex,
+    uri: &str,
+    method_line: usize,
+    preferred_module: Option<&str>,
+) -> Vec<CallHierarchyOutgoingCall> {
+    let mut calls = Vec::new();
+    for target in index.outgoing_calls_for(uri, method_line, preferred_module) {
+        let Some(to) = call_hierarchy_item(index, &target.identity, &target.declaration)
+        else {
+            continue;
+        };
+        let from_ranges = target.spans.iter().map(span_to_range).collect();
+        calls.push(CallHierarchyOutgoingCall { to, from_ranges });
+    }
+    calls
+}
+
 fn uri_is_in_dependency(
     uri: &str,
     workspace: &Arc<RwLock<Option<Workspace>>>,
@@ -4257,14 +4469,7 @@ fn build_rename_edit(
         return Err(message);
     }
 
-    let target_module = index.preferred_module_for_uri(uri).or_else(|| {
-        let path = Url::parse(uri).ok()?.to_file_path().ok()?;
-        workspace
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|ws| ws.module_key_for(&path))
-    });
+    let target_module = target_module_for_uri(index, workspace, uri);
 
     // Renaming a method must also rename overrides in derived classes: their
     // usages resolve to `m:<Derived>:<method>` identities. Include those
@@ -4521,6 +4726,7 @@ impl LanguageServer for Backend {
                 }),
                 definition_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
+                call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
                 implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
@@ -4748,8 +4954,9 @@ impl LanguageServer for Backend {
         let Ok(url) = Url::parse(&uri) else { return };
         let Ok(path) = url.to_file_path() else { return };
         // While a dependency-root file is open, its edits/usages are tracked in
-        // the index. On close, re-index it from disk with the dependency policy
-        // (symbols kept, usages dropped) so it returns to the baseline state.
+        // the index. On close, re-index it from disk with the configured
+        // dependency policy (symbols kept; usages kept only when
+        // `indexDependencyUsages` is enabled).
         let info = {
             let guard = self.workspace.read().unwrap();
             let Some(ws) = guard.as_ref() else { return };
@@ -4762,6 +4969,10 @@ impl LanguageServer for Backend {
             Some(ws.module_key_for(&path))
         };
         let Some(module) = info else { return };
+        let collect_usages = {
+            let guard = self.launch.read().unwrap();
+            dependency_usages_enabled(&*guard)
+        };
         let defines_sets = {
             let guard = self.all_workspaces.read().unwrap();
             let mut sets: Vec<HashSet<String>> = Vec::new();
@@ -4780,7 +4991,13 @@ impl LanguageServer for Backend {
             index.remove_file(&uri);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    index.index_text_multi(&uri, &text, &defines_sets, false, module);
+                    index.index_text_multi(
+                        &uri,
+                        &text,
+                        &defines_sets,
+                        collect_usages,
+                        module,
+                    );
                     let new_sig = index.file_env_signature(&uri);
                     old_sig != new_sig
                 }
@@ -4801,7 +5018,7 @@ impl LanguageServer for Backend {
             "dep_close_reindex",
             serde_json::json!({
                 "uri": uri,
-                "usages": false,
+                "usages": collect_usages,
                 "env_changed": changed,
                 "index_generation": index_gen,
             }),
@@ -5142,43 +5359,6 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
-        let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
-            return Ok(None);
-        };
-
-        // Role: cursor on the member after `.` → MemberMember; otherwise bare.
-        let (role, object_name) = match find_member_context(&doc.text, position) {
-            Some((object, _)) if object != symbol_name => {
-                (UsageRole::MemberMember, Some(object))
-            }
-            _ => (UsageRole::Bare, None),
-        };
-
-        let enclosing_class = doc
-            .program
-            .as_ref()
-            .and_then(|p| enclosing_class(p, position));
-        let method_span = doc
-            .program
-            .as_ref()
-            .and_then(|p| enclosing_method(p, position));
-        let enclosing_method_line = method_span.as_ref().map(|s| s.start.line);
-        // Local variable/parameter types scoped to the enclosing method.
-        let local_types = local_types_from_doc(&doc, method_span.as_ref());
-
-        let usage = IndexedUsage {
-            name: symbol_name.clone(),
-            uri: uri_str.clone(),
-            span: Span::new(
-                crate::parser::Position::new(0, 0, 0),
-                crate::parser::Position::new(0, 0, 0),
-            ),
-            role,
-            object_name,
-            enclosing_class,
-            enclosing_method_line,
-        };
-
         // Ensure identities are up to date (a file may have changed since the
         // index was last resolved).
         {
@@ -5192,7 +5372,9 @@ impl LanguageServer for Backend {
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let Some(identity) = index.resolve_usage_identity(&usage, &local_types) else {
+        let Some(identity) =
+            usage_identity_at_position(&doc, index, &uri_str, position)
+        else {
             return Ok(None);
         };
         let mut locations: Vec<Location> = index
@@ -5211,14 +5393,7 @@ impl LanguageServer for Backend {
             })
             .unwrap_or_default();
         if params.context.include_declaration {
-            let target_module = index.preferred_module_for_uri(&uri_str).or_else(|| {
-                let path = Url::parse(&uri_str).ok()?.to_file_path().ok()?;
-                self.workspace
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|ws| ws.module_key_for(&path))
-            });
+            let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
             for (decl_uri, span) in collect_identity_declaration_spans_with_modded(
                 index,
                 &doc,
@@ -5241,6 +5416,102 @@ impl LanguageServer for Backend {
         locations.sort_by_key(location_sort_key);
         locations.dedup_by_key(|loc| location_sort_key(loc));
         Ok(Some(locations))
+    }
+
+    async fn prepare_call_hierarchy(
+        &self,
+        params: CallHierarchyPrepareParams,
+    ) -> Result<Option<Vec<CallHierarchyItem>>> {
+        let uri = params
+            .text_document_position_params
+            .text_document
+            .uri;
+        let position = params.text_document_position_params.position;
+        let uri_str = uri.to_string();
+        let _log = self.request_log("prepare_call_hierarchy", uri_str.clone());
+        let Some(doc) = self.documents.get(&uri_str) else {
+            return Ok(None);
+        };
+        {
+            let mut guard = self.symbol_index.write().unwrap();
+            if let Some(index) = guard.as_mut() {
+                index.ensure_identities();
+            }
+        }
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let Some(identity) =
+            usage_identity_at_position(&doc, index, &uri_str, position)
+        else {
+            return Ok(None);
+        };
+        let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
+        let Some(occ) =
+            index.declaration_for_identity(&identity, target_module.as_deref())
+        else {
+            return Ok(None);
+        };
+        let Some(item) = call_hierarchy_item(index, &identity, &occ) else {
+            return Ok(None);
+        };
+        Ok(Some(vec![item]))
+    }
+
+    async fn incoming_calls(
+        &self,
+        params: CallHierarchyIncomingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
+        let item = params.item;
+        let uri_str = item.uri.to_string();
+        let _log = self.request_log("incoming_calls", uri_str);
+        {
+            let mut guard = self.symbol_index.write().unwrap();
+            if let Some(index) = guard.as_mut() {
+                index.ensure_identities();
+            }
+        }
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let Some(identity) = call_hierarchy_identity_from_item(index, &item) else {
+            return Ok(None);
+        };
+        Ok(Some(call_hierarchy_incoming_calls(index, &identity)))
+    }
+
+    async fn outgoing_calls(
+        &self,
+        params: CallHierarchyOutgoingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
+        let item = params.item;
+        let uri_str = item.uri.to_string();
+        let _log = self.request_log("outgoing_calls", uri_str.clone());
+        {
+            let mut guard = self.symbol_index.write().unwrap();
+            if let Some(index) = guard.as_mut() {
+                index.ensure_identities();
+            }
+        }
+        let index_guard = self.symbol_index.read().unwrap();
+        let Some(index) = index_guard.as_ref() else {
+            return Ok(None);
+        };
+        let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
+        let Some(method_line) =
+            call_hierarchy_outgoing_caller_line(index, &item, target_module.as_deref())
+        else {
+            return Ok(None);
+        };
+        let calls = call_hierarchy_outgoing_calls(
+            index,
+            &uri_str,
+            method_line,
+            target_module.as_deref(),
+        );
+        Ok(Some(calls))
     }
 
     async fn document_symbol(
@@ -5370,14 +5641,8 @@ impl LanguageServer for Backend {
         if !is_renameable_identifier(&name) || uri_is_in_dependency(&uri_str, &self.workspace) {
             return Ok(None);
         }
-        let target_module = index.preferred_module_for_uri(&uri_str).or_else(|| {
-            let path = Url::parse(&uri_str).ok()?.to_file_path().ok()?;
-            self.workspace
-                .read()
-                .unwrap()
-                .as_ref()
-                .and_then(|ws| ws.module_key_for(&path))
-        });
+        let target_module =
+            target_module_for_uri(index, &self.workspace, &uri_str);
         let decls = collect_identity_declaration_spans(
             index,
             &doc,
@@ -7121,6 +7386,348 @@ class Test {
             !widened.iter().any(|(uri, _)| uri == dup_uri),
             "unrelated plain duplicate must be excluded: {:?}",
             widened
+        );
+    }
+
+    #[test]
+    fn test_call_hierarchy_prepare_incoming_outgoing() {
+        let code = r#"class A
+{
+    void Start()
+    {
+        Middle();
+        Middle();
+        Helper();
+    }
+    void Middle()
+    {
+        Helper();
+    }
+    void Helper() {}
+}
+"#;
+        let uri = "file:///test.c";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let doc = DocumentData {
+            text: code.to_string(),
+            program: Some(program),
+            symbol_table: Some(analyzer.get_symbol_table().clone()),
+            diagnostics: Vec::new(),
+            generation: 0,
+            widget_refs: Vec::new(),
+        };
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(uri, code, &HashSet::new(), true, None);
+        index.resolve_identities();
+        let decl_pos = |needle: &str| -> Position {
+            let mut position = position_of(code, needle);
+            position.character += "void ".len() as u32;
+            position
+        };
+
+        // Prepare on the declaration name `Start`.
+        let identity = usage_identity_at_position(&doc, &index, uri, decl_pos("void Start"))
+            .expect("declaration resolves");
+        assert_eq!(identity, "m:A:Start");
+        let occ = index
+            .declaration_for_identity(&identity, None)
+            .expect("start declaration");
+        let item = call_hierarchy_item(&index, &identity, &occ).expect("item");
+        assert_eq!(item.name, "Start");
+        assert_eq!(item.detail.as_deref(), Some("A"));
+        assert_eq!(item.kind, tower_lsp::lsp_types::SymbolKind::METHOD);
+        assert_eq!(item.selection_range.start, decl_pos("void Start"));
+        assert_eq!(
+            call_hierarchy_identity_from_item(&index, &item).as_deref(),
+            Some("m:A:Start")
+        );
+        assert_eq!(call_hierarchy_item_line(&item), 3);
+
+        // Data-less fallback recovers the declaration identity from range+URI.
+        let mut no_data = item.clone();
+        no_data.data = None;
+        assert_eq!(
+            call_hierarchy_identity_from_item(&index, &no_data).as_deref(),
+            Some("m:A:Start")
+        );
+        assert_eq!(call_hierarchy_item_line(&no_data), 3);
+
+        // Prepare on a call site resolves the callee declaration.
+        let call_pos = position_of(code, "Middle();");
+        let call_identity = usage_identity_at_position(&doc, &index, uri, call_pos)
+            .expect("call site resolves");
+        assert_eq!(call_identity, "m:A:Middle");
+
+        // Outgoing calls from Start: Middle (two call sites) and Helper.
+        let outgoing = call_hierarchy_outgoing_calls(&index, uri, 3, None);
+        assert_eq!(outgoing.len(), 2, "{:?}", outgoing);
+        assert_eq!(outgoing[0].to.name, "Middle");
+        assert_eq!(
+            outgoing[0].to.selection_range.start,
+            decl_pos("void Middle")
+        );
+        assert_eq!(
+            outgoing[0]
+                .from_ranges
+                .iter()
+                .map(|range| range.start.line)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert_eq!(outgoing[1].to.name, "Helper");
+        assert_eq!(
+            outgoing[1].to.selection_range.start,
+            decl_pos("void Helper")
+        );
+        assert_eq!(
+            outgoing[1]
+                .from_ranges
+                .iter()
+                .map(|range| range.start.line)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // Incoming calls for Helper: Start and Middle.
+        let incoming = call_hierarchy_incoming_calls(&index, "m:A:Helper");
+        assert_eq!(incoming.len(), 2, "{:?}", incoming);
+        assert_eq!(incoming[0].from.name, "Start");
+        assert_eq!(incoming[0].from.detail.as_deref(), Some("A"));
+        assert_eq!(
+            incoming[0].from.selection_range.start,
+            decl_pos("void Start")
+        );
+        assert_eq!(
+            incoming[0]
+                .from_ranges
+                .iter()
+                .map(|range| range.start.line)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+        assert_eq!(incoming[1].from.name, "Middle");
+        assert_eq!(
+            incoming[1].from.selection_range.start,
+            decl_pos("void Middle")
+        );
+        assert_eq!(
+            incoming[1]
+                .from_ranges
+                .iter()
+                .map(|range| range.start.line)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+    }
+
+    #[test]
+    fn test_call_hierarchy_modded_super_chain() {
+        let base_uri = "file:///base/X.c";
+        let mod_uri = "file:///mod/X.c";
+        let base_code = "class X\n{\n    void Check() {}\n}\n";
+        let mod_code = r#"modded class X
+{
+    override void Check()
+    {
+        super.Check();
+    }
+}
+"#;
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            base_uri,
+            base_code,
+            &empty,
+            true,
+            Some("modA".to_string()),
+        );
+        index.index_text_with_options(
+            mod_uri,
+            mod_code,
+            &empty,
+            true,
+            Some("modB".to_string()),
+        );
+        index.resolve_identities();
+        let mut lexer = Lexer::new(mod_code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let mut analyzer = SemanticAnalyzer::new();
+        let _ = analyzer.analyze(&program);
+        let doc = DocumentData {
+            text: mod_code.to_string(),
+            program: Some(program),
+            symbol_table: Some(analyzer.get_symbol_table().clone()),
+            diagnostics: Vec::new(),
+            generation: 0,
+            widget_refs: Vec::new(),
+        };
+
+        // Cursor on `Check` in `super.Check()` resolves to the origin identity.
+        let mut super_pos = position_of(mod_code, "super.Check");
+        super_pos.character += "super.".len() as u32;
+        let identity = usage_identity_at_position(&doc, &index, mod_uri, super_pos)
+            .expect("super.Check resolves");
+        assert_eq!(identity, "m:X:Check");
+
+        let occ = index
+            .declaration_for_identity(&identity, Some("modB"))
+            .expect("modded declaration preferred in target module");
+        assert_eq!(occ.uri, mod_uri);
+        let item = call_hierarchy_item(&index, &identity, &occ).expect("item");
+        let mut decl_pos = position_of(mod_code, "override void Check()");
+        decl_pos.character += "override void ".len() as u32;
+        assert_eq!(item.selection_range.start, decl_pos);
+        assert_eq!(item.detail.as_deref(), Some("X"));
+
+        // Outgoing from the modded override: `super.Check()` points to the
+        // base/plain declaration (other file), not to the override itself.
+        let outgoing = call_hierarchy_outgoing_calls(&index, mod_uri, 3, Some("modB"));
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].to.name, "Check");
+        assert_eq!(outgoing[0].to.uri.as_str(), base_uri);
+        let mut base_decl_pos = position_of(base_code, "void Check()");
+        base_decl_pos.character += "void ".len() as u32;
+        assert_eq!(outgoing[0].to.selection_range.start, base_decl_pos);
+        assert_eq!(
+            outgoing[0]
+                .from_ranges
+                .iter()
+                .map(|range| range.start.line)
+                .collect::<Vec<_>>(),
+            vec![4]
+        );
+
+        // Incoming for the shared identity includes the modded override caller.
+        let incoming = call_hierarchy_incoming_calls(&index, "m:X:Check");
+        assert_eq!(incoming.len(), 1, "{:?}", incoming);
+        assert_eq!(incoming[0].from.name, "Check");
+        assert_eq!(incoming[0].from.uri.as_str(), mod_uri);
+    }
+
+    #[test]
+    fn test_dependency_close_reindex_keeps_usages_when_configured() {
+        let mut launch = LaunchConfig {
+            root: PathBuf::new(),
+            dependency_roots: Vec::new(),
+            default_defines: Vec::new(),
+            server_defines: Vec::new(),
+            client_defines: Vec::new(),
+            active_profile: "client".to_string(),
+            index_dependency_usages: false,
+            cache_enabled: false,
+        };
+        assert!(!dependency_usages_enabled(&None));
+        assert!(!dependency_usages_enabled(&Some(launch.clone())));
+        launch.index_dependency_usages = true;
+        assert!(dependency_usages_enabled(&Some(launch.clone())));
+
+        let uri = "file:///dep/Dep.c";
+        let code = "class Dep\n{\n    void F()\n    {\n        Helper();\n    }\n    void Helper() {}\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            uri,
+            code,
+            &empty,
+            true,
+            Some("depMod".to_string()),
+        );
+        index.resolve_identities();
+        assert_eq!(index.outgoing_calls_for(uri, 3, None).len(), 1);
+
+        index.remove_file(uri);
+        index.index_text_multi(
+            uri,
+            code,
+            std::slice::from_ref(&empty),
+            dependency_usages_enabled(&Some(launch)),
+            Some("depMod".to_string()),
+        );
+        index.resolve_identities();
+        assert!(
+            index.by_usage.contains_key("Helper"),
+            "did_close reindex must keep dependency usages when configured"
+        );
+        let outgoing = index.outgoing_calls_for(uri, 3, None);
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:Dep:Helper");
+    }
+
+    #[test]
+    fn test_call_hierarchy_identity_validation_and_outgoing_caller_line() {
+        let uri = "file:///test.c";
+        let code = r#"class A
+{
+    void Run()
+    {
+        Helper();
+    }
+    void Helper() {}
+}
+"#;
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(uri, code, &empty, true, None);
+        index.index_text_with_options(
+            "file:///other.c",
+            "void Other() {}\n",
+            &empty,
+            true,
+            None,
+        );
+        index.resolve_identities();
+        let occ = index
+            .declaration_for_identity("m:A:Run", None)
+            .expect("Run declaration");
+        let item = call_hierarchy_item(&index, "m:A:Run", &occ).expect("item");
+        assert_eq!(
+            call_hierarchy_identity_from_item(&index, &item).as_deref(),
+            Some("m:A:Run")
+        );
+        assert_eq!(
+            call_hierarchy_outgoing_caller_line(&index, &item, None),
+            Some(3)
+        );
+
+        let mut bad_identity = item.clone();
+        bad_identity.data =
+            Some(serde_json::json!({"identity": "l:file:///test.c:3:Run", "line": 3}));
+        assert!(call_hierarchy_identity_from_item(&index, &bad_identity).is_none());
+        // Invalid data.identity is ignored for outgoing: line fallback still works.
+        assert_eq!(
+            call_hierarchy_outgoing_caller_line(&index, &bad_identity, None),
+            Some(3)
+        );
+
+        let mut wrong_kind = item.clone();
+        wrong_kind.kind = tower_lsp::lsp_types::SymbolKind::FUNCTION;
+        assert!(
+            call_hierarchy_outgoing_caller_line(&index, &wrong_kind, None).is_none()
+        );
+
+        let mut wrong_uri = item.clone();
+        wrong_uri.data = Some(serde_json::json!({"identity": "g:Other", "line": 3}));
+        assert!(
+            call_hierarchy_outgoing_caller_line(&index, &wrong_uri, None).is_none()
+        );
+
+        let mut no_data = item.clone();
+        no_data.data = None;
+        assert_eq!(
+            call_hierarchy_identity_from_item(&index, &no_data).as_deref(),
+            Some("m:A:Run")
+        );
+        assert_eq!(
+            call_hierarchy_outgoing_caller_line(&index, &no_data, None),
+            Some(3)
         );
     }
 }

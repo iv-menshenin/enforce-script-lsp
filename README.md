@@ -119,6 +119,10 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
 - **Find References** — scope-aware and cross-file: globals, class members and locals resolve
   to canonical identities; member access resolves through declared field/local types,
   method-scoped locals and dotted field chains; `includeDeclaration` respected.
+- **Call Hierarchy** — `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`,
+  `callHierarchy/outgoingCalls` for methods/functions using the symbol index (override
+  families aggregated; `super.Method` points to the base declaration; `modded` declarations
+  share an identity); CLI `incoming-calls`/`outgoing-calls`.
 - **Go to Implementation** — overrides/implementations in derived classes and `modded class`
   members; derived classes for a class.
 - **Go to Type Definition** — class/enum of a variable/field/parameter/expression type
@@ -192,6 +196,9 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
   switching profile) and refuses dependency-root symbols.
 - **Persistent dependency cache** stores one snapshot per dependency state; a fingerprint
   change rebuilds the whole dependency snapshot (no per-file incremental cache).
+- **Call hierarchy**: covers methods/functions resolved through the symbol index; member calls on
+  chains/literals/call results (`GetGame().GetWorkspace().CreateWidgets(...)`, `Target.Cast(...)`)
+  and calls inside dependency roots (unless `indexDependencyUsages` is enabled) are not listed.
 - **Layout**: no hover/quick fixes, no `.imageset`/font file existence checks; validation and
   navigation use indexed file paths (case-insensitive suffix + `config.cpp` prefix matching);
   `.c` widget checks/navigation only cover statically resolvable literal layout paths/widget
@@ -271,6 +278,8 @@ Additional CLI modes for scripted investigations:
   location (`references`/`implementation`);
 - `--follow-declaration` — auto-jump from a declaration signature position to the symbol
   name; `references` prints a `resolved:` summary of the symbol at the query position.
+- `incoming-calls` / `outgoing-calls` — call hierarchy for a method/function (standard LSP
+  `prepareCallHierarchy`/`incomingCalls`/`outgoingCalls`; works for `super`/`modded` chains).
 - `document-symbols`/`symbols` print name positions, so their `file:line:col` output can be
   passed directly to `hover`/`references`/`implementation`.
 

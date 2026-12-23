@@ -14,6 +14,8 @@ Usage:
   lsp_query.py completion <file> <line> <col> [--root DIR]
   lsp_query.py inlay-hints <file> [--root DIR]
   lsp_query.py code-action <file> <line> [--root DIR]
+  lsp_query.py incoming-calls <file> <line> <col> [--root DIR]
+  lsp_query.py outgoing-calls <file> <line> <col> [--root DIR]
 
 `line`/`col` are 1-based. Without `--root`, the workspace root is detected
 automatically from the target file: the nearest enclosing git repository root,
@@ -28,6 +30,20 @@ Workspace settings are read from `<root>/.vscode/settings.json`
 for the current query; `--profile server|client` switches the active defines
 profile, and `--server-define NAME` / `--server-defines A,B` provide the server
 define set for this query.
+
+Call hierarchy commands cover methods and top-level functions. Incoming calls
+are aggregated across an override family (base implementation + overrides);
+`super.Method()` calls point to the base/plain declaration (for `modded`
+classes too). Usages inside dependency roots are indexed only when
+`--index-dependency-usages` (or the matching workspace setting) is enabled, so
+incoming calls from vanilla/Expansion are not listed by default.
+
+Limitation: member calls on chains/literals/call results (for example
+`GetGame().GetWorkspace().CreateWidgets(...)` or
+`TutorialTextWidget.Cast(...)`) have no resolved receiver identity in the
+index and are not part of call hierarchy; `prepareCallHierarchy`/
+`incoming-calls`/`outgoing-calls` for such call sites may return an empty
+item/list.
 """
 import argparse
 import hashlib
@@ -621,6 +637,8 @@ COMMAND_ALIASES = {
     "outline": "document-symbols",
     "typedefinition": "type-definition",
     "type_definition": "type-definition",
+    "incoming": "incoming-calls",
+    "outgoing": "outgoing-calls",
 }
 COMMANDS = {
     "diagnostics",
@@ -635,6 +653,8 @@ COMMANDS = {
     "completion",
     "inlay-hints",
     "code-action",
+    "incoming-calls",
+    "outgoing-calls",
 }
 HINT_COMMANDS = {
     "goto",
@@ -642,6 +662,8 @@ HINT_COMMANDS = {
     "references",
     "implementation",
     "type-definition",
+    "incoming-calls",
+    "outgoing-calls",
 }
 POSITION_COMMANDS = {
     "goto",
@@ -651,6 +673,8 @@ POSITION_COMMANDS = {
     "type-definition",
     "rename",
     "completion",
+    "incoming-calls",
+    "outgoing-calls",
 }
 
 
@@ -1313,6 +1337,96 @@ def group_locations_by_file(locs):
     return [{"path": path, "count": counts[path]} for path in sorted(counts)]
 
 
+def call_hierarchy_target_info(item):
+    if not isinstance(item, dict):
+        return None
+    uri = item.get("uri")
+    if not isinstance(uri, str):
+        uri = ""
+    sel = item.get("selectionRange") or {}
+    start = sel.get("start") if isinstance(sel, dict) else None
+    if not isinstance(start, dict):
+        rng = item.get("range") or {}
+        start = rng.get("start") if isinstance(rng, dict) else {}
+    if not isinstance(start, dict):
+        start = {}
+    line = start.get("line", 0)
+    col = start.get("character", 0)
+    if not isinstance(line, int) or isinstance(line, bool):
+        line = 0
+    if not isinstance(col, int) or isinstance(col, bool):
+        col = 0
+    detail = item.get("detail")
+    name = item.get("name")
+    if isinstance(name, str):
+        name_text = name
+    elif name is None:
+        name_text = ""
+    else:
+        name_text = str(name)
+    return {
+        "name": name_text,
+        "detail": detail if isinstance(detail, str) and detail else None,
+        "uri": uri,
+        "path": location_display_path(uri) if uri else uri,
+        "line": line + 1,
+        "col": col + 1,
+    }
+
+
+def call_hierarchy_header(direction, item):
+    info = call_hierarchy_target_info(item)
+    if info is None:
+        return f"{direction} calls:"
+    detail = f" ({info['detail']})" if info["detail"] else ""
+    return (
+        f"{direction} calls for {info['name']}{detail} "
+        f"{info['path']}:{info['line']}:{info['col']}:"
+    )
+
+
+def format_call_hierarchy_calls(direction, item, calls):
+    lines = [call_hierarchy_header(direction, item)]
+    items = calls if isinstance(calls, list) else []
+    other_key = "from" if direction == "incoming" else "to"
+    target_info = call_hierarchy_target_info(item)
+    target_path = target_info["path"] if target_info is not None else ""
+    formatted = 0
+    for call in items:
+        if not isinstance(call, dict):
+            continue
+        other = call.get(other_key)
+        if not isinstance(other, dict):
+            continue
+        info = call_hierarchy_target_info(other)
+        if info is None or not info["name"] or not info["uri"]:
+            continue
+        formatted += 1
+        detail = f" ({info['detail']})" if info["detail"] else ""
+        lines.append(
+            f"- {info['name']}{detail}  {info['path']}:{info['line']}:{info['col']}"
+        )
+        # LSP: incoming fromRanges live in `from.uri`, outgoing fromRanges
+        # live in the requested item's URI (the caller), not in `to.uri`.
+        if direction == "incoming":
+            from_path = info["path"]
+        else:
+            from_path = target_path or info["path"]
+        for rng in call.get("fromRanges") or []:
+            if not isinstance(rng, dict):
+                continue
+            start = rng.get("start") or {}
+            line = start.get("line", 0)
+            col = start.get("character", 0)
+            if not isinstance(line, int) or isinstance(line, bool):
+                line = 0
+            if not isinstance(col, int) or isinstance(col, bool):
+                col = 0
+            lines.append(f"    from {from_path}:{line + 1}:{col + 1}")
+    lines.append(f"--- {formatted} {direction} calls ---")
+    return lines
+
+
 BATCH_ALLOWED_FIELDS = {
     "id",
     "cmd",
@@ -1514,6 +1628,28 @@ def execute_command(
             if err is not None:
                 raise CommandError(err, kind=kind)
             resp["result"] = res
+        elif cmd in ("incoming-calls", "outgoing-calls"):
+            items, err, kind = session.request_result(
+                "textDocument/prepareCallHierarchy",
+                {"textDocument": {"uri": uri}, "position": pos},
+            )
+            if err is not None:
+                raise CommandError(err, kind=kind)
+            if not isinstance(items, list) or not items:
+                resp["result"] = None
+                resp["_prepare_empty"] = True
+            else:
+                item = items[0]
+                resp["_call_item"] = item
+                method = (
+                    "callHierarchy/incomingCalls"
+                    if cmd == "incoming-calls"
+                    else "callHierarchy/outgoingCalls"
+                )
+                res, err, kind = session.request_result(method, {"item": item})
+                if err is not None:
+                    raise CommandError(err, kind=kind)
+                resp["result"] = res
         elif cmd == "document-symbols":
             res, err, kind = session.request_document_symbols(uri)
             if err is not None:
@@ -1789,6 +1925,26 @@ def render_human(session, resp, files_mode=False, count_mode=False):
         )
         return
 
+    if cmd in ("incoming-calls", "outgoing-calls"):
+        direction = "incoming" if cmd == "incoming-calls" else "outgoing"
+        if resp.get("_prepare_empty"):
+            print("(no call hierarchy item found)")
+            if uri is not None and eff_line is not None and eff_col is not None:
+                print_miss_hint(uri, eff_line, eff_col, "call hierarchy")
+            return
+        item = resp.get("_call_item")
+        calls = result if ok and isinstance(result, list) else []
+        if not calls:
+            info = call_hierarchy_target_info(item)
+            if info is not None:
+                print(call_hierarchy_header(direction, item))
+            print(f"(no {direction} calls found)")
+            print(f"--- 0 {direction} calls ---")
+            return
+        for line in format_call_hierarchy_calls(direction, item, calls):
+            print(line)
+        return
+
     if cmd == "document-symbols":
         if not ok or not result:
             print("(no symbols found)")
@@ -2018,7 +2174,8 @@ def main():
         help=(
             "read JSONL requests from stdin and print JSONL responses (one LSP session); "
             "fields: id, cmd, file, line, col, query, limit, new_name, apply, profile, "
-            "enclosing, files, count, follow_declaration"
+            "enclosing, files, count, follow_declaration; cmd accepts any CLI command "
+            "including incoming-calls/outgoing-calls"
         ),
     )
     parser.add_argument(
@@ -2092,6 +2249,30 @@ def main():
     td.add_argument("file")
     td.add_argument("line", type=int)
     td.add_argument("col", type=int)
+
+    ic = sub.add_parser(
+        "incoming-calls",
+        aliases=("incoming",),
+        help=(
+            "incoming calls for the method/function at a position "
+            "(chained receiver calls are not resolved)"
+        ),
+    )
+    ic.add_argument("file")
+    ic.add_argument("line", type=int)
+    ic.add_argument("col", type=int)
+
+    oc = sub.add_parser(
+        "outgoing-calls",
+        aliases=("outgoing",),
+        help=(
+            "outgoing calls inside the method/function at a position "
+            "(chained receiver calls are not resolved)"
+        ),
+    )
+    oc.add_argument("file")
+    oc.add_argument("line", type=int)
+    oc.add_argument("col", type=int)
 
     ds = sub.add_parser(
         "document-symbols", aliases=("outline",), help="print document symbols (outline)"

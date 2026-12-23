@@ -53,6 +53,60 @@ pub struct IndexedUsage {
     pub object_name: Option<String>,
 }
 
+/// A call edge target/caller grouped for LSP call hierarchy: its canonical
+/// identity, the declaration symbol and the usage spans inside the other
+/// function (caller for incoming, callee calls for outgoing).
+#[derive(Debug, Clone)]
+pub struct CallTarget {
+    pub identity: String,
+    pub declaration: IndexedSymbol,
+    pub spans: Vec<Span>,
+}
+
+/// Finalize call hierarchy targets deterministically: sort/dedup spans and
+/// sort targets by declaration location and identity.
+fn finish_call_targets(mut targets: Vec<CallTarget>) -> Vec<CallTarget> {
+    for target in &mut targets {
+        target.spans.sort_by(|a, b| {
+            (a.start.line, a.start.column, a.start.offset).cmp(&(
+                b.start.line,
+                b.start.column,
+                b.start.offset,
+            ))
+        });
+        target.spans.dedup_by(|a, b| {
+            a.start.offset == b.start.offset && a.end.offset == b.end.offset
+        });
+    }
+    targets.sort_by(|a, b| {
+        (
+            a.declaration.uri.as_str(),
+            a.declaration.symbol.span.start.line,
+            a.declaration.symbol.span.start.column,
+            a.identity.as_str(),
+        )
+            .cmp(&(
+                b.declaration.uri.as_str(),
+                b.declaration.symbol.span.start.line,
+                b.declaration.symbol.span.start.column,
+                b.identity.as_str(),
+            ))
+    });
+    targets
+}
+
+/// Canonical identity of a callable declaration (`Method`/`Function`).
+pub(crate) fn identity_for_callable(symbol: &Symbol) -> Option<String> {
+    match symbol.kind {
+        SymbolKind::Method => symbol
+            .parent
+            .as_ref()
+            .map(|class| format!("m:{}:{}", class, symbol.name)),
+        SymbolKind::Function => Some(format!("g:{}", symbol.name)),
+        _ => None,
+    }
+}
+
 /// Cross-file symbol index: name → occurrences across the whole project.
 #[derive(Debug, Default)]
 pub struct SymbolIndex {
@@ -76,6 +130,11 @@ pub struct SymbolIndex {
     /// Per-file local variable/parameter types (uri → name → base type name),
     /// used to resolve a `MemberMember` object's type during the second pass.
     by_local_types: HashMap<String, HashMap<String, String>>,
+    /// `(uri, enclosing_method_line)` → identifier names used in that method.
+    /// Lightweight in-memory index for call-hierarchy outgoing requests (avoids
+    /// scanning the whole `by_usage` map per request); rebuilt by
+    /// `apply_file_data` and cleared by `remove_file`.
+    usage_names_by_method: HashMap<(String, usize), HashSet<String>>,
     /// Indexed file URI → owning module key (`config.cpp` path). Used to
     /// prefer same-module declarations when classes are duplicated across mods.
     module_by_uri: HashMap<String, String>,
@@ -584,6 +643,363 @@ impl SymbolIndex {
         deps: HashMap<String, HashSet<String>>,
     ) {
         self.module_dependencies = deps;
+    }
+
+    /// Usages whose resolved identity equals `identity` (requires fresh
+    /// `by_identity` — call `ensure_identities` first).
+    pub fn usages_for_identity(&self, identity: &str) -> Vec<IndexedUsage> {
+        let Some(occurrences) = self.by_identity.get(identity) else {
+            return Vec::new();
+        };
+        let name = identity.rsplit(':').next().unwrap_or(identity);
+        let Some(usages) = self.by_usage.get(name) else {
+            return Vec::new();
+        };
+        let keys: HashSet<(&str, usize, usize)> = occurrences
+            .iter()
+            .map(|(uri, span)| (uri.as_str(), span.start.offset, span.end.offset))
+            .collect();
+        let mut result: Vec<IndexedUsage> = usages
+            .iter()
+            .filter(|usage| {
+                keys.contains(&(
+                    usage.uri.as_str(),
+                    usage.span.start.offset,
+                    usage.span.end.offset,
+                ))
+            })
+            .cloned()
+            .collect();
+        result.sort_by(|a, b| {
+            (
+                a.uri.as_str(),
+                a.span.start.line,
+                a.span.start.column,
+                a.span.start.offset,
+            )
+                .cmp(&(
+                    b.uri.as_str(),
+                    b.span.start.line,
+                    b.span.start.column,
+                    b.span.start.offset,
+                ))
+        });
+        result.dedup_by(|a, b| {
+            a.uri == b.uri
+                && a.span.start.offset == b.span.start.offset
+                && a.span.end.offset == b.span.end.offset
+        });
+        result
+    }
+
+    /// Override family of a callable identity for call hierarchy:
+    /// `m:Class:Member` expands to every class in the same inheritance family
+    /// that declares `Member` (root implementation + overrides). `g:Name` is
+    /// returned as-is. Call-hierarchy-only: references/rename keep lexical
+    /// identities.
+    pub fn call_hierarchy_family_identities(&self, identity: &str) -> Vec<String> {
+        let Some(rest) = identity.strip_prefix("m:") else {
+            if identity.starts_with("g:") {
+                return vec![identity.to_string()];
+            }
+            return Vec::new();
+        };
+        let Some((class_name, member)) = rest.split_once(':') else {
+            return Vec::new();
+        };
+        let Some(method_occs) = self.by_name.get(member) else {
+            return vec![identity.to_string()];
+        };
+        let declaring_classes: HashSet<String> = method_occs
+            .iter()
+            .filter(|occ| occ.symbol.kind == SymbolKind::Method)
+            .filter_map(|occ| occ.symbol.parent.clone())
+            .collect();
+        if declaring_classes.is_empty() {
+            return vec![identity.to_string()];
+        }
+        // Topmost declaring ancestor = root implementation of the family.
+        let mut anchor = class_name.to_string();
+        let mut current = Some(class_name.to_string());
+        let mut guard = 0usize;
+        while let Some(class) = current {
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+            if declaring_classes.contains(class.as_str()) {
+                anchor = class.clone();
+            }
+            current = self.class_parents.get(&class).cloned().flatten();
+        }
+        let mut result: HashSet<String> = HashSet::new();
+        result.insert(identity.to_string());
+        let mut classes: HashSet<String> = self.class_parents.keys().cloned().collect();
+        for occs in self.by_name.values() {
+            for occ in occs {
+                if occ.symbol.kind == SymbolKind::Class && occ.symbol.parent.is_none() {
+                    classes.insert(occ.symbol.name.clone());
+                }
+            }
+        }
+        for candidate in classes {
+            if !declaring_classes.contains(candidate.as_str()) {
+                continue;
+            }
+            let mut is_family = candidate == anchor;
+            if !is_family {
+                let mut current = self
+                    .class_parents
+                    .get(&candidate)
+                    .cloned()
+                    .flatten();
+                let mut guard = 0usize;
+                while let Some(class) = current {
+                    guard += 1;
+                    if guard > 100 {
+                        break;
+                    }
+                    if class == anchor {
+                        is_family = true;
+                        break;
+                    }
+                    current = self.class_parents.get(&class).cloned().flatten();
+                }
+            }
+            if is_family {
+                result.insert(format!("m:{}:{}", candidate, member));
+            }
+        }
+        let mut family: Vec<String> = result.into_iter().collect();
+        family.sort();
+        family
+    }
+
+    /// Core declaration selection. `prefer_plain` (used for `super.Method`
+    /// calls) ranks plain/non-modded declarations before modded overrides,
+    /// then applies the usual module preference tiers.
+    fn declaration_for_identity_with_preference(
+        &self,
+        identity: &str,
+        preferred_module: Option<&str>,
+        prefer_plain: bool,
+    ) -> Option<IndexedSymbol> {
+        let dependency_modules: HashSet<String> = preferred_module
+            .map(|module| self.transitive_module_dependencies(module))
+            .unwrap_or_default();
+        let module_tier = |uri: &str| -> u8 {
+            let module = self.module_by_uri.get(uri).map(String::as_str);
+            if preferred_module.is_some() && module == preferred_module {
+                0
+            } else if module.is_some_and(|m| dependency_modules.contains(m)) {
+                1
+            } else {
+                2
+            }
+        };
+        let plain_rank = |occ: &IndexedSymbol| -> u8 {
+            if !prefer_plain {
+                return 0;
+            }
+            let modded_only = occ.symbol.parent.as_deref().is_some_and(|class| {
+                self.class_decl_is_modded_in(class, &occ.uri)
+                    && !self.class_decl_is_plain_in(class, &occ.uri)
+            });
+            if modded_only { 1 } else { 0 }
+        };
+        let mut matches: Vec<&IndexedSymbol> = Vec::new();
+        if let Some(rest) = identity.strip_prefix("m:") {
+            if let Some((class_name, member)) = rest.split_once(':') {
+                for occ in self.lookup(member) {
+                    if occ.symbol.parent.as_deref() == Some(class_name)
+                        && occ.symbol.kind == SymbolKind::Method
+                    {
+                        matches.push(occ);
+                    }
+                }
+            }
+        } else if let Some(name) = identity.strip_prefix("g:") {
+            for occ in self.lookup(name) {
+                if occ.symbol.parent.is_none() && occ.symbol.kind == SymbolKind::Function {
+                    matches.push(occ);
+                }
+            }
+        }
+        matches.sort_by(|a, b| {
+            (
+                plain_rank(a),
+                module_tier(&a.uri),
+                a.uri.as_str(),
+                a.symbol.span.start.line,
+                a.symbol.span.start.column,
+            )
+                .cmp(&(
+                    plain_rank(b),
+                    module_tier(&b.uri),
+                    b.uri.as_str(),
+                    b.symbol.span.start.line,
+                    b.symbol.span.start.column,
+                ))
+        });
+        matches.first().map(|occ| (*occ).clone())
+    }
+
+    /// Callable (`Method`/`Function`) declaration for a `m:Class:Name` or
+    /// `g:Name` identity, preferring the target module, then its transitive
+    /// dependencies, then a deterministic URI order.
+    pub fn declaration_for_identity(
+        &self,
+        identity: &str,
+        preferred_module: Option<&str>,
+    ) -> Option<IndexedSymbol> {
+        self.declaration_for_identity_with_preference(identity, preferred_module, false)
+    }
+
+    /// Callable (`Method`/`Function`) declaration starting at `line` (parser
+    /// 1-based) in `uri`.
+    pub fn callable_declaration_at_line(
+        &self,
+        uri: &str,
+        line: usize,
+    ) -> Option<IndexedSymbol> {
+        for occs in self.by_name.values() {
+            for occ in occs {
+                if occ.uri == uri
+                    && matches!(
+                        occ.symbol.kind,
+                        SymbolKind::Method | SymbolKind::Function
+                    )
+                    && occ.symbol.span.start.line == line
+                {
+                    return Some(occ.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Incoming calls for `identity`: usages of the override family (root +
+    /// overrides, incl. modded) grouped by caller declaration. Caller
+    /// declarations are resolved once per `(uri, method_line)` in a single
+    /// pass over `by_name`.
+    pub fn incoming_calls_for(&self, identity: &str) -> Vec<CallTarget> {
+        let family = self.call_hierarchy_family_identities(identity);
+        let mut by_caller: HashMap<(String, usize), Vec<Span>> = HashMap::new();
+        for family_identity in &family {
+            for usage in self.usages_for_identity(family_identity) {
+                let Some(method_line) = usage.enclosing_method_line else {
+                    continue;
+                };
+                let spans = by_caller.entry((usage.uri, method_line)).or_default();
+                if !spans.iter().any(|span| span == &usage.span) {
+                    spans.push(usage.span);
+                }
+            }
+        }
+        if by_caller.is_empty() {
+            return Vec::new();
+        }
+        let mut declarations: HashMap<(String, usize), IndexedSymbol> = HashMap::new();
+        for occs in self.by_name.values() {
+            for occ in occs {
+                if !matches!(occ.symbol.kind, SymbolKind::Method | SymbolKind::Function) {
+                    continue;
+                }
+                let key = (occ.uri.clone(), occ.symbol.span.start.line);
+                if by_caller.contains_key(&key) && !declarations.contains_key(&key) {
+                    declarations.insert(key, occ.clone());
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for ((uri, line), spans) in by_caller {
+            let key = (uri, line);
+            let Some(decl) = declarations.remove(&key) else {
+                continue;
+            };
+            let Some(caller_identity) = identity_for_callable(&decl.symbol) else {
+                continue;
+            };
+            result.push(CallTarget {
+                identity: caller_identity,
+                declaration: decl,
+                spans,
+            });
+        }
+        finish_call_targets(result)
+    }
+
+    /// Outgoing calls from the callable declared at `uri`/`method_line`:
+    /// callee declarations grouped per identity with the usage spans in the
+    /// caller. Iterates only usage names collected for that method (not the
+    /// whole `by_usage` map) and builds the resolve context once per request.
+    ///
+    /// Limitation: member calls whose receiver is a call chain, literal or
+    /// cast result (`GetGame().GetWorkspace().CreateWidgets(...)`,
+    /// `TutorialTextWidget.Cast(...)`) have no `object_name` / resolved
+    /// identity in the index and therefore do not appear in outgoing call
+    /// hierarchy.
+    pub fn outgoing_calls_for(
+        &self,
+        uri: &str,
+        method_line: usize,
+        preferred_module: Option<&str>,
+    ) -> Vec<CallTarget> {
+        let method_key = (uri.to_string(), method_line);
+        let Some(names) = self.usage_names_by_method.get(&method_key) else {
+            return Vec::new();
+        };
+        let ctx = self.build_resolve_context();
+        let empty = HashMap::new();
+        let local_types = self.by_local_types.get(uri).unwrap_or(&empty);
+        let mut groups: HashMap<String, (Vec<Span>, bool)> = HashMap::new();
+        for name in names {
+            let Some(usages) = self.by_usage.get(name) else {
+                continue;
+            };
+            for usage in usages {
+                if usage.uri != uri || usage.enclosing_method_line != Some(method_line) {
+                    continue;
+                }
+                if !matches!(usage.role, UsageRole::Bare | UsageRole::MemberMember) {
+                    continue;
+                }
+                let Some(identity) =
+                    self.resolve_usage_identity_ctx(usage, local_types, &ctx)
+                else {
+                    continue;
+                };
+                if !identity.starts_with("m:") && !identity.starts_with("g:") {
+                    continue;
+                }
+                let prefer_base = usage.object_name.as_deref() == Some("super");
+                let entry = groups
+                    .entry(identity)
+                    .or_insert_with(|| (Vec::new(), false));
+                if prefer_base {
+                    entry.1 = true;
+                }
+                if !entry.0.iter().any(|span| span == &usage.span) {
+                    entry.0.push(usage.span.clone());
+                }
+            }
+        }
+        let mut result = Vec::new();
+        for (identity, (spans, prefer_base)) in groups {
+            let Some(declaration) = self.declaration_for_identity_with_preference(
+                &identity,
+                preferred_module,
+                prefer_base,
+            ) else {
+                continue;
+            };
+            result.push(CallTarget {
+                identity,
+                declaration,
+                spans,
+            });
+        }
+        finish_call_targets(result)
     }
 
     /// Modules that own a duplicate plain class declaration. When this set is
@@ -1954,6 +2370,8 @@ impl SymbolIndex {
             usages.retain(|u| u.uri != uri);
         }
         self.by_usage.retain(|_, v| !v.is_empty());
+        self.usage_names_by_method
+            .retain(|(usage_uri, _), _| usage_uri != uri);
 
         self.by_local_types.remove(uri);
         self.module_by_uri.remove(uri);
@@ -2027,10 +2445,14 @@ impl SymbolIndex {
         }
         for mut usage in data.usages {
             usage.uri = uri.clone();
-            self.by_usage
-                .entry(usage.name.clone())
-                .or_default()
-                .push(usage);
+            let name = usage.name.clone();
+            if let Some(method_line) = usage.enclosing_method_line {
+                self.usage_names_by_method
+                    .entry((uri.clone(), method_line))
+                    .or_default()
+                    .insert(name.clone());
+            }
+            self.by_usage.entry(name).or_default().push(usage);
         }
         for (name, full_start, full_end, span) in name_spans {
             self.symbol_name_spans
@@ -3053,6 +3475,452 @@ class Use {
     }
 }
 
+#[cfg(test)]
+mod call_hierarchy_tests {
+    use super::{index_program, SymbolIndex};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+    use std::collections::{HashMap, HashSet};
+
+    fn parse_code(code: &str) -> crate::parser::Program {
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        parser.parse().expect("snippet should parse")
+    }
+
+    fn index_snippet(code: &str) -> SymbolIndex {
+        let mut index = SymbolIndex::default();
+        index_program(&parse_code(code), "file:///test.c", &mut index);
+        index.resolve_identities();
+        index
+    }
+
+    #[test]
+    fn outgoing_and_incoming_group_call_spans() {
+        let code = r#"class A
+{
+    void Start()
+    {
+        Middle();
+        Middle();
+        Helper();
+    }
+    void Middle()
+    {
+        Helper();
+    }
+    void Helper() {}
+}
+"#;
+        let index = index_snippet(code);
+        let uri = "file:///test.c";
+
+        let outgoing = index.outgoing_calls_for(uri, 3, None);
+        assert_eq!(outgoing.len(), 2, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:A:Middle");
+        assert_eq!(outgoing[0].declaration.symbol.span.start.line, 9);
+        assert_eq!(
+            outgoing[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        assert_eq!(outgoing[1].identity, "m:A:Helper");
+        assert_eq!(
+            outgoing[1]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+
+        let middle_outgoing = index.outgoing_calls_for(uri, 9, None);
+        assert_eq!(middle_outgoing.len(), 1);
+        assert_eq!(middle_outgoing[0].identity, "m:A:Helper");
+        assert_eq!(
+            middle_outgoing[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
+
+        let usages = index.usages_for_identity("m:A:Helper");
+        assert_eq!(
+            usages
+                .iter()
+                .map(|usage| usage.span.start.line)
+                .collect::<Vec<_>>(),
+            vec![7, 11]
+        );
+
+        let incoming = index.incoming_calls_for("m:A:Helper");
+        assert_eq!(incoming.len(), 2, "{:?}", incoming);
+        assert_eq!(incoming[0].identity, "m:A:Start");
+        assert_eq!(incoming[0].declaration.symbol.span.start.line, 3);
+        assert_eq!(
+            incoming[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        assert_eq!(incoming[1].identity, "m:A:Middle");
+        assert_eq!(incoming[1].declaration.symbol.span.start.line, 9);
+        assert_eq!(
+            incoming[1]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
+    }
+
+    #[test]
+    fn top_level_functions_are_callable() {
+        let code = r#"void GlobalOne()
+{
+    GlobalTwo();
+}
+void GlobalTwo() {}
+"#;
+        let index = index_snippet(code);
+        let uri = "file:///test.c";
+
+        let outgoing = index.outgoing_calls_for(uri, 1, None);
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "g:GlobalTwo");
+        assert_eq!(outgoing[0].declaration.symbol.span.start.line, 5);
+        assert_eq!(
+            outgoing[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        let incoming = index.incoming_calls_for("g:GlobalTwo");
+        assert_eq!(incoming.len(), 1, "{:?}", incoming);
+        assert_eq!(incoming[0].identity, "g:GlobalOne");
+        assert_eq!(
+            incoming[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn modded_override_and_super_use_shared_identity() {
+        let base_uri = "file:///base/X.c";
+        let mod_uri = "file:///mod/X.c";
+        let base_code = r#"class X
+{
+    void CallBase()
+    {
+        Check();
+    }
+    void Check() {}
+}
+"#;
+        let mod_code = r#"modded class X
+{
+    override void Check()
+    {
+        super.Check();
+    }
+}
+"#;
+        let mut index = SymbolIndex::default();
+        index_program(&parse_code(base_code), base_uri, &mut index);
+        index_program(&parse_code(mod_code), mod_uri, &mut index);
+        index.resolve_identities();
+
+        let usages = index.usages_for_identity("m:X:Check");
+        assert_eq!(usages.len(), 2, "{:?}", usages);
+        assert!(usages.iter().any(|u| u.uri == base_uri && u.span.start.line == 5));
+        assert!(usages.iter().any(|u| u.uri == mod_uri && u.span.start.line == 5));
+
+        let incoming = index.incoming_calls_for("m:X:Check");
+        assert_eq!(incoming.len(), 2, "{:?}", incoming);
+        assert!(
+            incoming
+                .iter()
+                .any(|target| target.identity == "m:X:CallBase"
+                    && target.declaration.uri == base_uri)
+        );
+        assert!(
+            incoming
+                .iter()
+                .any(|target| target.identity == "m:X:Check"
+                    && target.declaration.uri == mod_uri)
+        );
+
+        // Super in a modded override prefers the base/plain declaration even
+        // when the caller's module has a modded declaration (no self-edge).
+        let outgoing = index.outgoing_calls_for(mod_uri, 3, Some("modB"));
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:X:Check");
+        assert_eq!(outgoing[0].declaration.uri, base_uri);
+        assert_eq!(outgoing[0].spans[0].start.line, 5);
+
+        assert!(
+            index.outgoing_calls_for(base_uri, 7, None).is_empty(),
+            "Check() body has no calls"
+        );
+    }
+
+    #[test]
+    fn declaration_prefers_target_module_then_deterministic_uri() {
+        let base_uri = "file:///base/X.c";
+        let mod_uri = "file:///mod/X.c";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            base_uri,
+            "class X { void Check() {} }\n",
+            &empty,
+            true,
+            Some("modA".to_string()),
+        );
+        index.index_text_with_options(
+            mod_uri,
+            "modded class X { override void Check() {} }\n",
+            &empty,
+            true,
+            Some("modB".to_string()),
+        );
+        index.resolve_identities();
+
+        let by_uri = index
+            .declaration_for_identity("m:X:Check", None)
+            .expect("base declaration");
+        assert_eq!(by_uri.uri, base_uri);
+
+        let modb = index
+            .declaration_for_identity("m:X:Check", Some("modB"))
+            .expect("modB declaration");
+        assert_eq!(modb.uri, mod_uri);
+
+        let moda = index
+            .declaration_for_identity("m:X:Check", Some("modA"))
+            .expect("modA declaration");
+        assert_eq!(moda.uri, base_uri);
+
+        assert!(
+            index
+                .declaration_for_identity("g:Check", Some("modA"))
+                .is_none(),
+            "methods are not global functions"
+        );
+    }
+
+    #[test]
+    fn override_family_aggregates_incoming_from_base_and_derived() {
+        let code = r#"class Base
+{
+    void M() {}
+}
+class Derived extends Base
+{
+    override void M() {}
+}
+class Caller
+{
+    void Run()
+    {
+        Base b;
+        Derived d;
+        b.M();
+        d.M();
+    }
+}
+"#;
+        let index = index_snippet(code);
+        let family = index.call_hierarchy_family_identities("m:Base:M");
+        assert_eq!(
+            family,
+            vec!["m:Base:M".to_string(), "m:Derived:M".to_string()]
+        );
+        assert_eq!(
+            index.call_hierarchy_family_identities("m:Derived:M"),
+            family
+        );
+
+        for identity in ["m:Base:M", "m:Derived:M"] {
+            let incoming = index.incoming_calls_for(identity);
+            assert_eq!(incoming.len(), 1, "{identity}: {:?}", incoming);
+            assert_eq!(incoming[0].identity, "m:Caller:Run");
+            assert_eq!(
+                incoming[0]
+                    .spans
+                    .iter()
+                    .map(|span| span.start.line)
+                    .collect::<Vec<_>>(),
+                vec![15, 16]
+            );
+        }
+
+        let outgoing = index.outgoing_calls_for("file:///test.c", 11, None);
+        assert_eq!(outgoing.len(), 2, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:Base:M");
+        assert_eq!(outgoing[0].declaration.symbol.span.start.line, 3);
+        assert_eq!(
+            outgoing[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![15]
+        );
+        assert_eq!(outgoing[1].identity, "m:Derived:M");
+        assert_eq!(outgoing[1].declaration.symbol.span.start.line, 7);
+        assert_eq!(
+            outgoing[1]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![16]
+        );
+    }
+
+    #[test]
+    fn normal_derived_super_prefers_base_declaration() {
+        let code = r#"class Base
+{
+    void M() {}
+}
+class Derived extends Base
+{
+    override void M()
+    {
+        super.M();
+    }
+}
+"#;
+        let index = index_snippet(code);
+        let outgoing = index.outgoing_calls_for("file:///test.c", 7, None);
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:Base:M");
+        assert_eq!(outgoing[0].declaration.symbol.span.start.line, 3);
+        assert_eq!(
+            outgoing[0]
+                .spans
+                .iter()
+                .map(|span| span.start.line)
+                .collect::<Vec<_>>(),
+            vec![9]
+        );
+
+        // Base implementation itself has no outgoing calls.
+        assert!(index.outgoing_calls_for("file:///test.c", 3, None).is_empty());
+    }
+
+    #[test]
+    fn declaration_prefers_transitive_dependency_module() {
+        let uri_a = "file:///modA/4_World/X.c";
+        let uri_d = "file:///modD/4_World/X.c";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(
+            uri_a,
+            "class X { void Check() {} }\n",
+            &empty,
+            true,
+            Some("modA".to_string()),
+        );
+        index.index_text_with_options(
+            uri_d,
+            "class X { void Check() {} }\n",
+            &empty,
+            true,
+            Some("modD".to_string()),
+        );
+        let mut deps: HashMap<String, HashSet<String>> = HashMap::new();
+        deps.insert(
+            "modC".to_string(),
+            ["modB".to_string()].into_iter().collect(),
+        );
+        deps.insert(
+            "modB".to_string(),
+            ["modA".to_string()].into_iter().collect(),
+        );
+        index.set_module_dependencies_for_test(deps);
+
+        let decl = index
+            .declaration_for_identity("m:X:Check", Some("modC"))
+            .expect("transitive dependency declaration");
+        assert_eq!(decl.uri, uri_a);
+    }
+
+    #[test]
+    fn usage_names_index_is_cleared_on_remove_and_reindex() {
+        let uri = "file:///test.c";
+        let empty: HashSet<String> = HashSet::new();
+        let code1 = "class A\n{\n    void Run()\n    {\n        Old();\n    }\n    void Old() {}\n}\n";
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(uri, code1, &empty, true, None);
+        index.resolve_identities();
+        let outgoing = index.outgoing_calls_for(uri, 3, None);
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:A:Old");
+        assert!(
+            index
+                .usage_names_by_method
+                .contains_key(&(uri.to_string(), 3))
+        );
+
+        index.remove_file(uri);
+        assert!(index.usage_names_by_method.is_empty());
+        assert!(index.outgoing_calls_for(uri, 3, None).is_empty());
+
+        let code2 = "class A\n{\n    void Run()\n    {\n        New();\n    }\n    void New() {}\n}\n";
+        index.index_text_with_options(uri, code2, &empty, true, None);
+        index.resolve_identities();
+        let outgoing = index.outgoing_calls_for(uri, 3, None);
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].identity, "m:A:New");
+        assert!(
+            !index
+                .usage_names_by_method
+                .get(&(uri.to_string(), 3))
+                .is_some_and(|names| names.contains("Old")),
+            "stale usage name after reindex"
+        );
+    }
+
+    #[test]
+    fn tutorial_fixture_base_get_health_has_derived_incoming_call() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.join("examples/tutorial-mod");
+        let deps = manifest.join("examples/tutorial-deps");
+        let ws = crate::workspace::Workspace::build(&root, vec![deps], Vec::new());
+        let index = SymbolIndex::build(&ws);
+        let incoming = index.incoming_calls_for("m:TutorialBase:GetHealth");
+        assert!(
+            incoming.iter().any(|target| {
+                target.identity == "m:TutorialMod:Init"
+                    && target
+                        .spans
+                        .iter()
+                        .any(|span| span.start.line == 90)
+            }),
+            "expected stored.GetHealth() through override family, got {:?}",
+            incoming
+        );
+    }
+}
 
 #[cfg(test)]
 mod module_resolution_tests {
