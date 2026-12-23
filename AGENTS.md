@@ -186,9 +186,18 @@ builds:
 - `dependency_defines`: union of `defines[]` from dependency-root `config.cpp` files (including
   nested `*/Scripts/config.cpp`); merged into every file by `defines_for`.
 - `module_dependencies`: config path → config paths of its `requiredAddons[]` (mapped via
-  `ModuleConfig.addon_names` / config directory name); used by `SymbolIndex` to prefer
-  dependency modules when duplicate plain classes exist and the current module has no own
-  declaration (fallback: deterministic URI).
+  `ModuleConfig.addon_names` / config directory name).
+- Visibility scope API (M1): `ModuleScope { modules, all_dependency_roots }`;
+  `module_closure(M)` (transitive `requiredAddons`),
+  `reverse_dependent_modules(M)` (modules whose closure contains `M`),
+  `input_scope_for_path(path)` (module of nearest `config.cpp` + closure + dep roots;
+  fallback `global_scope()` for files outside config), `reverse_scope_for_module(M)`
+  (dependents + dep roots), `reverse_scope_for_dependency_root()` (all project modules +
+  dep roots), `symbol_query_scope_for_module(M)` (closure ∪ dependent modules, used for
+  references/implementation/call hierarchy/rename), `global_scope()` (all modules + dep
+  roots; no-file symbol search), `scope_contains_path/uri/module`, `is_dependency_path`,
+  `module_display_name` (mod dir name under `mods/<Mod>` / dep-relative config dir /
+  addon name) and `module_matches_name` (case-insensitive aliases for `--module`).
 - `defines_for(path)`: walk up to the nearest `config.cpp` (including configs found under
   `dependencyRoots`), return its `defines[]` merged with `default_defines` and preload
   `#define`s (`*_Defines.c` / `*Preload*` files).
@@ -208,12 +217,12 @@ Handles **two config.cpp styles**: prefix (`my_mod/3_Game`) and full-path
 (`SomeMod/Core/Scripts/3_Game`).
 
 ### 5. Symbol Index (`src/index.rs`)
-`name → Vec<IndexedSymbol{uri, symbol}>` (definitions) + `class_parents`, generic
-`class_template_params` and typedef `type_aliases`. Per-file `local_types` are keyed by
-`"{method_line}:{name}"` (same-named locals in another method do not overwrite the type;
-foreach vars are included); dotted field chains (`objective.ToComplete.Quantity`) resolve
-through field types; duplicate plain classes prefer same module → `requiredAddons[]`
-dependencies (`module_dependencies`) → URI. Dependency cache format v5.
+`name → Vec<IndexedSymbol{uri, symbol, profiles}>` (definitions with client/server profile
+masks `PROFILE_CLIENT`/`PROFILE_SERVER`/`PROFILE_BOTH`) + per-profile/global `class_parents`,
+generic `class_template_params` and typedef `type_aliases`. Per-file `local_types` are keyed
+by `"{method_line}:{name}"`; dotted field chains resolve through field types. Dependency
+cache format **v7** (stores profile masks for symbols/usages/class-parent ops/class decls/
+templates/aliases).
 
 Built by walking
 compiled dirs + dependency roots, parsing each `.c`, and extracting **signatures straight from
@@ -235,9 +244,33 @@ sorted merge. `Workspace::derive_with_default_defines` reuses the discovered con
 the second profile (only preload defines are re-collected). Usages (`by_usage`) are collected
 for project files always, for dependency roots only when `indexDependencyUsages=true` (default
 false; find-references then lists project usages only). Open files are reindexed with
-`index_text_multi` across **both** profile define sets; `index_text_with_options` preserves the
-owning module key (needed for duplicate-class env selection). `file_env_signatures` hashes only
-environment-relevant declarations per file so body-only edits keep the env cache valid.
+`index_text_multi_profiles` across **both** profile define sets with per-set masks
+(`defines_sets_with_profiles_*`); `index_text_with_options` preserves the owning module key
+and marks single-set parses `PROFILE_BOTH`. References/rename/call hierarchy resolve
+occurrences in the query scope+profile via `*_in_scope_with_view` (`identity_occurrences_in_scope_with_view`,
+`usages_for_identity_in_scope_with_view`, `call_hierarchy_family_identities_with_view`): scan
+`by_usage[name]` + reusable `ScopeView::resolve_usage_identity`; global `by_identity`,
+`resolve_identities`/`ensure_identities` are legacy/test-only and not called from build/LSP. `file_env_signatures` includes profile masks so visibility changes invalidate the
+env cache. Scope/profile API: `uri_visible_in_scope`, `symbol_visible`,
+`usage_visible`, `lookup_in_scope`, `class_parent_in_scope`,
+`class_decl_parents_in_scope`, `class_decl_is_modded_in_profile`, `ScopeView`
+(lookup/class_exists/class_parent/ancestry_chain/find_member_in_hierarchy/derived_classes/
+scoped `resolve_usage_identity`), layered env: `environment_base(profile)` (shared dependency-root base per profile, cached
+`Arc`) + `environment_overlay_for_scope(preferred, scope, profile, base)` built only from
+`project_occurrences_by_name` (non-dependency occurrences visible in scope+profile) with
+`base: Option<Arc<GlobalEnvironment>>`, `masked_classes`/`excluded_all_members`; semantic uses
+accessor methods (`contains_global/type`, `class_parent`, `class_has_member`/`has_member`,
+`member_type/params`, `template_params_of`, `type_alias_of`, global function/ambiguous helpers,
+`collect_type_candidates`) while the pub maps remain the overlay layer (synthetic/test envs
+without `base` behave as before); `environment_for_scope` combines base+overlay; masked project-over-dep classes still surface
+allowed dependency `modded class` contributions (mirrors full env); base resolves dep-vs-dep
+duplicate plain classes deterministically by URI (documented rule; dependency duplicates across
+active profiles do not occur in current repos);
+`identity_occurrences_in_scope`, `usages_for_identity_in_scope`,
+`declaration_for_identity_in_scope`, call-hierarchy `*_in_scope`, and class hierarchy
+resolver: `resolve_class_name_in_scope`, `class_chain_in_scope`,
+`class_member_hierarchy_hits` (`origin|parent` × `inherit|modded`, `Class` standalone,
+no descendants), `class_member_hierarchy_hits_by_name`, `class_declaring_modules`.
 `resolve_object_type("super")`: inside a `modded class X` declared in the same file, `super`
 resolves to the origin class `X` (or to the explicit `extends` parent if the modded declaration
 has one); otherwise it resolves to `class_parents[X]`, as before. Declaration name spans
@@ -444,15 +477,33 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Go to Type Definition** - Class/enum definition of a variable/field/parameter/member
   expression type (`array<Foo>` → `Foo`; skips primitives)
 - **Workspace Symbols** - `workspace/symbol` search over `by_name` (substring/prefix/exact
-  ranking, project + dependency symbols, capped at 200)
+  ranking with project-first tie-break, active profile, global scope = all project modules +
+  dependency roots, capped at 200 after filtering/ranking); `Class.Method` query performs
+  hierarchy-aware member lookup (`origin|parent × inherit|modded`, class + ancestors incl.
+  implicit `Class`, no descendants; per-module scope for duplicate class names). Custom
+  `workspace/executeCommand` `enforceScriptLsp.workspaceSymbols` accepts
+  `{query, scope: all|root|deps, class, container, module, exact, kind, limit (max 1000)}`
+  and returns `{symbols: [SymbolInformation + origin/module/relation/declaration], hint}`;
+  standard `workspace/symbol` returns plain `SymbolInformation[]` (no extra fields/hint).
+  `--container` is exact `containerName` (no hierarchy); `class`+`container` together is an
+  error; validation errors are JSON-RPC `invalid_params`.
 - **Rename** (`prepareRename` + `rename`) - Scope-aware edits from `by_identity` +
   exact declaration name spans; uses parser `name_span`/`member_span`/`type_span`, expands
-  method overrides in derived classes, filters duplicate-class modules, refuses
-  keywords/primitives/builtins/dependency-root symbols and collisions in the target scope
-  (local, class hierarchy/derived, global); edits sorted backwards per file. Works on
-  declarations/usages in the active profile's AST (inactive `#ifdef` declarations require
-  switching profile; navigation uses `DocumentData.alternate` via `nav_doc_variants` with
-  innermost-declaration rank (`coverage_rank`), rename stays active-only).
+  method overrides in derived classes, edits across the declaration module's closure +
+  dependent modules (base `OneShotDevaliada` ↔ dependent `tR_Custom`; unrelated sibling
+  modules excluded via query scope), refuses keywords/primitives/builtins/dependency-root
+  symbols and collisions in the target scope; edits sorted backwards per file. Works on
+  the active profile's AST (navigation uses `DocumentData.alternate` via `nav_doc_variants`
+  with innermost-declaration rank (`coverage_rank`), rename stays active-only).
+- **Input scope**: hover/goto/type-definition/completion/signature-help/inlay-hints resolve
+  only declarations visible in the document's `input_scope_for_path` + active profile (or
+  alt profile for `DocumentData.alternate`); env cache keyed by `(module, profile)`;
+  duplicate plain classes produce ERROR on all visible declarations in the active profile
+  using the module's query scope (closure ∪ dependents): project/project both (including one-way
+  `A requires B`), project/dependency project only, dependency suppressed; `modded` and
+  `#ifdef`-exclusive branches excluded; uncompiled files skipped. Env cache stores base envs
+  (once per profile) + overlay LRU `ENV_CACHE_LIMIT=16` keyed `(module, profile)`; open-document
+  reanalysis is sorted by module and debounced reindex aborts stale generation.
 - **Signature Help** - Basic parameter hints for functions and methods
 - **Document Symbols** - Hierarchical outline view of classes, methods, enums, and fields
 - **Folding Ranges** - Support for collapsing/expanding classes
@@ -465,11 +516,17 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Inlay Hints** - Parameter names/modifiers at call sites and inferred types for `auto`
   locals (`document_inlay_hints`, range-filtered)
 - **CLI (`tools/lsp_query.py`)** - headless LSP client: diagnostics/navigation/symbols/rename/
-  code actions; `--json` (single JSON object), `--batch-jsonl` (JSONL requests in one LSP
-  session, per-request `profile`/`enclosing`), `--files`/`--count` aggregation,
+  code actions; `--json` (single JSON object, includes `hint`/`warning`), `--batch-jsonl`
+  (JSONL requests in one LSP session, per-request `profile`/`enclosing`/`scope`/`class`/
+  `container`/`module`/`exact`/`kind`), `--files`/`--count` aggregation,
   `--enclosing` (`[Class.Method]` context for references/implementation), declaration-signature
   hint + `--follow-declaration`, `references` prints a `resolved:` hover summary; call hierarchy
-  commands `incoming-calls`/`outgoing-calls`.
+  commands `incoming-calls`/`outgoing-calls`. `symbols` flags: `--scope {all,root,deps}`,
+  `--class` (hierarchy), `--container` (exact container), `--module`, `--exact`,
+  `--kind {class,enum,function,method,field,variable,enumvariant}`, `--limit` (0=200,
+  max 1000). Any extended flag or dotted `Class.Method` query uses custom command
+  `enforceScriptLsp.workspaceSymbols`; bare query uses standard `workspace/symbol`; fallback
+  to standard query with client-side filtering emits `warning` when the command is unsupported.
 - **Code Actions** - Quick Fix `Add missing ';'` for parser `Missing ';'` warnings
   (`missing_semicolon_edit`; inserts `;` before trailing whitespace/comment)
 

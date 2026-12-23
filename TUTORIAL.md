@@ -247,7 +247,7 @@ Useful flags:
 | `--diagnose-dependency-roots` | Publish diagnostics for dependency-root files too (off by default). |
 | `--verbose` | Print resolved root/settings/profiles, server binary fingerprint/pid/log dir, initialize options and timings. |
 | `--json` | Print one JSON object (`{"cmd","ok","result",...}`) instead of human text; hints/errors stay off stdout. |
-| `--batch-jsonl` | Read one JSON request per line from stdin and write one JSON response per line from a single LSP session. `cmd` can be any CLI command, including `incoming-calls`/`outgoing-calls`. Allowed fields: `id`, `cmd`, `file` (relative to `--root` or absolute), `line`, `col`, `query`, `limit`, `new_name`, `apply`, `profile`, `enclosing`, `files`, `count`, `follow_declaration`; unknown/mistyped fields return `ok:false` for that line without stopping the batch. |
+| `--batch-jsonl` | Read one JSON request per line from stdin and write one JSON response per line from a single LSP session. `cmd` can be any CLI command, including `incoming-calls`/`outgoing-calls`. Allowed fields: `id`, `cmd`, `file` (relative to `--root` or absolute), `line`, `col`, `query`, `limit`, `scope`, `class`, `container`, `module`, `exact`, `kind`, `new_name`, `apply`, `profile`, `enclosing`, `files`, `count`, `follow_declaration`; unknown/mistyped fields return `ok:false` for that line without stopping the batch. |
 | `--follow-declaration` | For `hover`/`references`/`implementation`/`goto`/`type-definition`/`incoming-calls`/`outgoing-calls`: if the position falls inside a declaration signature (return type/modifiers), follow it to the symbol name automatically. |
 | `--files`, `--count` | For `references`/`implementation`: group locations per file (`N  path`) or print only the total count. With `--json`/batch they add `"files": [{"path","count"}]` + `"count"` (or only `"count"`); `--enclosing` is skipped in these modes. |
 | `--enclosing` | For `references`/`implementation`: append the nearest enclosing symbol, e.g. `path/File.c:12:9  [Class.Method]` (`[Class]` for class-level code, `[Function]` for top-level functions). Also available as a per-request `"enclosing": true` field in batch mode and as an `"enclosing"` array in JSON output. |
@@ -256,7 +256,25 @@ Notes on output:
 
 - `document-symbols` and `symbols` print the **name** position (`selectionRange` for document
   symbols, name span for workspace symbols), so `file:line:col` from their output can be passed
-  directly to `hover`/`references`/`implementation`. Positions on a declaration signature
+  directly to `hover`/`references`/`implementation`.
+- `symbols` flags: `--scope {all,root,deps}`, `--class NAME` (hierarchy-aware: class +
+  ancestors including `Class`, `origin|parent × inherit|modded`), `--container NAME` (exact
+  `containerName`, no hierarchy; mutually exclusive with `--class`), `--module NAME`
+  (`OneShotDevaliada`, `tR_Custom`, dependency config dir/addon), `--exact`, `--kind
+  {class,enum,function,method,field,variable,enumvariant}`, `--limit N` (0 = 200, max 1000).
+  A dotted `Class.Method` query works without `--class`. Any extended flag or dotted query
+  uses `enforceScriptLsp.workspaceSymbols` and prints `[relation:declaration]
+  [origin:module]`; bare `symbols <query>` uses standard `workspace/symbol`. Extended
+  output examples:
+  ```bash
+  python3 tools/lsp_query.py --root ... symbols OSD_ObjectiveDispatch.Check
+  # method Check (OSD_ObjectiveDispatch) [origin:inherit] [project:OneShotDevaliada] ...
+  python3 tools/lsp_query.py --root ... symbols PlayerBase.Cast
+  # method Cast (Class) [parent:inherit] [dep:scripts] .../1_core/proto/enscript.c:94:15
+  python3 tools/lsp_query.py --root ... symbols Check --exact --scope root
+  python3 tools/lsp_query.py --root ... symbols Cancel --class OSD_QuestInstance --module OneShotDevaliada --exact
+  python3 tools/lsp_query.py --root ... symbols Class.Check   # empty + hint with --container/--scope/implementation
+  ``` Positions on a declaration signature
   (return type, `static`, field type) get a hint in `lsp_query hint:` form; use
   `--follow-declaration` to jump to the name automatically.
 - `incoming-calls` / `outgoing-calls` (aliases `incoming` / `outgoing`) run the LSP call
@@ -766,7 +784,7 @@ The fixtures show every feature without needing a DayZ installation.
 | All diagnostics disappear after adding a root | `dependencyRoots` contains the workspace root (or a parent of it), so every file is treated as a dependency file and its diagnostics are suppressed unless `diagnoseDependencyRoots` is enabled | Do not put the workspace root into `dependencyRoots`; point it only at external script roots (DayZ/Expansion). If you intentionally diagnose dependency files, pass `diagnoseDependencyRoots: true` / `--diagnose-dependency-roots`. |
 | `Unknown type` warnings on real engine classes | `dependencyRoots` configured but incomplete (missing a required root), or the class lives in a module not indexed | Add the missing root; if you deliberately work without full dependencies, set `"enforceScriptLsp.unknownTypeSeverity": "off"` (or `"error"` to make it strict). |
 | `.layout` warnings: `Unknown style 'X'`, `scriptclass class 'X' not found`, `Layout file '...' not found`, `Widget 'X' not found` | Styles/classes/layouts are resolved from the workspace and dependency roots: `.styles` under the root (or sibling `gui/looknfeel` of a dependency root), classes from the symbol index, layout paths via `config.cpp` prefixes / suffix matching | Verify the `.styles` file is inside the workspace/dependency root (`<Style Name="...">`), the `scriptclass` class exists in a compiled `.c` file (for the fixture `TutorialHudHandler` in `TutorialMod.c`), and the layout path matches the file under `gui/layouts` (fixture reference: `tutorial_mod/gui/layouts/TutorialHud.layout`). Unresolved `layout` templates make widget presence unknown rather than reporting a false missing widget. |
-| `Undefined member` / wrong `Incompatible` errors in a monorepo with several mods | Duplicate plain class names across modules; the index picked another module's class | Add `requiredAddons[]` in `config.cpp` so dependency modules are preferred, and reload; the index picks same module → required-addons dependency → deterministic URI. Clearing the cache (`--no-cache` / remove `$XDG_CACHE_HOME/enforce-script-lsp`) helps after big dependency changes. |
+| `Undefined member` / wrong `Incompatible` errors in a monorepo with several mods | Duplicate plain class names across modules; the index picked another module's class | Add `requiredAddons[]` in `config.cpp` so dependency modules are in the file's visibility scope and reload; visible-scope duplicates are now reported as ERROR on both declarations, so remove/rename the conflicting plain class. Clearing the cache (`--no-cache` / remove `$XDG_CACHE_HOME/enforce-script-lsp`) helps after big dependency changes. |
 | Changed `settings.json`, but the server still uses old values | Settings are read on activation; keys must use the `enforceScriptLsp.*` prefix (VS Code/Cursor) or be passed as `initializationOptions` in other clients | Reload the window / restart the LSP client (`:LspRestart`, restart Sublime LSP server, reopen editor). Confirm with `lsp_query.py --verbose` that the same values are sent. |
 | A newly built binary is not used by the editor | The old server process still runs from the old inode after `cp`/`mv` | Kill the running `enforce-script-lsp --stdio` process; the client relaunches it lazily. Check `ls -li /proc/<PID>/exe` — `(deleted)` means the process is stale. Compare the `sha256` printed by `lsp_query.py --verbose` with `sha256sum` of the binary. |
 | `lsp_query.py` fails to start or prints `lsp_query: ...` errors | Default binary path is `/opt/enf-lsp/enforce-script-lsp`; the custom build is at `target/release/...` | `export ENF_LSP_BIN="$PWD/target/release/enforce-script-lsp"`; use `--verbose` to see the binary fingerprint and log directory. |

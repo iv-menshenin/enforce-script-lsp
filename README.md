@@ -128,9 +128,15 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
 - **Go to Type Definition** — class/enum of a variable/field/parameter/expression type
   (`array<Foo>` prefers `Foo`).
 - **Workspace Symbols** — case-insensitive search over project + dependency symbols with
-  prefix/substring/exact ranking, capped at 200.
+  `(match quality, project-first, name, URI, position)` ranking, capped at 200 after
+  filtering/ranking; supports `Class.Method` member lookup over the class + its ancestors
+  (including implicit `Class`, `origin|parent × inherit|modded`, no descendants), exact
+  `--container` filtering and `--module`/`--scope` filters via the
+  `enforceScriptLsp.workspaceSymbols` command (standard `workspace/symbol` stays plain
+  `SymbolInformation[]`).
 - **Rename** (`prepareRename` + `rename`) — identity-based, exact parser spans, method override
-  expansion, duplicate-class module filtering, refusal for keywords/primitives/builtins and
+  expansion, visibility-scope filtering (declaration module's closure plus dependent modules;
+  unrelated sibling modules excluded), refusal for keywords/primitives/builtins and
   dependency-root symbols, target-scope collision checks (local, class hierarchy/derived,
   global); preserves CRLF.
 - **Signature Help** — function/method parameter hints.
@@ -158,8 +164,29 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
 - **Defines-aware `#ifdef`** — project `config.cpp` defines, dependency-root config defines
   (including nested `*/Scripts/config.cpp`), preload `#define`s (`*_Defines.c`/`*Preload*`)
   and `defaultDefines`.
+- **Module visibility scope** — each file's input context is its module (nearest
+  `config.cpp` upward) plus the transitive `requiredAddons[]` closure plus all
+  `dependencyRoots`; `references`/`implementation`/call hierarchy/rename use the declaration
+  module's closure plus dependent modules (so `tR_Custom` overrides/usages remain visible) +
+  `dependencyRoots`. Files outside any `config.cpp` fall back to the full scope; workspace
+  symbol search without a file uses all project modules + `dependencyRoots`. Per-profile
+  visibility masks keep inactive `#ifdef` branches out of parents/members/resolution.
+- **Duplicate plain class diagnostics** — ERROR on both declarations when two visible plain
+  classes (active profile, visible scope) share a name; `modded class` and mutually exclusive
+  `#ifdef` branches are not duplicates; project+dependency reports on the project file;
+  dependency files stay suppressed; uncompiled files are not flagged. Duplicate checks use the
+  module's query scope (closure + dependent modules) so a one-way dependency (`A requires B`)
+  flags both A and B, while unrelated sibling modules stay invisible.
+- **Layered cross-file environment** — a shared dependency-root base environment per profile
+  (`Arc`) plus a small per-scope project overlay (only visible non-dependency occurrences)
+  with class-shadowing masks; semantic accessors combine base/overlay. This keeps the
+  per-module input scope and active-profile filtering without rebuilding the huge dependency
+  env for every module (env cache LRU 16 overlays, base cached once per profile). References/
+  rename/call hierarchy resolve usages in the query scope+profile (not from a global
+  `by_identity` snapshot), so `#ifdef`-specific parents and duplicate-class modules keep their
+  own identities.
 - **Client/server define profiles** — diagnostics follow the active profile; the index is
-  built leniently over both profiles, and open `.c` files with `#if` directives are also
+  built leniently over both profiles (with client/server profile masks), and open `.c` files with `#if` directives are also
   parsed/analyzed with the other profile's defines (`DocumentData.alternate`, diagnostics
   discarded) when the file mentions defines from the client/server symmetric difference.
   Hover, goto, references, completion, implementation/type-definition and signature help
@@ -171,15 +198,17 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
   rebuild and re-analysis of open documents; unsaved `config.cpp` text is used.
 - **Cross-file symbol index** — compiled `.c` files plus dependency roots; signatures are
   extracted from the parser AST and written to a persistent dependency snapshot cache
-  (`src/cache.rs`, format v5, checksum/fingerprint validation, atomic writes, eviction; project
-  files parsed fresh). On a cache miss dependency files are serialized into the snapshot
+  (`src/cache.rs`, format v7 with profile masks, checksum/fingerprint validation, atomic
+  writes, eviction; project files parsed fresh). On a cache miss dependency files are serialized into the snapshot
   incrementally while merging, without holding a second cloned copy of the dependency data.
 - **Workspace layout/styles index** — collects `.layout` files (with widget names/positions
   and template references) and `.styles` declarations (names + source locations) from the
   workspace and dependency roots, including the `gui`/`gui/looknfeel` siblings of script roots;
   maps `config.cpp` `files[]` prefixes to directories for runtime layout paths.
-- **`dependencyRoots`** — indexes extra source roots (engine scripts and dependencies) and
-  resolves duplicate classes by same module → `requiredAddons[]` dependency → deterministic URI.
+- **`dependencyRoots`** — indexes extra source roots (engine scripts and dependencies);
+  always visible in every scope; classes outside the file's scope are ignored rather than
+  picked as duplicates (in-scope duplicates are diagnostics; fallback for synthetic indexes:
+  same module → `requiredAddons[]` dependency → deterministic URI).
 - **`workspaceFolders` fallback** — first workspace folder is used when `rootUri` is absent.
 - **`lenientMemberScope`** — opt-in looser scoping for diagnostics/navigation.
 - **Engine constants** — built-in list of engine constants/enums available without script
@@ -200,7 +229,10 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
 - **Multi-root workspaces**: only the first `workspaceFolders` entry is used.
 - **Rename** works on the active profile's AST (inactive `#ifdef` declarations require
   switching profile; navigation/hover/goto/references/completion do fall back to the
-  alternate profile AST) and refuses dependency-root symbols.
+  alternate profile AST), uses the declaration module's scope + dependent modules and
+  refuses dependency-root symbols. `workspace/symbol` with `Class.Method`/`--class` searches
+  ancestors only (no descendants; use `implementation` for override families); arbitrary
+  define sets beyond client/server are not modeled hierarchically.
 - **Persistent dependency cache** stores one snapshot per dependency state; a fingerprint
   change rebuilds the whole dependency snapshot (no per-file incremental cache).
 - **Call hierarchy**: covers methods/functions resolved through the symbol index; member calls on
@@ -279,7 +311,8 @@ Additional CLI modes for scripted investigations:
 - `--json` — one JSON object (`cmd`/`ok`/`result`, plus optional `resolved`/`hint`/
   `enclosing`) instead of human text;
 - `--batch-jsonl` — JSONL requests from stdin executed in one LSP session with one JSON
-  response per line (`profile`/`enclosing` can be set per request);
+  response per line (`profile`/`enclosing`/`scope`/`class`/`container`/`module`/`exact`/`kind`
+  can be set per request);
 - `--files` / `--count` — group `references`/`implementation` locations per file or print
   only the total; `--enclosing` — append `[Class.Method]` enclosing context to each
   location (`references`/`implementation`);
@@ -287,6 +320,13 @@ Additional CLI modes for scripted investigations:
   name; `references` prints a `resolved:` summary of the symbol at the query position.
 - `incoming-calls` / `outgoing-calls` — call hierarchy for a method/function (standard LSP
   `prepareCallHierarchy`/`incomingCalls`/`outgoingCalls`; works for `super`/`modded` chains).
+- `symbols` options: `--scope {all,root,deps}`, `--class NAME` (hierarchy-aware), `--container
+  NAME` (exact `containerName`), `--module NAME`, `--exact`, `--kind
+  {class,enum,function,method,field,variable,enumvariant}`, `--limit N` (0 = 200, max 1000).
+  Any extended flag or a dotted `Class.Method` query uses the custom command and prints
+  `[relation:declaration] [origin:module]` labels; bare `symbols <query>` uses standard
+  `workspace/symbol`. If the server lacks the custom command, the CLI falls back and warns
+  that the 200-symbol cap may already have cut results.
 - `document-symbols`/`symbols` print name positions, so their `file:line:col` output can be
   passed directly to `hover`/`references`/`implementation`.
 

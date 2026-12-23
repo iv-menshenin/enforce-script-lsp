@@ -34,7 +34,7 @@ exhaustive module-by-module reference (data structures, every check, every optio
 | `src/perf_log.rs` | JSONL performance logging (phase timings, cache/env events, requests, RSS, `memory.trim` via `malloc_trim`). |
 | `src/lsp.rs` | `tower-lsp` backend: `initialize`/`initialized`, document sync, diagnostics publishing, all LSP feature handlers, debounced `config.cpp`/`.styles` rebuilds, profile switching command, env cache, memory trimming. |
 | `src/utils/` | `Position`/`Span`, error/diagnostic helpers. |
-| `tools/lsp_query.py` | Headless CLI LSP client for diagnostics/navigation/symbols/rename/code actions and call hierarchy (`incoming-calls`/`outgoing-calls`); supports `--json`, `--batch-jsonl` (one session), `--files`/`--count`, `--enclosing`, declaration-signature hints and `resolved:` summaries (used for E2E checks and quick config verification). |
+| `tools/lsp_query.py` | Headless CLI LSP client for diagnostics/navigation/symbols/rename/code actions and call hierarchy (`incoming-calls`/`outgoing-calls`); supports `--json`, `--batch-jsonl` (one session), `--files`/`--count`, `--enclosing`, declaration-signature hints and `resolved:` summaries; `symbols` filters (`--scope`, `--class`, `--container`, `--module`, `--exact`, `--kind`, `--limit`) via the `enforceScriptLsp.workspaceSymbols` command with standard-request fallback + `warning` (used for E2E checks and quick config verification). |
 | `tools/perf_report.py` | Aggregates perf JSONL logs (startup phases, cache hit/miss, env/request timings). |
 | `editor/vscode/` | Local VS Code/Cursor extension (language definition, TextMate grammar, settings → `initializationOptions`, `Set Defines Profile` command). |
 
@@ -61,12 +61,22 @@ request (hover/goto/references/completion/rename/…)
 ## Key invariants and design decisions
 
 - **Profiles (`client`/`server`)**: diagnostics and rename use the active profile's defines;
-  the symbol index is a lenient union of both profiles (deduplicated by URI/span), and open
-  documents keep the other profile's AST in `DocumentData.alternate`. Navigation handlers
-  (`hover`/`goto`/`references`/`completion`/implementation/type-definition/signature-help)
-  pick `nav_doc_variants` by innermost-declaration coverage rank (`coverage_rank`);
-  `documentSymbol`/folding/semantic tokens/inlay hints merge both ASTs with deduplication. Runtime profile switch:
-  `workspace/executeCommand` `enforceScriptLsp.setDefinesProfile`.
+  the symbol index is a lenient union of both profiles with per-occurrence client/server
+  masks (cache v7, including templates/aliases) and per-profile `class_parents`, and open
+  documents keep the other profile's AST in `DocumentData.alternate`. Navigation handlers pick `nav_doc_variants` by
+  innermost-declaration coverage rank and use the active (or alternate) profile mask;
+  `documentSymbol`/folding/semantic tokens/inlay hints merge both ASTs with deduplication.
+  Runtime profile switch: `workspace/executeCommand` `enforceScriptLsp.setDefinesProfile`.
+- **Visibility scope**: module = nearest `config.cpp` upward. Input scope (diagnostics,
+  type/member resolution, hover/goto/completion) = module + transitive `requiredAddons` +
+  `dependencyRoots`; reverse/query scope for `references`/`implementation`/call hierarchy/
+  rename = declaration module's closure + dependent modules + `dependencyRoots`; no-file
+  `workspace/symbol` = all project modules + `dependencyRoots`. Files outside any
+  `config.cpp` fall back to the full scope. `GlobalEnvironment` is built per
+  `(module, profile)` (env cache key) from visible/profile-filtered occurrences and parents;
+  duplicate plain classes in the visible active profile are ERROR on all declarations
+  (project/project both; project/dependency project only; dependency suppressed; `modded` and
+  inactive `#ifdef` branches excluded; uncompiled files skipped).
 - **Conservative type checking**: unknown/unindexed types, non-instantiated template
   parameters and overloaded callables are skipped. Operator/type/context rules for
   primitives are calibrated against the DayZServer 1.30 compiler and documented in
@@ -78,16 +88,35 @@ request (hover/goto/references/completion/rename/…)
   Their diagnostics are suppressed unless `diagnoseDependencyRoots` is enabled.
   Dependency `config.cpp` files contribute `defines[]` (applied globally); dependency
   snapshot cache holds only dependency `FileIndexData`.
-- **Cross-file environment**: `GlobalEnvironment` builds from the index; immutable `Arc`
-  cached per index generation (`ENV_CACHE_LIMIT = 2`, key normalized to `None` unless
-  duplicate plain classes need a module key); cleared before workspace rebuild and when
-  the last document closes.
+- **Cross-file environment (layered)**: `GlobalEnvironment` has an overlay layer (existing pub
+  maps) plus `base: Option<Arc<GlobalEnvironment>>` (shared dependency-root env per profile)
+  and `masked_classes`/`excluded_all_members` for project-shadowed classes; semantic uses
+  accessor methods combining layers. `environment_for_scope` builds only a small project
+  overlay from `project_occurrences_by_name`; env cache stores base envs once per profile +
+  overlay LRU `ENV_CACHE_LIMIT = 16` keyed `(module_key, profile)`; cleared before workspace
+  rebuild/profile switch/last-doc close. Scoped occurrences for references/rename/call
+  hierarchy are resolved on demand in query scope+profile (`by_usage` + reusable `ScopeView`;
+  `*_with_view` API, one pass per identity), not from the global `by_identity` snapshot
+  (legacy/test only; `ensure_identities`/`resolve_identities` are not called in LSP/build).
+  Masked classes preserve allowed dependency `modded` members; dep-vs-dep duplicate plain
+  classes in the shared base are chosen deterministically by URI (no preferred-module tier in
+  base; no active-profile dependency duplicates exist in current repos). Reanalysis of open
+  documents is sorted by module; stale debounced reindex runs abort early.
 - **Memory**: `perf_log::trim_memory` calls glibc `malloc_trim(0)` and logs before/after
   RSS after startup build, workspace rebuilds, env-changed reindex and last-doc close;
   dependency snapshot cache is serialized incrementally on a miss (no cloned copy of all
   dependency data).
-- **Duplicate classes**: determinism by choosing the declaration from the same module,
-  then `requiredAddons[]` dependencies, then a deterministic URI.
+- **Duplicate classes**: in-scope duplicates are diagnosed as ERROR (see above) using the
+  module's query scope (closure ∪ dependents), so one-way `A requires B` flags both; env
+  selection among visible duplicates prefers the same module, then `requiredAddons[]`
+  dependencies, then a deterministic URI. Hierarchy classification uses member span inside the
+  `modded` class declaration (plain+modded in one file works); dotted queries that do not
+  resolve to a class (e.g. `Enum.Variant`) fall back to global name search. Class-qualified member lookup (`Class.Method`/`--class`) walks
+  the class and all ancestors (including implicit `Class`, `origin|parent × inherit|modded`,
+  `Class` standalone with no descendants) and uses per-module scopes for duplicate class names
+  without a file. `workspace/symbol` returns plain `SymbolInformation[]`; the extended
+  `enforceScriptLsp.workspaceSymbols` command adds `origin`/`module`/`relation`/`declaration`
+  and `hint`.
 - **Call hierarchy**: `prepareCallHierarchy` resolves the callable identity at the position
   (same identity resolution as references), `incomingCalls` aggregates usages across the
   override family (`call_hierarchy_family_identities`: base + derived overrides) and groups them
@@ -102,8 +131,10 @@ request (hover/goto/references/completion/rename/…)
   plus `selectionRange` pointing at the name (`name_span`); `workspace/symbol` uses the
   indexed declaration name spans (`name_span_for_symbol`, fallback to the full span for
   dependency roots). References resolve `super.Member` in `modded class X` to the origin
-  class `X` (`extends`-case to the parent), and include cross-module `modded`-chain
-  declarations for references while rename keeps the strict same-module filter.
+  class `X` (`extends`-case to the parent), filter occurrences by the declaration module's
+  query scope (closure + dependent modules + dependency roots) and profile, and include
+  cross-module `modded`-chain declarations; rename uses the same query scope (dependent
+  modules included, unrelated siblings excluded).
 - **Layout integration**: `.layout` files are validated with known widget classes,
   attributes, styles, `scriptclass`/`ScriptParamsClass` (reference fields), and `layout`
   templates; `CreateWidgets`/`FindAnyWidget` in `.c` are checked against the layout index
