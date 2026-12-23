@@ -13,7 +13,7 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 use crate::lexer::Lexer;
 use crate::index::{
     has_preprocessor_directives, identity_for_callable, mentions_any_define, IndexedSymbol,
-    IndexedUsage, SymbolIndex, UsageRole,
+    IndexedUsage, SymbolIndex, UsageRole, PROFILE_BOTH, PROFILE_CLIENT, PROFILE_SERVER,
 };
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms, trim_memory};
@@ -905,23 +905,55 @@ impl Backend {
             .unwrap_or_default()
     }
 
+    /// Active defines sets across all profiles for a document path, paired
+    /// with their profile visibility mask. `workspaces` is ordered
+    /// `[client, server]` when the profiles differ; identical define sets are
+    /// merged (OR-ing masks, yielding `PROFILE_BOTH` when both profiles share
+    /// the same defines for this file).
+    fn defines_sets_with_profiles_for_path(
+        path: &std::path::Path,
+        workspaces: &[Workspace],
+    ) -> Vec<(HashSet<String>, u8)> {
+        let multiple_profiles = workspaces.len() > 1;
+        let mut sets: Vec<(HashSet<String>, u8)> = Vec::new();
+        for (idx, ws) in workspaces.iter().enumerate() {
+            let profile_mask = if !multiple_profiles {
+                PROFILE_BOTH
+            } else if idx == 0 {
+                PROFILE_CLIENT
+            } else {
+                PROFILE_SERVER
+            };
+            let defines = ws.defines_for(path);
+            if let Some(pos) = sets.iter().position(|entry| entry.0 == defines) {
+                sets[pos].1 |= profile_mask;
+            } else {
+                sets.push((defines, profile_mask));
+            }
+        }
+        sets
+    }
+
+    fn defines_sets_with_profiles_for_uri(
+        uri: &str,
+        workspaces: &Arc<RwLock<Vec<Workspace>>>,
+    ) -> Vec<(HashSet<String>, u8)> {
+        let Some(path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else {
+            return Vec::new();
+        };
+        let guard = workspaces.read().unwrap();
+        Self::defines_sets_with_profiles_for_path(&path, &guard)
+    }
+
     /// Active defines sets across all profiles for a document uri (deduplicated).
     fn defines_sets_for_uri(
         uri: &str,
         workspaces: &Arc<RwLock<Vec<Workspace>>>,
     ) -> Vec<HashSet<String>> {
-        let Some(path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else {
-            return Vec::new();
-        };
-        let guard = workspaces.read().unwrap();
-        let mut sets: Vec<HashSet<String>> = Vec::new();
-        for ws in guard.iter() {
-            let defines = ws.defines_for(&path);
-            if !sets.contains(&defines) {
-                sets.push(defines);
-            }
-        }
-        sets
+        Self::defines_sets_with_profiles_for_uri(uri, workspaces)
+            .into_iter()
+            .map(|(defines, _)| defines)
+            .collect()
     }
 
     /// Determine the owning module (`config.cpp` path) for a document uri.
@@ -980,7 +1012,8 @@ impl Backend {
                 dirty.clear();
                 for (uri, text) in &changed {
                     let td = Instant::now();
-                    let defines_sets = Backend::defines_sets_for_uri(uri, &all_workspaces);
+                    let defines_sets =
+                        Backend::defines_sets_with_profiles_for_uri(uri, &all_workspaces);
                     let module = Backend::module_for_uri(uri, &workspace);
                     defines_ms += ms(td);
                     let old_sig = index.file_env_signature(uri);
@@ -988,7 +1021,7 @@ impl Backend {
                     // Dirty files come from didOpen/didChange: collect
                     // usages while they are open (even dependency files),
                     // and parse both client/server branches leniently.
-                    index.index_text_multi(uri, text, &defines_sets, true, module);
+                    index.index_text_multi_profiles(uri, text, &defines_sets, true, module);
                     let new_sig = index.file_env_signature(uri);
                     if old_sig != new_sig {
                         env_changed = true;
@@ -4368,6 +4401,7 @@ fn resolve_rename_target(
         object_name,
         enclosing_class,
         enclosing_method_line,
+        profiles: PROFILE_BOTH,
     };
     let identity = index.resolve_usage_identity(&usage, &local_types)?;
     Some((identity, symbol_name, range))
@@ -4409,6 +4443,7 @@ fn usage_identity_at_position(
         object_name,
         enclosing_class,
         enclosing_method_line,
+        profiles: PROFILE_BOTH,
     };
     index.resolve_usage_identity(&usage, &local_types)
 }
@@ -5341,16 +5376,11 @@ impl LanguageServer for Backend {
             }
             let Ok(url) = Url::parse(uri) else { continue };
             let Ok(path) = url.to_file_path() else { continue };
-            let mut defines_sets: Vec<HashSet<String>> = Vec::new();
-            for ws in &built_workspaces {
-                let defines = ws.defines_for(&path);
-                if !defines_sets.contains(&defines) {
-                    defines_sets.push(defines);
-                }
-            }
+            let defines_sets =
+                Backend::defines_sets_with_profiles_for_path(&path, &built_workspaces);
             let module = active_workspace.module_key_for(&path);
             index.remove_file(uri);
-            index.index_text_multi(uri, text, &defines_sets, true, module);
+            index.index_text_multi_profiles(uri, text, &defines_sets, true, module);
             pending_applied += 1;
         }
         let n = index.by_name.len();
@@ -5493,14 +5523,7 @@ impl LanguageServer for Backend {
         };
         let defines_sets = {
             let guard = self.all_workspaces.read().unwrap();
-            let mut sets: Vec<HashSet<String>> = Vec::new();
-            for ws in guard.iter() {
-                let defines = ws.defines_for(&path);
-                if !sets.contains(&defines) {
-                    sets.push(defines);
-                }
-            }
-            sets
+            Backend::defines_sets_with_profiles_for_path(&path, &guard)
         };
         let changed = {
             let mut guard = self.symbol_index.write().unwrap();
@@ -5509,7 +5532,7 @@ impl LanguageServer for Backend {
             index.remove_file(&uri);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    index.index_text_multi(
+                    index.index_text_multi_profiles(
                         &uri,
                         &text,
                         &defines_sets,
@@ -6880,6 +6903,7 @@ mod tests {
                     signature: None,
                     parameters: Vec::new(),
                 },
+                profiles: PROFILE_BOTH,
             }],
         );
 
@@ -7063,6 +7087,36 @@ class Test {
         assert!(server.contains(&"COMMON".to_string()));
         let client = launch.effective_defaults_for("client");
         assert!(!client.contains(&"SERVER".to_string()));
+    }
+
+    #[test]
+    fn test_defines_sets_with_profiles_assigns_client_server_masks() {
+        let path = std::path::Path::new("/tmp/project/4_World/foo.c");
+        let mut client_ws = Workspace::default();
+        client_ws.default_defines = ["CLIENT_DEFINE".to_string()].into_iter().collect();
+        let mut server_ws = Workspace::default();
+        server_ws.default_defines = ["SERVER".to_string()].into_iter().collect();
+
+        let one = Backend::defines_sets_with_profiles_for_path(path, &[client_ws.clone()]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].1, PROFILE_BOTH);
+
+        let two = Backend::defines_sets_with_profiles_for_path(
+            path,
+            &[client_ws.clone(), server_ws],
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].1, PROFILE_CLIENT);
+        assert!(two[0].0.contains("CLIENT_DEFINE"));
+        assert_eq!(two[1].1, PROFILE_SERVER);
+        assert!(two[1].0.contains("SERVER"));
+
+        let same = Backend::defines_sets_with_profiles_for_path(
+            path,
+            &[client_ws.clone(), client_ws],
+        );
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].1, PROFILE_BOTH);
     }
 
     #[test]
@@ -7716,6 +7770,7 @@ class Test {
             vec![IndexedSymbol {
                 uri: "file:///dep.c".to_string(),
                 symbol,
+                profiles: PROFILE_BOTH,
             }],
         );
 

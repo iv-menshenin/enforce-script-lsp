@@ -16,14 +16,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::index::{ClassParentOp, FileIndexData, IndexedUsage, UsageRole};
+use crate::index::{ClassParentOp, FileIndexData, IndexedUsage, UsageRole, PROFILE_BOTH};
 use crate::parser::{Parameter, Position, Span, TypeRef};
 use crate::perf_log::{event, ms, rss_mb};
 use crate::semantic::{Symbol, SymbolKind};
 use crate::workspace::Workspace;
 
 const MAGIC: &[u8; 8] = b"ENFDC001";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 6;
+
+fn valid_profile_mask(mask: u8) -> bool {
+    mask != 0 && (mask & !PROFILE_BOTH) == 0
+}
 const MAX_CACHE_ENTRIES: usize = 5;
 
 // ---------------------------------------------------------------------------
@@ -287,7 +291,19 @@ impl Writer {
             self.parameter(p);
         }
     }
-    fn usage(&mut self, u: &IndexedUsage) {
+    fn masks(&mut self, masks: &[u8], expected: usize) {
+        self.usize(expected);
+        for i in 0..expected {
+            let mask = masks.get(i).copied().unwrap_or(PROFILE_BOTH);
+            let mask = if valid_profile_mask(mask) {
+                mask
+            } else {
+                PROFILE_BOTH
+            };
+            self.u8(mask);
+        }
+    }
+    fn usage(&mut self, u: &IndexedUsage, profiles: u8) {
         self.str(&u.name);
         self.str(&u.uri);
         self.span(&u.span);
@@ -301,6 +317,11 @@ impl Writer {
             None => self.u8(0),
         }
         self.opt_str(&u.object_name);
+        self.u8(if valid_profile_mask(profiles) {
+            profiles
+        } else {
+            PROFILE_BOTH
+        });
     }
     fn file_data(&mut self, d: &FileIndexData) {
         self.str(&d.uri);
@@ -309,6 +330,7 @@ impl Writer {
         for s in &d.symbols {
             self.symbol(s);
         }
+        self.masks(&d.symbol_profiles, d.symbols.len());
         self.usize(d.class_parent_ops.len());
         for op in &d.class_parent_ops {
             match op {
@@ -329,11 +351,13 @@ impl Writer {
                 }
             }
         }
+        self.masks(&d.class_parent_profiles, d.class_parent_ops.len());
         self.usize(d.class_decl_parents.len());
         for (name, extends) in &d.class_decl_parents {
             self.str(name);
             self.opt_str(extends);
         }
+        self.masks(&d.class_decl_parent_masks, d.class_decl_parents.len());
         self.usize(d.class_template_params.len());
         for (name, params) in &d.class_template_params {
             self.str(name);
@@ -353,9 +377,15 @@ impl Writer {
             self.str(v);
         }
         self.usize(d.usages.len());
-        for u in &d.usages {
-            self.usage(u);
+        for (i, u) in d.usages.iter().enumerate() {
+            let mask = d
+                .usage_profiles
+                .get(i)
+                .copied()
+                .unwrap_or(u.profiles);
+            self.usage(u, mask);
         }
+        self.masks(&d.usage_profiles, d.usages.len());
         self.usize(d.symbol_name_spans.len());
         for (name, start, end, name_span) in &d.symbol_name_spans {
             self.str(name);
@@ -437,6 +467,21 @@ impl<'a> Reader<'a> {
             1 => Some(Some(self.string()?)),
             _ => None,
         }
+    }
+    fn masks(&mut self, expected: usize) -> Option<Vec<u8>> {
+        let n = self.usize()?;
+        if n != expected {
+            return None;
+        }
+        let mut masks = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let mask = self.u8()?;
+            if !valid_profile_mask(mask) {
+                return None;
+            }
+            masks.push(mask);
+        }
+        Some(masks)
     }
     fn span(&mut self) -> Option<Span> {
         let start = Position::new(self.usize()?, self.usize()?, self.usize()?);
@@ -540,6 +585,10 @@ impl<'a> Reader<'a> {
             _ => return None,
         };
         let object_name = self.opt_str()?;
+        let profiles = self.u8()?;
+        if !valid_profile_mask(profiles) {
+            return None;
+        }
         Some(IndexedUsage {
             name,
             uri,
@@ -548,6 +597,7 @@ impl<'a> Reader<'a> {
             enclosing_class,
             enclosing_method_line,
             object_name,
+            profiles,
         })
     }
     fn file_data(&mut self) -> Option<FileIndexData> {
@@ -558,6 +608,7 @@ impl<'a> Reader<'a> {
         for _ in 0..sn {
             symbols.push(self.symbol()?);
         }
+        let symbol_profiles = self.masks(symbols.len())?;
         let on = self.count(1_000_000)?;
         let mut class_parent_ops = Vec::with_capacity(on.min(1024));
         for _ in 0..on {
@@ -574,11 +625,13 @@ impl<'a> Reader<'a> {
                 _ => return None,
             });
         }
+        let class_parent_profiles = self.masks(class_parent_ops.len())?;
         let cn = self.count(1_000_000)?;
         let mut class_decl_parents = Vec::with_capacity(cn.min(1024));
         for _ in 0..cn {
             class_decl_parents.push((self.string()?, self.opt_str()?));
         }
+        let class_decl_parent_masks = self.masks(class_decl_parents.len())?;
         let tn = self.count(1_000_000)?;
         let mut class_template_params = Vec::with_capacity(tn.min(1024));
         for _ in 0..tn {
@@ -605,6 +658,10 @@ impl<'a> Reader<'a> {
         for _ in 0..un {
             usages.push(self.usage()?);
         }
+        let usage_profiles = self.masks(usages.len())?;
+        for (usage, mask) in usages.iter_mut().zip(usage_profiles.iter()) {
+            usage.profiles = *mask;
+        }
         let sn = self.count(10_000_000)?;
         let mut symbol_name_spans = Vec::with_capacity(sn.min(4096));
         for _ in 0..sn {
@@ -627,11 +684,15 @@ impl<'a> Reader<'a> {
             uri,
             module,
             symbols,
+            symbol_profiles,
             class_parent_ops,
+            class_parent_profiles,
             class_decl_parents,
+            class_decl_parent_masks,
             class_template_params,
             type_aliases,
             usages,
+            usage_profiles,
             local_types,
             symbol_name_spans,
             local_defs,
@@ -1072,6 +1133,7 @@ fn evict_old_entries(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::{PROFILE_CLIENT, PROFILE_SERVER};
     use crate::parser::{Parameter, Position, Span, TypeRef};
 
     fn sample_data() -> FileIndexData {
@@ -1113,6 +1175,7 @@ mod tests {
                     span: span.clone(),
                 }],
             }],
+            symbol_profiles: vec![PROFILE_SERVER, PROFILE_BOTH],
             class_parent_ops: vec![
                 ClassParentOp::Class {
                     name: "Foo".to_string(),
@@ -1124,7 +1187,9 @@ mod tests {
                     target: "Foo".to_string(),
                 },
             ],
+            class_parent_profiles: vec![PROFILE_CLIENT, PROFILE_SERVER],
             class_decl_parents: vec![("Foo".to_string(), Some("Base".to_string()))],
+            class_decl_parent_masks: vec![PROFILE_BOTH],
             class_template_params: vec![("Box".to_string(), vec!["T".to_string()])],
             type_aliases: vec![(
                 "Strings".to_string(),
@@ -1145,7 +1210,9 @@ mod tests {
                 enclosing_class: Some("Foo".to_string()),
                 enclosing_method_line: Some(7),
                 object_name: Some("x".to_string()),
+                profiles: PROFILE_CLIENT,
             }],
+            usage_profiles: vec![PROFILE_CLIENT],
         }
     }
 
@@ -1171,6 +1238,18 @@ mod tests {
         assert_eq!(f.local_types.get("x").map(String::as_str), Some("Foo"));
         assert_eq!(f.usages.len(), 1);
         assert_eq!(f.usages[0].enclosing_method_line, Some(7));
+        assert_eq!(f.symbol_profiles, vec![PROFILE_SERVER, PROFILE_BOTH]);
+        assert_eq!(f.usage_profiles, vec![PROFILE_CLIENT]);
+        assert_eq!(f.usages[0].profiles, PROFILE_CLIENT);
+        assert_eq!(f.class_parent_profiles, vec![PROFILE_CLIENT, PROFILE_SERVER]);
+        assert_eq!(f.class_decl_parent_masks, vec![PROFILE_BOTH]);
+    }
+
+    #[test]
+    fn format_version_5_snapshot_is_rejected() {
+        let mut bytes = encode_snapshot("fp", &[sample_data()]);
+        bytes[8..12].copy_from_slice(&5u32.to_le_bytes());
+        assert!(decode_snapshot(&bytes).is_none());
     }
 
     #[test]

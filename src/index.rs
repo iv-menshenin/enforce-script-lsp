@@ -13,11 +13,33 @@ use crate::parser::{
 use crate::semantic::{GlobalEnvironment, Symbol, SymbolKind};
 use crate::workspace::Workspace;
 
+/// Visibility profile bitmasks: declarations parsed with the client define set
+/// are visible only in the client profile, server-branch declarations only in
+/// the server profile, and declarations valid in both (files without profile
+/// directives, shared code) are `PROFILE_BOTH`.
+pub const PROFILE_CLIENT: u8 = 1;
+pub const PROFILE_SERVER: u8 = 2;
+pub const PROFILE_BOTH: u8 = PROFILE_CLIENT | PROFILE_SERVER;
+
 /// A symbol occurrence together with its defining file.
 #[derive(Debug, Clone)]
 pub struct IndexedSymbol {
     pub uri: String,
     pub symbol: Symbol,
+    pub profiles: u8,
+}
+
+impl IndexedSymbol {
+    #[allow(dead_code)] // used by profile-filtered navigation (next step)
+    pub fn visible_in_profile(&self, profile: u8) -> bool {
+        profile_matches(self.profiles, profile)
+    }
+}
+
+/// Whether a declaration/usage with visibility `mask` is visible in the
+/// requested `profile` (`PROFILE_BOTH` matches any visible declaration).
+pub fn profile_matches(mask: u8, profile: u8) -> bool {
+    (mask & profile) != 0
 }
 
 /// Role of an identifier occurrence within the AST.
@@ -51,6 +73,15 @@ pub struct IndexedUsage {
     /// so the member's declaring class can be resolved from the object's type.
     /// `None` for other roles and when the object is not a plain identifier.
     pub object_name: Option<String>,
+    /// Visibility profile bitmask of the AST branch that produced this usage.
+    pub profiles: u8,
+}
+
+impl IndexedUsage {
+    #[allow(dead_code)] // used by profile-filtered navigation (next step)
+    pub fn visible_in_profile(&self, profile: u8) -> bool {
+        profile_matches(self.profiles, profile)
+    }
 }
 
 /// A call edge target/caller grouped for LSP call hierarchy: its canonical
@@ -111,8 +142,12 @@ pub(crate) fn identity_for_callable(symbol: &Symbol) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct SymbolIndex {
     pub by_name: HashMap<String, Vec<IndexedSymbol>>,
-    /// class name → parent class name (from `class X : Parent`).
+    /// class name → parent class name (from `class X : Parent`). Union across
+    /// profiles; use `class_parent_in_profile` for profile-aware resolution.
     pub class_parents: HashMap<String, Option<String>>,
+    /// Per-profile effective class parent maps: index 0 = client, 1 = server.
+    /// Populated/recomputed from `class_ops_by_name` respecting profile masks.
+    class_parents_by_profile: [HashMap<String, Option<String>>; 2],
     /// class name → generic template parameter names (e.g. `["T"]`), from
     /// `class Foo<Class T>`.
     pub class_template_params: HashMap<String, Vec<String>>,
@@ -153,10 +188,11 @@ pub struct SymbolIndex {
     local_def_spans: HashMap<String, Vec<(String, Span)>>,
     /// Names of local variables/parameters visible in `(uri, method_line)`.
     local_scope_names: HashMap<(String, usize), HashSet<String>>,
-    /// class name → (declaring file URI, parent class) per class declaration.
-    /// Keeps the extends relation of conflicting duplicate class declarations
-    /// resolvable per module (class_parents stores only one value per name).
-    class_decl_parents: HashMap<String, Vec<(String, Option<String>)>>,
+    /// class name → declaration metadata (declaring file URI, parent class,
+    /// profile mask) per class declaration. Keeps the extends relation of
+    /// conflicting duplicate class declarations resolvable per module and
+    /// profile (class_parents stores only one value per name).
+    class_decl_parents: HashMap<String, Vec<ClassDeclParent>>,
     /// module config path → module config paths of its `requiredAddons[]`
     /// (from Workspace; used to pick dependency-module duplicates).
     module_dependencies: HashMap<String, HashSet<String>>,
@@ -188,6 +224,44 @@ pub struct SymbolIndex {
 struct ClassOpEntry {
     uri: String,
     op: ClassParentOp,
+    profile_mask: u8,
+}
+
+#[derive(Debug, Clone)]
+struct ClassDeclParent {
+    uri: String,
+    parent: Option<String>,
+    profiles: u8,
+}
+
+/// Fold class/alias parent ops visible in `profile_mask` into one effective
+/// parent value (same precedence rules as the legacy union reduction).
+fn fold_class_parent_ops(entries: &[ClassOpEntry], profile_mask: u8) -> Option<Option<String>> {
+    let mut effective: Option<Option<String>> = None;
+    for entry in entries {
+        if !profile_matches(entry.profile_mask, profile_mask) {
+            continue;
+        }
+        match &entry.op {
+            ClassParentOp::Class {
+                extends, is_modded, ..
+            } => {
+                if *is_modded && extends.is_none() {
+                    if effective.is_none() {
+                        effective = Some(None);
+                    }
+                } else {
+                    effective = Some(extends.clone());
+                }
+            }
+            ClassParentOp::Alias { target, .. } => {
+                if effective.is_none() {
+                    effective = Some(Some(target.clone()));
+                }
+            }
+        }
+    }
+    effective
 }
 
 /// File URI → local path (if the URI is a `file://` URL).
@@ -509,7 +583,7 @@ impl SymbolIndex {
         index
     }
 
-    fn insert(&mut self, uri: &str, symbol: Symbol) {
+    fn insert(&mut self, uri: &str, symbol: Symbol, profiles: u8) {
         // Per-file data is deduplicated in `FileIndexData::dedup()` before
         // merging (the same file may be parsed once per define profile), so
         // this is a plain push: scanning the whole name list here made merge
@@ -520,11 +594,41 @@ impl SymbolIndex {
             .push(IndexedSymbol {
                 uri: uri.to_string(),
                 symbol,
+                profiles,
             });
     }
 
     pub fn lookup(&self, name: &str) -> &[IndexedSymbol] {
         self.by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Occurrences of `name` visible in the requested profile mask
+    /// (`PROFILE_CLIENT`, `PROFILE_SERVER` or `PROFILE_BOTH`).
+    #[allow(dead_code)] // used by profile-filtered navigation (next step)
+    pub fn lookup_in_profile(&self, name: &str, profile: u8) -> Vec<&IndexedSymbol> {
+        self.lookup(name)
+            .iter()
+            .filter(|occ| occ.visible_in_profile(profile))
+            .collect()
+    }
+
+    /// Effective parent of `class` in the requested profile. `PROFILE_BOTH`
+    /// returns the union value (`class_parents`), a single profile bit selects
+    /// its per-profile map, and mask `0` returns `None`.
+    #[allow(dead_code)] // used by profile-aware hierarchy resolution (next step)
+    pub fn class_parent_in_profile(&self, class: &str, profile: u8) -> Option<String> {
+        if profile == 0 || profile & PROFILE_BOTH == 0 {
+            return None;
+        }
+        if profile & PROFILE_BOTH == PROFILE_BOTH {
+            return self.class_parents.get(class).cloned().flatten();
+        }
+        let map = if profile & PROFILE_CLIENT != 0 {
+            &self.class_parents_by_profile[0]
+        } else {
+            &self.class_parents_by_profile[1]
+        };
+        map.get(class).cloned().flatten()
     }
 
     /// Whether a script class with this name exists in the index.
@@ -657,9 +761,45 @@ impl SymbolIndex {
             decls
                 .iter()
                 .rev()
-                .find(|(decl_uri, _)| decl_uri == uri)
-                .map(|(_, parent)| parent.clone())
+                .find(|decl| decl.uri == uri)
+                .map(|decl| decl.parent.clone())
         })
+    }
+
+    /// Profile mask of class declarations named `class_name` in `uri` (OR of
+    /// all declarations of that class in the file; `0` when none).
+    #[allow(dead_code)] // used by profile-aware duplicate checks (next step)
+    pub fn class_decl_profiles_in_uri(&self, class_name: &str, uri: &str) -> u8 {
+        self.class_decl_parents
+            .get(class_name)
+            .map_or(0, |decls| {
+                decls
+                    .iter()
+                    .filter(|decl| decl.uri == uri)
+                    .fold(0u8, |acc, decl| acc | decl.profiles)
+            })
+    }
+
+    /// `(uri, parent)` declarations of `class_name` visible in `profile`
+    /// (`PROFILE_BOTH` returns all declarations).
+    #[allow(dead_code)] // used by profile-aware hierarchy resolution (next step)
+    pub fn class_decl_parents_in_profile(
+        &self,
+        class_name: &str,
+        profile: u8,
+    ) -> Vec<(String, Option<String>)> {
+        self.class_decl_parents
+            .get(class_name)
+            .map(|decls| {
+                decls
+                    .iter()
+                    .filter(|decl| {
+                        profile == PROFILE_BOTH || profile_matches(decl.profiles, profile)
+                    })
+                    .map(|decl| (decl.uri.clone(), decl.parent.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -1255,12 +1395,13 @@ impl SymbolIndex {
         env.class_template_params = self.class_template_params.clone();
         env.type_aliases = self.type_aliases.clone();
         for (name, chosen_uri) in &chosen_class_uris {
-            if let Some((_, parent)) = self
+            if let Some(parent) = self
                 .class_decl_parents
                 .get(name)
-                .and_then(|decls| decls.iter().find(|(uri, _)| uri == chosen_uri))
+                .and_then(|decls| decls.iter().find(|decl| &decl.uri == chosen_uri))
+                .map(|decl| decl.parent.clone())
             {
-                env.class_parents.insert(name.clone(), parent.clone());
+                env.class_parents.insert(name.clone(), parent);
             }
         }
         env
@@ -1583,10 +1724,12 @@ impl EnvHash {
 fn file_env_signature(data: &FileIndexData) -> u64 {
     let mut h = EnvHash::new();
     h.opt_str(&data.module);
-    for s in &data.symbols {
+    h.usize(data.symbols.len());
+    for (idx, s) in data.symbols.iter().enumerate() {
         h.str(&s.name);
         h.u8(symbol_kind_rank(&s.kind));
         h.opt_str(&s.parent);
+        h.u8(data.symbol_profiles.get(idx).copied().unwrap_or(PROFILE_BOTH));
         h.u8(s.modifiers.len() as u8);
         for m in &s.modifiers {
             h.str(m);
@@ -1609,7 +1752,8 @@ fn file_env_signature(data: &FileIndexData) -> u64 {
         }
     }
     h.usize(data.class_parent_ops.len());
-    for op in &data.class_parent_ops {
+    for (idx, op) in data.class_parent_ops.iter().enumerate() {
+        h.u8(data.class_parent_profiles.get(idx).copied().unwrap_or(PROFILE_BOTH));
         match op {
             ClassParentOp::Class {
                 name,
@@ -1629,9 +1773,10 @@ fn file_env_signature(data: &FileIndexData) -> u64 {
         }
     }
     h.usize(data.class_decl_parents.len());
-    for (name, extends) in &data.class_decl_parents {
+    for (idx, (name, extends)) in data.class_decl_parents.iter().enumerate() {
         h.str(name);
         h.opt_str(extends);
+        h.u8(data.class_decl_parent_masks.get(idx).copied().unwrap_or(PROFILE_BOTH));
     }
     h.usize(data.class_template_params.len());
     for (name, params) in &data.class_template_params {
@@ -1663,14 +1808,24 @@ pub(crate) struct FileIndexData {
     pub(crate) uri: String,
     pub(crate) module: Option<String>,
     pub(crate) symbols: Vec<Symbol>,
+    /// Profile visibility mask parallel to `symbols`.
+    pub(crate) symbol_profiles: Vec<u8>,
     pub(crate) class_parent_ops: Vec<ClassParentOp>,
+    /// Profile visibility mask parallel to `class_parent_ops`.
+    pub(crate) class_parent_profiles: Vec<u8>,
     /// `(class name, extends)` declarations in source order.
     pub(crate) class_decl_parents: Vec<(String, Option<String>)>,
+    /// Profile visibility mask parallel to `class_decl_parents`.
+    pub(crate) class_decl_parent_masks: Vec<u8>,
     /// `(class name, template parameter names)` for generic classes.
+    /// Profile-specific generic declarations are not split yet (visible in both).
     pub(crate) class_template_params: Vec<(String, Vec<String>)>,
     /// `(alias name, underlying type)` from `typedef`.
+    /// Profile-specific typedef/alias declarations are not split yet (visible in both).
     pub(crate) type_aliases: Vec<(String, TypeRef)>,
     pub(crate) usages: Vec<IndexedUsage>,
+    /// Profile visibility mask parallel to `usages`.
+    pub(crate) usage_profiles: Vec<u8>,
     pub(crate) local_types: HashMap<String, String>,
     /// `(symbol name, full span start, full span end, name_span)` for declarations.
     pub(crate) symbol_name_spans: Vec<(String, usize, usize, Span)>,
@@ -1678,7 +1833,7 @@ pub(crate) struct FileIndexData {
     pub(crate) local_defs: Vec<LocalDef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClassParentOp {
     /// `class X : Parent` / `modded class X ...`.
     Class {
@@ -1714,31 +1869,123 @@ struct ParsedFile {
 }
 
 impl FileIndexData {
+    /// Keep all parallel profile-mask vectors aligned with their data vectors
+    /// (fills missing entries with `PROFILE_BOTH`).
+    fn ensure_mask_lengths(&mut self) {
+        self.symbol_profiles.resize(self.symbols.len(), PROFILE_BOTH);
+        self.usage_profiles.resize(self.usages.len(), PROFILE_BOTH);
+        self.class_parent_profiles.resize(self.class_parent_ops.len(), PROFILE_BOTH);
+        self.class_decl_parent_masks.resize(self.class_decl_parents.len(), PROFILE_BOTH);
+    }
+
+    fn push_class_decl_parent(&mut self, name: String, extends: Option<String>, mask: u8) {
+        self.class_decl_parent_masks
+            .resize(self.class_decl_parents.len(), PROFILE_BOTH);
+        if let Some(idx) = self
+            .class_decl_parents
+            .iter()
+            .position(|(n, e)| n == &name && e == &extends)
+        {
+            self.class_decl_parent_masks[idx] |= mask;
+        } else {
+            self.class_decl_parents.push((name, extends));
+            self.class_decl_parent_masks.push(mask);
+        }
+    }
+
     /// Remove duplicates produced by parsing the same file under several
     /// define profiles (client/server): symbols are deduped by
-    /// `(name, span, kind, parent)`, usages by `(name, span, role)`.
+    /// `(name, span, kind, parent)`, usages by `(name, span, role)`, and the
+    /// visibility masks of duplicates are OR-ed (a declaration present in both
+    /// profiles becomes `PROFILE_BOTH`).
     fn dedup(&mut self) {
-        let mut seen_symbols: HashSet<(String, usize, usize, u8, Option<String>)> =
-            HashSet::with_capacity(self.symbols.len());
-        self.symbols.retain(|s| {
-            seen_symbols.insert((
-                s.name.clone(),
-                s.span.start.offset,
-                s.span.end.offset,
-                symbol_kind_rank(&s.kind),
-                s.parent.clone(),
-            ))
-        });
-        let mut seen_usages: HashSet<(String, usize, usize, u8)> =
-            HashSet::with_capacity(self.usages.len());
-        self.usages.retain(|u| {
-            seen_usages.insert((
-                u.name.clone(),
-                u.span.start.offset,
-                u.span.end.offset,
-                usage_role_rank(u.role),
-            ))
-        });
+        self.ensure_mask_lengths();
+
+        let old_symbols = std::mem::take(&mut self.symbols);
+        let old_symbol_profiles = std::mem::take(&mut self.symbol_profiles);
+        let mut symbol_index: HashMap<(String, usize, usize, u8, Option<String>), usize> =
+            HashMap::with_capacity(old_symbols.len());
+        let mut symbols = Vec::with_capacity(old_symbols.len());
+        let mut symbol_profiles = Vec::with_capacity(old_symbols.len());
+        for (symbol, mask) in old_symbols.into_iter().zip(old_symbol_profiles) {
+            let key = (
+                symbol.name.clone(),
+                symbol.span.start.offset,
+                symbol.span.end.offset,
+                symbol_kind_rank(&symbol.kind),
+                symbol.parent.clone(),
+            );
+            if let Some(&idx) = symbol_index.get(&key) {
+                symbol_profiles[idx] |= mask;
+            } else {
+                symbol_index.insert(key, symbols.len());
+                symbols.push(symbol);
+                symbol_profiles.push(mask);
+            }
+        }
+        self.symbols = symbols;
+        self.symbol_profiles = symbol_profiles;
+
+        let old_usages = std::mem::take(&mut self.usages);
+        let old_usage_profiles = std::mem::take(&mut self.usage_profiles);
+        let mut usage_index: HashMap<(String, usize, usize, u8), usize> =
+            HashMap::with_capacity(old_usages.len());
+        let mut usages: Vec<IndexedUsage> = Vec::with_capacity(old_usages.len());
+        let mut usage_profiles = Vec::with_capacity(old_usages.len());
+        for (mut usage, mask) in old_usages.into_iter().zip(old_usage_profiles) {
+            usage.profiles |= mask;
+            let key = (
+                usage.name.clone(),
+                usage.span.start.offset,
+                usage.span.end.offset,
+                usage_role_rank(usage.role),
+            );
+            if let Some(&idx) = usage_index.get(&key) {
+                usages[idx].profiles |= usage.profiles;
+                usage_profiles[idx] |= usage.profiles;
+            } else {
+                usage_index.insert(key, usages.len());
+                let combined = usage.profiles;
+                usages.push(usage);
+                usage_profiles.push(combined);
+            }
+        }
+        self.usages = usages;
+        self.usage_profiles = usage_profiles;
+
+        let old_ops = std::mem::take(&mut self.class_parent_ops);
+        let old_op_profiles = std::mem::take(&mut self.class_parent_profiles);
+        let mut ops = Vec::with_capacity(old_ops.len());
+        let mut op_profiles = Vec::with_capacity(old_ops.len());
+        for (op, mask) in old_ops.into_iter().zip(old_op_profiles) {
+            if let Some(idx) = ops.iter().position(|existing| existing == &op) {
+                op_profiles[idx] |= mask;
+            } else {
+                ops.push(op);
+                op_profiles.push(mask);
+            }
+        }
+        self.class_parent_ops = ops;
+        self.class_parent_profiles = op_profiles;
+
+        let old_decls = std::mem::take(&mut self.class_decl_parents);
+        let old_decl_masks = std::mem::take(&mut self.class_decl_parent_masks);
+        let mut decls = Vec::with_capacity(old_decls.len());
+        let mut decl_masks = Vec::with_capacity(old_decls.len());
+        for ((name, extends), mask) in old_decls.into_iter().zip(old_decl_masks) {
+            if let Some(idx) = decls
+                .iter()
+                .position(|(n, e)| n == &name && e == &extends)
+            {
+                decl_masks[idx] |= mask;
+            } else {
+                decls.push((name, extends));
+                decl_masks.push(mask);
+            }
+        }
+        self.class_decl_parents = decls;
+        self.class_decl_parent_masks = decl_masks;
+
         let mut seen_name_spans: HashSet<(String, usize, usize)> = HashSet::new();
         self.symbol_name_spans.retain(|(name, start, end, _)| {
             seen_name_spans.insert((name.clone(), *start, *end))
@@ -1876,18 +2123,30 @@ fn index_file_lenient(
 
     let module = workspaces.first().and_then(|ws| ws.module_key_for(path));
 
-    let mut defines_sets: Vec<HashSet<String>> = Vec::new();
-    for workspace in workspaces {
+    // Workspaces are ordered `[client, server]` when the profiles differ; a
+    // single workspace means both profiles share the same defines.
+    let multiple_profiles = workspaces.len() > 1;
+    let mut defines_sets: Vec<(HashSet<String>, u8)> = Vec::new();
+    for (idx, workspace) in workspaces.iter().enumerate() {
+        let profile_mask = if !multiple_profiles {
+            PROFILE_BOTH
+        } else if idx == 0 {
+            PROFILE_CLIENT
+        } else {
+            PROFILE_SERVER
+        };
         let defines = workspace.defines_for(path);
-        if !defines_sets.iter().any(|s| s == &defines) {
-            defines_sets.push(defines);
+        if let Some(pos) = defines_sets.iter().position(|entry| entry.0 == defines) {
+            defines_sets[pos].1 |= profile_mask;
+        } else {
+            defines_sets.push((defines, profile_mask));
         }
     }
     if defines_sets.len() > 1 {
         let mut sym_diff: HashSet<String> = HashSet::new();
         if !no_directives {
             for other in defines_sets.iter().skip(1) {
-                for name in defines_sets[0].symmetric_difference(other) {
+                for name in defines_sets[0].0.symmetric_difference(&other.0) {
                     sym_diff.insert(name.clone());
                 }
             }
@@ -1899,7 +2158,10 @@ fn index_file_lenient(
             if !no_directives {
                 stat.directive_scan_skipped += skipped;
             }
+            // The single parse is profile-independent; its declarations are
+            // valid in both profiles.
             defines_sets.truncate(1);
+            defines_sets[0].1 = PROFILE_BOTH;
         }
     }
 
@@ -1908,7 +2170,7 @@ fn index_file_lenient(
         module,
         ..Default::default()
     };
-    for defines in defines_sets {
+    for (defines, profile_mask) in defines_sets {
         stat.parse_attempts += 1;
         let (program, lex_ms, parse_ms) = parse_program_timed(&text, &defines);
         stat.lex_ms += lex_ms;
@@ -1916,7 +2178,13 @@ fn index_file_lenient(
         if let Some(program) = program {
             stat.parse_ok += 1;
             let t = Instant::now();
-            index_program_into(&program, &mut data, collect_usages, !is_dependency);
+            index_program_into(
+                &program,
+                &mut data,
+                collect_usages,
+                !is_dependency,
+                profile_mask,
+            );
             stat.collect_ms += ms(t);
         } else {
             stat.parse_fail += 1;
@@ -1960,16 +2228,19 @@ fn index_program_into(
     out: &mut FileIndexData,
     collect_usages_flag: bool,
     collect_rename_data: bool,
+    profile_mask: u8,
 ) {
+    out.ensure_mask_lengths();
     for decl in &program.declarations {
         match decl {
             Declaration::Class(class) => {
                 // Remember extends per declaring file so duplicate class names
                 // across modules can resolve their parents per module.
-                let parent_entry = (class.name.clone(), class.extends.clone());
-                if !out.class_decl_parents.contains(&parent_entry) {
-                    out.class_decl_parents.push(parent_entry);
-                }
+                out.push_class_decl_parent(
+                    class.name.clone(),
+                    class.extends.clone(),
+                    profile_mask,
+                );
                 // A `modded class X` without `extends` must not overwrite the base
                 // `class X : Parent`'s parent (the modded class just adds members).
                 let is_modded = class.modifiers.iter().any(|m| m == "modded");
@@ -2154,6 +2425,10 @@ fn index_program_into(
         }
     }
 
+    out.symbol_profiles.resize(out.symbols.len(), profile_mask);
+    out.class_parent_profiles
+        .resize(out.class_parent_ops.len(), profile_mask);
+
     // Exact declaration name spans and local declarations (for rename).
     // Dependency roots are never renamed (edits refused), so skip this data
     // for them to keep the persistent snapshot small and warm merge fast.
@@ -2167,7 +2442,15 @@ fn index_program_into(
     // second pass (after the whole project is indexed), so cross-file member
     // references resolve regardless of index order.
     if collect_usages_flag {
-        collect_usages(program, None, None, &mut out.local_types, &mut out.usages);
+        collect_usages(
+            program,
+            None,
+            None,
+            &mut out.local_types,
+            &mut out.usages,
+            profile_mask,
+        );
+        out.usage_profiles.resize(out.usages.len(), profile_mask);
     }
 }
 
@@ -2345,7 +2628,7 @@ fn index_program(program: &Program, uri: &str, index: &mut SymbolIndex) {
         uri: uri.to_string(),
         ..Default::default()
     };
-    index_program_into(program, &mut data, true, true);
+    index_program_into(program, &mut data, true, true, PROFILE_BOTH);
     data.dedup();
     index.apply_file_data(data);
 }
@@ -2383,38 +2666,26 @@ impl SymbolIndex {
     /// class/alias ops, in deterministic URI order (mirrors `apply_file_data`:
     /// `modded` without `extends` only inserts `None` if absent; plain classes
     /// and explicit `extends` overwrite; aliases insert only if absent).
+    /// Also recomputes the client/server per-profile maps from the ops visible
+    /// in each profile mask.
     fn recompute_class_parent(&mut self, name: &str) {
         if !self.class_ops_by_name.contains_key(name) {
             self.class_parents.remove(name);
+            self.class_parents_by_profile[0].remove(name);
+            self.class_parents_by_profile[1].remove(name);
             return;
         }
-        let effective = {
+        let (effective, client, server) = {
             let Some(entries) = self.class_ops_by_name.get_mut(name) else {
                 return;
             };
             entries.sort_by(|a, b| a.uri.cmp(&b.uri));
-            let mut effective: Option<Option<String>> = None;
-            for entry in entries.iter() {
-                match &entry.op {
-                    ClassParentOp::Class {
-                        extends, is_modded, ..
-                    } => {
-                        if *is_modded && extends.is_none() {
-                            if effective.is_none() {
-                                effective = Some(None);
-                            }
-                        } else {
-                            effective = Some(extends.clone());
-                        }
-                    }
-                    ClassParentOp::Alias { target, .. } => {
-                        if effective.is_none() {
-                            effective = Some(Some(target.clone()));
-                        }
-                    }
-                }
-            }
-            effective
+            let entries = entries.as_slice();
+            (
+                fold_class_parent_ops(entries, PROFILE_BOTH),
+                fold_class_parent_ops(entries, PROFILE_CLIENT),
+                fold_class_parent_ops(entries, PROFILE_SERVER),
+            )
         };
         match effective {
             Some(parent) => {
@@ -2422,6 +2693,16 @@ impl SymbolIndex {
             }
             None => {
                 self.class_parents.remove(name);
+            }
+        }
+        for (idx, profile_effective) in [client, server].into_iter().enumerate() {
+            match profile_effective {
+                Some(parent) => {
+                    self.class_parents_by_profile[idx].insert(name.to_string(), parent);
+                }
+                None => {
+                    self.class_parents_by_profile[idx].remove(name);
+                }
             }
         }
     }
@@ -2571,7 +2852,7 @@ impl SymbolIndex {
         self.local_scope_names
             .retain(|(scope_uri, _), _| scope_uri != uri);
         for decls in self.class_decl_parents.values_mut() {
-            decls.retain(|(u, _)| u != uri);
+            decls.retain(|decl| decl.uri != uri);
         }
         self.class_decl_parents.retain(|_, v| !v.is_empty());
 
@@ -2594,6 +2875,10 @@ impl SymbolIndex {
         let env_signature = file_env_signature(&data);
         let name_spans = data.symbol_name_spans;
         let local_defs = data.local_defs;
+        let symbol_profiles = data.symbol_profiles;
+        let usage_profiles = data.usage_profiles;
+        let class_parent_profiles = data.class_parent_profiles;
+        let class_decl_parent_masks = data.class_decl_parent_masks;
         let uri = data.uri;
         self.file_env_signatures.insert(uri.clone(), env_signature);
         if let Some(module) = data.module {
@@ -2605,11 +2890,15 @@ impl SymbolIndex {
         let mut affected_templates = self.remove_uri_from_template_params(&uri);
         let mut affected_aliases = self.remove_uri_from_type_aliases(&uri);
         for decls in self.class_decl_parents.values_mut() {
-            decls.retain(|(decl_uri, _)| decl_uri != &uri);
+            decls.retain(|decl| decl.uri != uri);
         }
         self.class_decl_parents.retain(|_, v| !v.is_empty());
 
-        for op in data.class_parent_ops {
+        for (idx, op) in data.class_parent_ops.into_iter().enumerate() {
+            let profile_mask = class_parent_profiles
+                .get(idx)
+                .copied()
+                .unwrap_or(PROFILE_BOTH);
             let name = match &op {
                 ClassParentOp::Class { name, .. } => name.clone(),
                 ClassParentOp::Alias { name, .. } => name.clone(),
@@ -2625,13 +2914,26 @@ impl SymbolIndex {
                 .push(ClassOpEntry {
                     uri: uri.clone(),
                     op,
+                    profile_mask,
                 });
         }
-        for (name, extends) in data.class_decl_parents {
+        for (idx, (name, extends)) in data.class_decl_parents.into_iter().enumerate() {
+            let profiles = class_decl_parent_masks
+                .get(idx)
+                .copied()
+                .unwrap_or(PROFILE_BOTH);
             let entries = self.class_decl_parents.entry(name).or_default();
-            let entry = (uri.clone(), extends);
-            if !entries.contains(&entry) {
-                entries.push(entry);
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|decl| decl.uri == uri && decl.parent == extends)
+            {
+                existing.profiles |= profiles;
+            } else {
+                entries.push(ClassDeclParent {
+                    uri: uri.clone(),
+                    parent: extends,
+                    profiles,
+                });
             }
         }
         for (name, params) in data.class_template_params {
@@ -2665,8 +2967,9 @@ impl SymbolIndex {
         for name in affected_aliases {
             self.recompute_type_alias(&name);
         }
-        for symbol in data.symbols {
-            self.insert(&uri, symbol);
+        for (idx, symbol) in data.symbols.into_iter().enumerate() {
+            let profiles = symbol_profiles.get(idx).copied().unwrap_or(PROFILE_BOTH);
+            self.insert(&uri, symbol, profiles);
         }
         if !data.local_types.is_empty() {
             self.by_local_types
@@ -2674,7 +2977,12 @@ impl SymbolIndex {
                 .or_default()
                 .extend(data.local_types);
         }
-        for mut usage in data.usages {
+        for (idx, mut usage) in data.usages.into_iter().enumerate() {
+            let profiles = usage_profiles
+                .get(idx)
+                .copied()
+                .unwrap_or(usage.profiles);
+            usage.profiles = profiles;
             usage.uri = uri.clone();
             let name = usage.name.clone();
             if let Some(method_line) = usage.enclosing_method_line {
@@ -2732,24 +3040,39 @@ impl SymbolIndex {
         collect_usages: bool,
         module: Option<String>,
     ) {
-        self.index_text_multi(
-            uri,
-            text,
-            std::slice::from_ref(defines),
-            collect_usages,
-            module,
-        );
+        let sets = [(defines.clone(), PROFILE_BOTH)];
+        self.index_text_multi_profiles(uri, text, &sets, collect_usages, module);
     }
 
-    /// Parse and index a single file across several define profiles (e.g. the
-    /// lenient client+server union), deduplicating identical spans. Used by the
-    /// reindex path so opening/editing a file does not drop symbols from the
-    /// other `#ifdef` branch.
+    /// Parse and index a single file across several define profiles, tracking
+    /// which profile each parsed declaration belongs to. `defines_sets` pairs
+    /// the active defines with a `PROFILE_*` mask; identical define sets are
+    /// parsed once with their masks OR-ed. `index_text_multi` is the legacy
+    /// wrapper that marks every set as `PROFILE_BOTH`.
     pub fn index_text_multi(
         &mut self,
         uri: &str,
         text: &str,
         defines_sets: &[HashSet<String>],
+        collect_usages: bool,
+        module: Option<String>,
+    ) {
+        let sets: Vec<(HashSet<String>, u8)> = defines_sets
+            .iter()
+            .cloned()
+            .map(|defines| (defines, PROFILE_BOTH))
+            .collect();
+        self.index_text_multi_profiles(uri, text, &sets, collect_usages, module);
+    }
+
+    /// Parse and index a single file's text for each distinct defines set,
+    /// assigning `profile_mask` to declarations/usages/class parents produced
+    /// by that parse. Deduplicates identical spans and ORs their masks.
+    pub fn index_text_multi_profiles(
+        &mut self,
+        uri: &str,
+        text: &str,
+        defines_sets: &[(HashSet<String>, u8)],
         collect_usages: bool,
         module: Option<String>,
     ) {
@@ -2761,14 +3084,17 @@ impl SymbolIndex {
             module,
             ..Default::default()
         };
-        let mut parsed_sets: Vec<HashSet<String>> = Vec::new();
-        for defines in defines_sets {
-            if parsed_sets.iter().any(|s| s == defines) {
-                continue;
+        let mut unique_sets: Vec<(&HashSet<String>, u8)> = Vec::new();
+        for (defines, mask) in defines_sets {
+            if let Some(pos) = unique_sets.iter().position(|entry| entry.0 == defines) {
+                unique_sets[pos].1 |= *mask;
+            } else {
+                unique_sets.push((defines, *mask));
             }
-            parsed_sets.push(defines.clone());
+        }
+        for (defines, profile_mask) in unique_sets {
             if let Some(program) = parse_program(text, defines) {
-                index_program_into(&program, &mut data, collect_usages, true);
+                index_program_into(&program, &mut data, collect_usages, true, profile_mask);
             }
         }
         data.dedup();
@@ -2785,7 +3111,9 @@ fn collect_usages(
     enclosing_method_line: Option<usize>,
     local_types: &mut HashMap<String, String>,
     out: &mut Vec<IndexedUsage>,
+    profile_mask: u8,
 ) {
+    let first_new = out.len();
     for decl in &program.declarations {
         match decl {
             Declaration::Class(class) => {
@@ -2890,6 +3218,9 @@ fn collect_usages(
             }
         }
     }
+    for usage in &mut out[first_new..] {
+        usage.profiles = profile_mask;
+    }
 }
 
 fn push_usage(
@@ -2908,6 +3239,7 @@ fn push_usage(
         enclosing_class: enclosing_class.map(|s| s.to_string()),
         enclosing_method_line,
         object_name: None,
+        profiles: PROFILE_BOTH,
     });
 }
 
@@ -2927,6 +3259,7 @@ fn push_member_usage(
         enclosing_class: enclosing_class.map(|s| s.to_string()),
         enclosing_method_line,
         object_name: object_name.map(|s| s.to_string()),
+        profiles: PROFILE_BOTH,
     });
 }
 
@@ -3362,7 +3695,7 @@ mod collect_undefined {
 
 #[cfg(test)]
 mod collect_usages_tests {
-    use super::{collect_usages, UsageRole};
+    use super::{collect_usages, UsageRole, PROFILE_BOTH};
     use crate::lexer::Lexer;
     use crate::parser::{Parser, Program};
     use std::collections::HashMap;
@@ -3389,7 +3722,7 @@ class Foo
 "#;
         let program = parse(code);
         let mut usages = Vec::new();
-        collect_usages(&program, None, None, &mut HashMap::new(), &mut usages);
+        collect_usages(&program, None, None, &mut HashMap::new(), &mut usages, PROFILE_BOTH);
 
         // Field type, with enclosing class context.
         let field = usages
@@ -3443,7 +3776,7 @@ enum MyEnum : BaseEnum
 "#;
         let program = parse(code);
         let mut usages = Vec::new();
-        collect_usages(&program, None, None, &mut HashMap::new(), &mut usages);
+        collect_usages(&program, None, None, &mut HashMap::new(), &mut usages, PROFILE_BOTH);
 
         assert!(usages.iter().any(|u| u.name == "BaseEnum" && u.role == UsageRole::Type));
         assert!(!usages.iter().any(|u| u.name == "Alfa" || u.name == "Beta"));
@@ -3452,7 +3785,7 @@ enum MyEnum : BaseEnum
 
 #[cfg(test)]
 mod identity_tests {
-    use super::{index_program, IndexedUsage, SymbolIndex, UsageRole};
+    use super::{index_program, IndexedUsage, SymbolIndex, UsageRole, PROFILE_BOTH};
     use crate::lexer::Lexer;
     use crate::parser::{Parser, Position, Span};
     use std::collections::HashMap;
@@ -3546,6 +3879,7 @@ class Bar
             enclosing_class: Some("Foo".to_string()),
             enclosing_method_line: Some(1),
             object_name: None,
+            profiles: PROFILE_BOTH,
         };
         assert_eq!(index.resolve_usage_identity(&usage, &local_types), None);
     }
@@ -3609,6 +3943,7 @@ class Use {
             enclosing_class: None,
             enclosing_method_line: None,
             object_name: None,
+            profiles: PROFILE_BOTH,
         };
         assert_eq!(index.resolve_usage_identity(&usage, &local_types), None);
     }
@@ -3644,6 +3979,7 @@ class Use {
             enclosing_class: Some("X".to_string()),
             enclosing_method_line: Some(3),
             object_name: Some("super".to_string()),
+            profiles: PROFILE_BOTH,
         };
         let local_types = HashMap::new();
         assert_eq!(
@@ -3675,6 +4011,7 @@ class Use {
             enclosing_class: Some("Child".to_string()),
             enclosing_method_line: Some(7),
             object_name: Some("super".to_string()),
+            profiles: PROFILE_BOTH,
         };
         let local_types = HashMap::new();
         assert_eq!(
@@ -4257,7 +4594,9 @@ class Derived extends Base
 
 #[cfg(test)]
 mod class_parent_recompute_tests {
-    use super::SymbolIndex;
+    use super::{
+        FileIndexData, SymbolIndex, PROFILE_BOTH, PROFILE_CLIENT, PROFILE_SERVER,
+    };
     use std::collections::HashSet;
 
     fn apply(index: &mut SymbolIndex, uri: &str, code: &str, module: &str) {
@@ -4491,6 +4830,175 @@ mod class_parent_recompute_tests {
             Some(&Some("P".to_string()))
         );
     }
+
+    fn profile_sets() -> Vec<(HashSet<String>, u8)> {
+        let client: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        vec![(client, PROFILE_CLIENT), (server, PROFILE_SERVER)]
+    }
+
+    #[test]
+    fn profile_masks_split_ifdef_branches_and_merge_shared_code() {
+        let code = "class Shared { void Common() {} }\n#ifdef SERVER\nclass ServerOnly : ServerBase { void ServerMethod() {} }\n#else\nclass ClientOnly : ClientBase { void ClientMethod() {} }\n#endif\nclass X\n{\n#ifdef SERVER\n    void S() {}\n#else\n    void C() {}\n#endif\n}\n";
+        let uri = "file:///mod/X.c";
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(
+            uri,
+            code,
+            &profile_sets(),
+            true,
+            Some("/mod/config.cpp".to_string()),
+        );
+
+        let server_method = index.lookup("ServerMethod");
+        assert_eq!(server_method.len(), 1);
+        assert_eq!(server_method[0].profiles, PROFILE_SERVER);
+        let client_method = index.lookup("ClientMethod");
+        assert_eq!(client_method.len(), 1);
+        assert_eq!(client_method[0].profiles, PROFILE_CLIENT);
+        assert_eq!(index.lookup("Common")[0].profiles, PROFILE_BOTH);
+        assert_eq!(index.lookup("Shared")[0].profiles, PROFILE_BOTH);
+        assert_eq!(index.lookup("X")[0].profiles, PROFILE_BOTH);
+
+        assert!(index.lookup_in_profile("ServerMethod", PROFILE_CLIENT).is_empty());
+        assert_eq!(index.lookup_in_profile("ServerMethod", PROFILE_SERVER).len(), 1);
+        assert_eq!(index.lookup_in_profile("ServerMethod", PROFILE_BOTH).len(), 1);
+        assert_eq!(index.lookup_in_profile("Common", PROFILE_CLIENT).len(), 1);
+
+        let server_usages = index.by_usage.get("ServerBase").expect("ServerBase usage");
+        assert!(server_usages.iter().all(|u| u.profiles == PROFILE_SERVER));
+        let client_usages = index.by_usage.get("ClientBase").expect("ClientBase usage");
+        assert!(client_usages.iter().all(|u| u.profiles == PROFILE_CLIENT));
+    }
+
+    #[test]
+    fn class_parent_in_profile_uses_profile_branch_and_recomputes() {
+        let code = "#ifdef SERVER\nclass A : ServerBase {}\nclass Man : ManBase {}\n#else\nclass A : ClientBase {}\nclass Man : InventoryBase {}\n#endif\n";
+        let uri = "file:///mod/A.c";
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(uri, code, &profile_sets(), true, None);
+
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_CLIENT).as_deref(),
+            Some("ClientBase")
+        );
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_SERVER).as_deref(),
+            Some("ServerBase")
+        );
+        assert_eq!(
+            index.class_parent_in_profile("Man", PROFILE_CLIENT).as_deref(),
+            Some("InventoryBase")
+        );
+        assert_eq!(
+            index.class_parent_in_profile("Man", PROFILE_SERVER).as_deref(),
+            Some("ManBase")
+        );
+        assert!(index.class_parent_in_profile("A", 0).is_none());
+        // Union keeps working; the server branch was parsed last.
+        assert_eq!(
+            index.class_parents.get("A"),
+            Some(&Some("ServerBase".to_string()))
+        );
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_BOTH).as_deref(),
+            Some("ServerBase")
+        );
+        assert_eq!(index.class_decl_profiles_in_uri("A", uri), PROFILE_BOTH);
+        assert_eq!(
+            index.class_decl_parents_in_profile("A", PROFILE_CLIENT),
+            vec![(uri.to_string(), Some("ClientBase".to_string()))]
+        );
+        assert_eq!(
+            index.class_decl_parents_in_profile("A", PROFILE_SERVER),
+            vec![(uri.to_string(), Some("ServerBase".to_string()))]
+        );
+        assert!(
+            index
+                .lookup("A")
+                .iter()
+                .any(|occ| occ.profiles == PROFILE_CLIENT)
+        );
+        assert!(
+            index
+                .lookup("A")
+                .iter()
+                .any(|occ| occ.profiles == PROFILE_SERVER)
+        );
+
+        index.remove_file(uri);
+        assert!(index.class_parent_in_profile("A", PROFILE_CLIENT).is_none());
+        assert!(index.class_parent_in_profile("A", PROFILE_SERVER).is_none());
+        assert!(index.class_parent_in_profile("A", PROFILE_BOTH).is_none());
+        assert!(!index.class_parents.contains_key("A"));
+    }
+
+    #[test]
+    fn modded_class_does_not_override_origin_parent_per_profile() {
+        let base_uri = "file:///base/A.c";
+        let mod_uri = "file:///mod/A.c";
+        let mut index = SymbolIndex::default();
+        apply(&mut index, base_uri, "class A : Base {}\n", "m");
+        let mod_code = "#ifdef SERVER\nmodded class A extends ServerBase { void M() {} }\n#else\nmodded class A { void M() {} }\n#endif\n";
+        index.index_text_multi_profiles(mod_uri, mod_code, &profile_sets(), true, Some("m".to_string()));
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_CLIENT).as_deref(),
+            Some("Base")
+        );
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_SERVER).as_deref(),
+            Some("ServerBase")
+        );
+
+        index.remove_file(mod_uri);
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_CLIENT).as_deref(),
+            Some("Base")
+        );
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_SERVER).as_deref(),
+            Some("Base")
+        );
+        index.index_text_multi_profiles(mod_uri, mod_code, &profile_sets(), true, Some("m".to_string()));
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_CLIENT).as_deref(),
+            Some("Base")
+        );
+        assert_eq!(
+            index.class_parent_in_profile("A", PROFILE_SERVER).as_deref(),
+            Some("ServerBase")
+        );
+    }
+
+    #[test]
+    fn dedup_merges_profile_masks_for_duplicate_declarations() {
+        let code = "class X : Base { void M() {} }\n";
+        let program = super::parse_program(code, &HashSet::new()).expect("parse");
+        let mut data = FileIndexData {
+            uri: "file:///x.c".to_string(),
+            ..Default::default()
+        };
+        super::index_program_into(&program, &mut data, true, true, PROFILE_CLIENT);
+        super::index_program_into(&program, &mut data, true, true, PROFILE_SERVER);
+        data.dedup();
+        assert_eq!(data.symbols.len(), 2);
+        assert!(
+            data.symbol_profiles.iter().all(|mask| *mask == PROFILE_BOTH),
+            "{:?}",
+            data.symbol_profiles
+        );
+        assert_eq!(data.usages.len(), 1);
+        assert!(
+            data.usage_profiles.iter().all(|mask| *mask == PROFILE_BOTH),
+            "{:?}",
+            data.usage_profiles
+        );
+        assert!(data.usages.iter().all(|usage| usage.profiles == PROFILE_BOTH));
+        assert_eq!(data.class_parent_ops.len(), 1);
+        assert_eq!(data.class_parent_profiles, vec![PROFILE_BOTH]);
+        assert_eq!(data.class_decl_parents.len(), 1);
+        assert_eq!(data.class_decl_parent_masks, vec![PROFILE_BOTH]);
+    }
 }
 
 #[cfg(test)]
@@ -4676,6 +5184,8 @@ class X
         );
         assert!(index.lookup("ServerMethod").iter().any(|o| o.symbol.parent.as_deref() == Some("X")));
         assert!(index.lookup("ClientMethod").iter().any(|o| o.symbol.parent.as_deref() == Some("X")));
+        assert_eq!(index.lookup("ServerMethod")[0].profiles, super::PROFILE_BOTH);
+        assert_eq!(index.lookup("ClientMethod")[0].profiles, super::PROFILE_BOTH);
         assert_eq!(
             index.preferred_module_for_uri("file:///mod/X.c").as_deref(),
             Some("/mod/config.cpp")
