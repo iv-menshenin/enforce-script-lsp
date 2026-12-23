@@ -16,10 +16,10 @@ enforce-script-lsp/
 ├── CONTRIBUTING.md         # General contributor guide
 ├── IMPLEMENTATION.md       # Short architecture overview and extension points
 ├── README.md               # User-facing documentation with quick start
-├── docs/                   # Research notes and calibration matrices (docs/research/)
+├── docs/                   # Research notes/calibration (docs/research/), plans (docs/plans/), decisions.md
 ├── examples/tutorial-mod/  # Bundled tutorial fixture (+ examples/tutorial-deps/)
 ├── editor/vscode/          # Local VS Code/Cursor extension (settings → initializationOptions)
-├── tools/                  # lsp_query.py (headless LSP CLI), perf_report.py
+├── tools/                  # lsp_query.py (headless LSP CLI), perf_report.py, e2e/check_regression.py
 └── src/
     ├── main.rs            # Entry point (~15 lines)
     ├── lexer.rs           # Tokenizer + preprocessor (#ifdef/#ifndef/#else/#endif)

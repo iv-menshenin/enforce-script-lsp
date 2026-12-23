@@ -18,7 +18,8 @@ in the LSP `initialize` request (`rootUri`/`workspaceFolders` and
 5. [Editor setup recipes](#5-editor-setup-recipes)
 6. [Feature tour](#6-feature-tour)
 7. [Troubleshooting: problems and solutions](#7-troubleshooting-problems-and-solutions)
-8. [Extending the server](#8-extending-the-server)
+8. [Recipes for agents and scripts (CLI, JSON, batch)](#8-recipes-for-agents-and-scripts-cli-json-batch)
+9. [Extending the server](#9-extending-the-server)
 
 ---
 
@@ -798,7 +799,120 @@ The fixtures show every feature without needing a DayZ installation.
 
 ---
 
-## 8. Extending the server
+## 8. Recipes for agents and scripts (CLI, JSON, batch)
+
+`/opt/enf-lsp/lsp_query.py` is kept in sync with `tools/lsp_query.py` at deploy time. Use it
+as the single entry point for scripted investigations and keep `ENF_LSP_BIN` pointing at the
+deployed server or a fresh build.
+
+### Base rules
+
+- `--root` must be the monorepo/workspace root (where `.vscode/settings.json` and `src/mods`
+  live): scopes, `requiredAddons` and `dependencyRoots` are resolved from it. A single mod
+  folder hides sibling modules and may produce different diagnostics.
+- Pass `--profile client|server` explicitly for `#ifdef` code (`diagnostics`/`rename` are
+  strictly active-profile). Navigation inside an inactive `#ifdef` branch automatically uses
+  the alternate profile AST; `diagnostics` of a file wrapped in `#ifdef SERVER` are empty
+  without `--profile server` (expected).
+- For more than one request use one LSP session: `--batch-jsonl` (init ~1.2–2.5 s, then
+  requests in milliseconds). A full 386-file batch diagnostics run takes ~2–3 s warm.
+- `--json` for machine parsing (`result`, `resolved`, `hint`, `warning`, `enclosing`,
+  `files`, `count`); `--verbose` when root/settings/profile resolution looks wrong;
+  `--no-cache` to rule out a stale dependency snapshot.
+
+### Finding symbols (`workspace/symbol`)
+
+- `symbols <query>` is a global substring search (project-first, cap 200; unrelated classes
+  are expected). Narrow it: `--exact`, `--scope root|deps|all`, `--kind`, `--module NAME`,
+  `--limit N` (0 = 200, max 1000).
+- Member of a class: `symbols Class.Method` or `symbols Method --class Class` — searches
+  `Class` and its ancestors (including implicit `Class`; `origin|parent × inherit|modded`,
+  plain before modded) and **not descendants**. Member matching is substring by default
+  (`--exact` for exact name; exact matches rank first).
+- `ItemBase.Cast` / `PlayerBase.Cast` → `Cast (Class) [parent:inherit] [dep:scripts]
+  .../1_core/proto/enscript.c:94:15`.
+- `Class.Member` with no such member → empty + hint (`--container`, `--scope`,
+  `implementation`). `--container NAME` is exact `containerName` without hierarchy; do not
+  combine `--class` and `--container`.
+- Duplicate class names without a file (`OSD_QuestInstance` in legacy `OneShot` vs
+  `OneShotDevaliada`): results are labelled by module and scoped per module; narrow with
+  `--module OneShotDevaliada`.
+- Dotted enum variants (`ObjIntersect.View`) fall back to global name search; `--class` is
+  for classes only.
+- `symbols` returns declarations, not usages. Confirm with `hover`/`goto` (or `resolved:` on
+  `references`); for override families use `implementation` from the base declaration.
+
+### Navigation and visibility scope
+
+- `hover`/`goto`/`type-definition`/`completion`/diagnostics resolve in the file's **input
+  scope**: its module + transitive `requiredAddons` + `dependencyRoots`. Unrelated sibling
+  modules are hidden.
+- `references`/`implementation`/`incoming-calls`/`outgoing-calls`/`rename` use the
+  declaration module's closure + **dependent modules** + `dependencyRoots`: a base method in
+  `OneShotDevaliada` sees usages/overrides in `tR_Custom`, but not in unrelated legacy
+  `OneShot`; from a `tR_Custom` override the base module is visible too.
+- `--enclosing` adds `[Class.Method]` context; `--files`/`--count` aggregate. Put the cursor
+  on an identifier name (not a type/modifier); `--follow-declaration` jumps from a signature
+  position to the symbol name.
+- `implementation` from an override shows only implementations below that class; call it on
+  the base declaration to see the whole override family.
+- `rename` is dry-run by default (prints edits across dependent modules, including
+  `tR_Custom`); inspect the list before `--apply`. Dependency-root symbols are never renamed.
+- Call hierarchy limitations: methods/functions only; chained calls
+  (`GetGame().GetWorkspace().CreateWidgets(...)`, `Target.Cast(...)`) have no resolved
+  receiver identity; dependency-root usages require `--index-dependency-usages`.
+
+### Diagnostics and duplicates
+
+- Diagnostics follow the active profile and input scope. Duplicate plain classes:
+  project+project (including one-way `A requires B`) → ERROR on both; project+dependency →
+  project file only; dependency files stay suppressed; `modded class` and mutually exclusive
+  `#ifdef` branches are not duplicates; files outside `config.cpp` are not flagged.
+- New `Unknown type`/`Undefined identifier` in a module that uses a class from a sibling
+  module usually means a missing `requiredAddons[]` entry in `config.cpp` — check the module
+  graph before calling it an LSP regression (`botorama` `loadout` → `dmAISurvivorBase` is a
+  known example, see `docs/decisions.md`).
+- Verify `#ifdef`-specific behavior in both profiles: parents/members can differ
+  (`Man`, `ExpansionAirdropContainerBase`).
+
+### Copy-ready commands
+
+```bash
+L=/opt/enf-lsp/lsp_query.py
+R=/home/devalio/dayz/Work/dayz-devaliada
+
+$L --root $R --profile server --json symbols OSD_ObjectiveDispatch.Check
+$L --root $R --profile server --json symbols Check --exact --scope root
+$L --root $R --profile server --json symbols Cancel --class OSD_QuestInstance --module OneShotDevaliada --exact
+$L --root $R --profile server --json symbols Check --kind method --limit 3
+$L --root $R --profile server --json symbols Class.Check       # result: [] + hint
+$L --root $R --profile server --json symbols ObjIntersect.View  # dotted enum fallback
+
+$L --root $R --profile server references src/mods/OneShotDevaliada/4_World/OSD_ObjectiveDispatch.c 35 14 --enclosing
+$L --root $R --profile server implementation src/mods/OneShotDevaliada/4_World/OSD_ObjectiveDispatch.c 35 14 --enclosing
+$L --root $R --profile server incoming-calls src/mods/OneShotDevaliada/4_World/OSD_ObjectiveDispatch.c 35 14
+$L --root $R --profile server rename src/mods/OneShotDevaliada/4_World/OSD_ObjectiveDispatch.c 35 14 NewName  # dry-run
+
+printf '%s\n' \
+ '{"id":1,"cmd":"symbols","query":"OSD_ObjectiveDispatch.Check","exact":true}' \
+ '{"id":2,"cmd":"symbols","query":"Check","exact":true,"scope":"root"}' \
+ '{"id":3,"cmd":"references","file":"src/mods/OneShotDevaliada/4_World/OSD_ObjectiveDispatch.c","line":35,"col":14,"enclosing":true}' \
+ | $L --root $R --profile server --batch-jsonl
+```
+
+Batch fields: `id`, `cmd`, `file`, `line`, `col`, `query`, `limit`, `scope`, `class`,
+`container`, `module`, `exact`, `kind`, `new_name`, `apply`, `profile`, `enclosing`, `files`,
+`count`, `follow_declaration`. A failed line returns `ok:false` and the session continues.
+Extended `symbols` entries carry `origin` (`project`/`dep`), `module`, and (for hierarchy)
+`relation` (`origin`/`parent`) + `declaration` (`inherit`/`modded`); an empty `Class.X` adds
+`hint`, an old-server fallback adds `warning`.
+
+For automated old-vs-new diagnostics and perf checks across repositories, see
+`tools/e2e/check_regression.py` (see its `--help`).
+
+---
+
+## 9. Extending the server
 
 Development details live in `AGENTS.md` (exhaustive) and `IMPLEMENTATION.md` (short
 overview). Typical workflow:

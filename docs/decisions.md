@@ -1,0 +1,104 @@
+# Журнал решений и ограничений (`enforce-script-lsp`)
+
+Короткие записи о принятых развилках, чтобы новые агенты не переоткрывали их заново.
+План и требования по последней крупной задаче:
+[`docs/plans/workspace-symbols-scope-and-class-hierarchy.md`](plans/workspace-symbols-scope-and-class-hierarchy.md),
+[`docs/plans/workspace-symbols-scope-and-class-hierarchy-requirements.md`](plans/workspace-symbols-scope-and-class-hierarchy-requirements.md).
+
+## Visibility scope (модули и `requiredAddons`)
+
+- **Решение.** Модуль файла = ближайший `config.cpp` вверх по директории. Input scope файла =
+  `{module} ∪ transitive(requiredAddons) ∪ dependencyRoots`; файлы вне `config.cpp` — fallback
+  на полный scope. Reverse scope = `{module} ∪ dependent modules` (модули, чей closure содержит
+  `module`) `∪ dependencyRoots`. Для `references`/`implementation`/call hierarchy/`rename`
+  используется union input+reverse от **модуля объявления** (база `OneShotDevaliada` видит
+  `tR_Custom`; unrelated sibling `OneShot` не видит). Без файла (`workspace/symbol`) — все
+  проектные модули + `dependencyRoots`.
+- **Почему.** `requiredAddons` задаёт реальную видимость модулей в монорепозитории; глобальный
+  env маскировал отсутствующие зависимости и legacy-копии, а forward-only scope терял
+  override/usages в зависимых модах.
+- **Проверка.** `src/workspace.rs` (`ModuleScope`, `input_scope_for_path`,
+  `reverse_scope_for_module`, `symbol_query_scope_for_module`), тесты графа
+  `OneShot`/`OneShotDevaliada`/`tR_Custom`, E2E `references` 5 локаций (включая `tR_Custom`).
+
+## Дубликаты plain-классов
+
+- **Решение.** ERROR на объявлениях в видимом активном профиле: project+project (включая
+  одностороннюю зависимость `A requires B`, scope = `symbol_query_scope_for_module`) — на
+  обоих; project+dependency — только на проектном; dependency+dependency — без диагностик;
+  вне `config.cpp`/нескомпилированные — без шума. `modded class` и взаимоисключающие
+  `#ifdef`-ветки не дубли. Сравнение URI — через `same_uri` (percent-encoding `%40` vs `@`).
+- **Почему.** Enforce не допускает два plain-класса с одним именем в одной области видимости;
+  старые дубли в `dayz-devaliada` (`OneShot` vs `OneShotDevaliada`/`tR_Custom`) лежат в
+  независимых dependency-вселенных и не конфликтуют.
+
+## `Class.Method` / `--class` / `--container`
+
+- **Решение.** `A.Method` ≡ `--class A` + имя: объявления в `A` (plain `origin:inherit`,
+  modded `origin:modded`), затем все предки по effective `extends` до неявного `Class`
+  (`parent:inherit`/`parent:modded`, от ближайшего к дальнему). Вниз к потомкам не идём.
+  `Class` — standalone: только сам `Class` + `modded class Class`. Класс матчится точно
+  (case-insensitive), член — обычный `exact/prefix/substring` (exact первым), `--exact` —
+  только точное имя. `--container` — строгий `containerName` без иерархии; `--class` +
+  `--container` — ошибка. Без файла при дубликатах класса — per-module scopes с меткой
+  `module`, `--module` сужает. Классификация `inherit|modded` — по span члена внутри
+  `modded`-декларации класса (plain+modded в одном файле работают).
+- **Почему.** `ItemBase.Cast` реально резолвится в `Class.Cast`; показывать предков полезно,
+  потомки — шум (для них `implementation`/глобальный `symbols`). `Class.Check` не должен
+  превращаться в глобальный поиск по всем классам.
+- **Ограничение.** `--class` для enum не поддерживается (используй dotted `Enum.Variant` —
+  fallback на глобальный поиск); `symbols View --container Enum` не найдёт вариант, т.к.
+  indexed имя квалифицированное `Enum.View`.
+
+## `workspace/symbol` и CLI
+
+- **Решение.** Стандартный `workspace/symbol` возвращает только `SymbolInformation[]`
+  (project-first ранжирование `(match_quality, origin, name, uri, pos)`, cap 200 после
+  фильтров, `Class.Method`-семантика, без extra-полей/hint). Расширенные фильтры
+  (`scope/class/container/module/exact/kind/limit`) и поля
+  (`origin/module/relation/declaration/hint`) идут через `workspace/executeCommand`
+  `enforceScriptLsp.workspaceSymbols` (валидация → JSON-RPC `invalid_params`).
+  CLI использует custom-команду при **любом** расширенном флаге, включая `--limit`, и для
+  dotted `Class.Method`; голый `symbols <query>` — стандартный запрос. Fallback на старый
+  сервер — с `warning` (cap 200 мог отрезать; `--class` деградирует до exact-container).
+- **Почему.** Не ломать LSP-клиенты; дать CLI/агентам воспроизводимые фильтры/классификацию.
+- **Деплой.** После деплоя бинарника синхронизировать `/opt/enf-lsp/lsp_query.py` с
+  `tools/lsp_query.py` (иначе агенты не увидят новые флаги).
+
+## Профили и layered env
+
+- **Решение.** Индекс хранит client/server-маски объявлений/usages/class-parent ops/decl
+  parents/templates/aliases (кэш формата **v7**); `class_parents` — per-profile; навигация в
+  неактивной `#ifdef`-ветке использует alt-профиль. Scoped occurrences для
+  references/rename/call hierarchy резолвятся в query scope+профиле через `by_usage` +
+  переиспользуемый `ScopeView` (`*_in_scope_with_view`), а не из глобального `by_identity`
+  (legacy/тесты; `resolve_identities`/`ensure_identities` не вызываются из build/LSP).
+- **Layered env:** общий dependency-base `Arc<GlobalEnvironment>` на профиль + маленький
+  project-overlay на scope (только видимые non-dependency occurrences; `masked_classes`
+  скрывает base-plain, но сохраняет разрешённые dependency `modded class`-члены;
+  semantic — через accessor-методы, pub-поля = overlay). Кэш: base once per profile,
+  overlay LRU 16 ключ `(module, profile)`. Reanalysis открытых документов сортируется по
+  модулю, устаревший debounced reindex делает early-abort.
+- **Почему.** Полный env на каждый `(module, profile)` давал 1500+ сборок по ~190 мс и
+  batch wall ×120; layered держит batch ~2–3 с и RSS ±10%.
+- **Ограничение.** В base dep-vs-dep duplicate plain-классы (в одном профиле) выбираются
+  детерминированно по URI без preferred-module tier; в текущих репозиториях таких дублей
+  в активном профиле нет (они `#ifdef`-взаимоисключающие). При появлении — расширять base
+  выбором по tier.
+
+## Известные обоснованные отличия диагностики
+
+- **botorama `src/loadout/4_World/dmLoadoutApplier.c:84,259`**: 4 warning (`Unknown type` +
+  `Undefined identifier` `dmAISurvivorBase`) в обоих профилях. `dmAISurvivorBase` объявлен в
+  `src/core` (`dmBotorama_Core`), но `src/loadout/config.cpp` `requiredAddons` =
+  `dmBotorama_Cons`, `dmBotorama_Reg` (без Core; Core зависит от Loadout). Новый input scope
+  честно показывает отсутствие зависимости; правка конфигов botorama — вне LSP-задачи.
+
+## Процесс
+
+- Фидбэк и планы — в `feedback/` и `docs/plans/`; перед крупными изменениями фиксировать
+  requirements/план, после — обновлять «Что сделано» и `feedback/index.md`.
+- Регрессия: `tools/e2e/check_regression.py` (old-vs-new diagnostics + perf по репозиториям);
+  E2E-прогоны и baseline-локации — в `/tmp/opencode/e2e-*` (или в `tools/e2e/`).
+- Не коммитить фичу без PASS E2E/ревью; при деплое фиксировать sha256 бинарника и CLI,
+  перезапускать старый `--stdio` процесс.
