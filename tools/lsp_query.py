@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Query the Enforce Script LSP for diagnostics, navigation, symbols, or rename.
+"""Query the Enforce Script LSP for diagnostics, navigation, symbols, rename, or call hierarchy.
 
 Usage:
   lsp_query.py diagnostics <file> [--root DIR]
   lsp_query.py goto <file> <line> <col> [--root DIR]
   lsp_query.py hover <file> <line> <col> [--root DIR]
-  lsp_query.py references <file> <line> <col> [--root DIR]
-  lsp_query.py implementation <file> <line> <col> [--root DIR]
+  lsp_query.py references <file> <line> <col> [--root DIR] [--files|--count] [--enclosing]
+  lsp_query.py implementation <file> <line> <col> [--root DIR] [--files|--count] [--enclosing]
   lsp_query.py type-definition <file> <line> <col> [--root DIR]
   lsp_query.py document-symbols <file> [--root DIR]
   lsp_query.py symbols <query> [--root DIR] [--limit N]
@@ -16,6 +16,31 @@ Usage:
   lsp_query.py code-action <file> <line> [--root DIR]
   lsp_query.py incoming-calls <file> <line> <col> [--root DIR]
   lsp_query.py outgoing-calls <file> <line> <col> [--root DIR]
+  lsp_query.py --batch-jsonl [--root DIR] < requests.jsonl
+
+Output modes:
+  --json             single JSON line: {"cmd","ok","result", optional "resolved",
+                     "hint","followed_from","enclosing","files","count"}.
+  --batch-jsonl      JSONL requests from stdin, one JSON response per line, all in
+                     one LSP session (initialize/index once). Request fields: id,
+                     cmd, file (relative to --root or absolute), line, col, query,
+                     limit, new_name, apply, profile, enclosing, files, count,
+                     follow_declaration; unknown/mistyped fields return ok:false for
+                     that line and processing continues.
+  --files / --count  for references/implementation: group locations per file
+                     (N  path) or print only the total (also available as JSON
+                     fields "files"/"count" and batch request fields).
+  --enclosing        for references/implementation: append the nearest enclosing
+                     symbol, e.g. "path/File.c:12:9  [Class.Method]" (also JSON
+                     field "enclosing" / batch field "enclosing").
+  --follow-declaration  if the position is inside a declaration signature (return
+                     type/modifiers), query the symbol name position instead.
+  references         starts with a "resolved: ..." summary of the symbol at the
+                     query position (JSON field "resolved").
+
+Exit code: non-zero for a failed single request (errors are printed to stderr as
+"lsp_query error: ..."); in --batch-jsonl each failed line has ok:false and the
+process keeps going.
 
 `line`/`col` are 1-based. Without `--root`, the workspace root is detected
 automatically from the target file: the nearest enclosing git repository root,
