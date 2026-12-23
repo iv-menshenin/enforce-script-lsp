@@ -13,7 +13,8 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 use crate::lexer::Lexer;
 use crate::index::{
     has_preprocessor_directives, identity_for_callable, mentions_any_define, IndexedSymbol,
-    IndexedUsage, SymbolIndex, UsageRole, PROFILE_BOTH, PROFILE_CLIENT, PROFILE_SERVER,
+    IndexedUsage, ScopeView, SymbolIndex, UsageRole, PROFILE_BOTH, PROFILE_CLIENT,
+    PROFILE_SERVER,
 };
 use crate::lint::{lint, LintConfig, LintIssue};
 use crate::perf_log::{event, ms, trim_memory};
@@ -1187,11 +1188,23 @@ impl Backend {
             let guard = workspace.read().unwrap();
             guard.as_ref().map(|ws| ws.layout_index.clone())
         };
+        let layout_input_scope = {
+            let guard = workspace.read().unwrap();
+            match (guard.as_ref(), uri_path_buf(uri)) {
+                (Some(ws), Some(path)) => Some(ws.input_scope_for_path(&path)),
+                _ => None,
+            }
+        };
         let t = Instant::now();
         let mut diagnostics: Vec<Diagnostic> = {
             let index_guard = symbol_index.read().unwrap();
             let index = index_guard.as_ref();
-            let class_exists = |name: &str| index.map_or(true, |idx| idx.class_exists(name));
+            let view = index.map(|idx| {
+                let scope = layout_input_scope
+                    .unwrap_or_else(|| idx.global_scope());
+                ScopeView::new(idx, scope, active_profile)
+            });
+            let class_exists = |name: &str| view.as_ref().map_or(true, |v| v.class_exists(name));
             let reference_fields = |name: &str| {
                 index
                     .map(|idx| idx.reference_field_names(name))
@@ -1397,8 +1410,8 @@ impl Backend {
         };
         diagnostics.extend(modded_diags);
         let duplicate_diags = {
-            let index_guard = symbol_index.read().unwrap();
             let workspace_guard = workspace.read().unwrap();
+            let index_guard = symbol_index.read().unwrap();
             match (index_guard.as_ref(), workspace_guard.as_ref()) {
                 (Some(index), Some(ws)) => {
                     let scope = Url::parse(uri)
@@ -1520,12 +1533,25 @@ impl Backend {
                 return layout_items;
             }
         }
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
+        let index_guard = self.symbol_index.read().unwrap();
+        let index_ref = index_guard.as_ref();
         let doc_guard = self.documents.get(uri);
         let doc_ref: Option<&DocumentData> = doc_guard.as_deref();
         // Member access: `obj.` → offer the members of `obj`'s type (not everything).
         if let Some(doc) = doc_ref {
             for candidate in nav_doc_variants(doc, position) {
-                let member_items = self.member_completions(candidate, position);
+                let profile = nav_candidate_profile(doc, candidate, active_profile);
+                let member_items = self.member_completions(
+                    uri,
+                    candidate,
+                    index_ref,
+                    workspace_ref,
+                    profile,
+                    position,
+                );
                 if !member_items.is_empty() {
                     return member_items;
                 }
@@ -1594,13 +1620,23 @@ impl Backend {
         // shows the current class's members first, then its ancestors', then
         // globals — members of unrelated classes are excluded (strict namespace).
         let selected = doc_ref.map(|doc| preferred_nav_doc(doc, position));
+        let selected_profile = doc_ref
+            .map(|doc| {
+                let selected = preferred_nav_doc(doc, position);
+                nav_candidate_profile(doc, selected, active_profile)
+            })
+            .unwrap_or(active_profile);
+        let view = index_ref.map(|index| {
+            let scope = input_scope_for_uri(index, workspace_ref, uri);
+            ScopeView::new(index, scope, selected_profile)
+        });
         let chain: Vec<String> = {
             let class = selected
                 .and_then(|doc| doc.program.as_ref())
                 .and_then(|program| enclosing_class(program, position));
             match class {
-                Some(c) => match self.symbol_index.read().unwrap().as_ref() {
-                    Some(index) => ancestry_chain(&c, index),
+                Some(c) => match view.as_ref() {
+                    Some(view) => view.ancestry_chain(&c),
                     None => vec![c],
                 },
                 None => Vec::new(),
@@ -1609,9 +1645,11 @@ impl Backend {
 
         // 1. Class members: the current class, then each ancestor, in order.
         for class in &chain {
-            if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-                for occs in index.by_name.values() {
-                    if let Some(occ) = occs.iter().find(|o| is_class_member_of(&o.symbol, class))
+            if let Some(view) = view.as_ref() {
+                for occs in view.index().by_name.values() {
+                    if let Some(occ) = occs
+                        .iter()
+                        .find(|o| view.is_visible(o) && is_class_member_of(&o.symbol, class))
                         && seen.insert(occ.symbol.name.clone())
                     {
                         items.push(symbol_to_completion(&occ.symbol));
@@ -1628,9 +1666,11 @@ impl Backend {
         }
 
         // 2. Globals (classes, enums, typedefs, functions, globals, enum variants).
-        if let Some(index) = self.symbol_index.read().unwrap().as_ref() {
-            for (name, occs) in &index.by_name {
-                if let Some(occ) = occs.iter().find(|o| o.symbol.parent.is_none())
+        if let Some(view) = view.as_ref() {
+            for (name, occs) in &view.index().by_name {
+                if let Some(occ) = occs
+                    .iter()
+                    .find(|o| view.is_visible(o) && o.symbol.parent.is_none())
                     && seen.insert(name.clone())
                 {
                     items.push(symbol_to_completion(&occ.symbol));
@@ -1699,13 +1739,18 @@ impl Backend {
                 }
             }
         } else {
+            let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+            let workspace_guard = self.workspace.read().unwrap();
+            let workspace_ref = workspace_guard.as_ref();
             let index_guard = self.symbol_index.read().unwrap();
             if let Some(index) = index_guard.as_ref() {
+                let scope = input_scope_for_uri(index, workspace_ref, uri);
+                let view = ScopeView::new(index, scope, active_profile);
                 let mut names: Vec<String> = Vec::new();
                 for (name, occs) in &index.by_name {
                     if occs
                         .iter()
-                        .any(|o| o.symbol.kind == SymbolKind::Class)
+                        .any(|o| o.symbol.kind == SymbolKind::Class && view.is_visible(o))
                         && name.to_ascii_lowercase().starts_with(&partial_lower)
                     {
                         names.push(name.clone());
@@ -1728,15 +1773,19 @@ impl Backend {
 
     /// Go-to-definition on a resolved `CreateWidgets("...")` path (→ layout
     /// file) or `FindAnyWidget("...")` widget name (→ widget in the bound layout).
-    fn widget_reference_location(&self, doc: &DocumentData, position: Position) -> Option<Location> {
+    fn widget_reference_location(
+        &self,
+        doc: &DocumentData,
+        position: Position,
+        ws: Option<&Workspace>,
+    ) -> Option<Location> {
         let line = position.line as usize + 1;
         let column = position.character as usize + 1;
         let reference = doc
             .widget_refs
             .iter()
             .find(|r| span_contains(&r.span, line, column))?;
-        let guard = self.workspace.read().unwrap();
-        let ws = guard.as_ref()?;
+        let ws = ws?;
         match reference.kind {
             WidgetRefKind::LayoutPath => {
                 let path = ws.layout_index.file_path(&reference.value)?;
@@ -1769,9 +1818,14 @@ impl Backend {
         let (key, value) = layout_attribute_value_at(&doc.text, position)?;
         match key.as_str() {
             "scriptclass" => {
+                let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+                let workspace_guard = self.workspace.read().unwrap();
+                let workspace_ref = workspace_guard.as_ref();
                 let index_guard = self.symbol_index.read().unwrap();
                 let index = index_guard.as_ref()?;
-                find_type_definition_location(&value, uri, index)
+                let scope = input_scope_for_uri(index, workspace_ref, uri);
+                let view = ScopeView::new(index, scope, active_profile);
+                find_type_definition_location(&value, uri, &view)
             }
             "layout" => {
                 let guard = self.workspace.read().unwrap();
@@ -1803,26 +1857,35 @@ impl Backend {
 
     /// Member access completion: `obj.` resolves `obj`'s type and offers its
     /// fields/methods (including inherited), instead of returning everything.
-    fn member_completions(&self, doc: &DocumentData, position: Position) -> Vec<CompletionItem> {
+    fn member_completions(
+        &self,
+        uri: &str,
+        doc: &DocumentData,
+        index: Option<&SymbolIndex>,
+        workspace: Option<&Workspace>,
+        profile: u8,
+        position: Position,
+    ) -> Vec<CompletionItem> {
         let Some(program) = doc.program.as_ref() else {
             return Vec::new();
         };
         let Some((object_expr, partial)) = find_member_access_at(program, position) else {
             return Vec::new();
         };
-
-        let index_guard = self.symbol_index.read().unwrap();
-        let Some(index) = index_guard.as_ref() else {
+        let Some(index) = index else {
             return Vec::new();
         };
 
+        let scope = input_scope_for_uri(index, workspace, uri);
+        let view = ScopeView::new(index, scope, profile);
         // Resolve the object expression's type (handles `obj.method().` chains).
         let enclosing = enclosing_class(program, position);
-        let Some(type_name) = resolve_expr_type(object_expr, doc, index, enclosing.as_deref()) else {
+        let Some(type_name) = resolve_expr_type(object_expr, doc, &view, enclosing.as_deref())
+        else {
             return Vec::new();
         };
 
-        collect_members(&type_name, index, doc, partial)
+        collect_members(&type_name, &view, doc, partial)
     }
 
     fn get_hover_traced(
@@ -1833,14 +1896,22 @@ impl Backend {
         let Some(doc) = self.documents.get(uri) else {
             return (None, HoverTrace::miss("document", "document_not_open", None));
         };
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
         let mut preferred_trace: Option<HoverTrace> = None;
         let lenient = self.lenient_member_scope.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
+        let index_guard = self.symbol_index.read().unwrap();
+        let index_ref = index_guard.as_ref();
         for candidate in nav_doc_variants(&doc, position) {
+            let profile = nav_candidate_profile(&doc, candidate, active_profile);
             let (hover, trace) = Self::get_hover_traced_in_doc(
                 uri,
                 candidate,
                 position,
-                &self.symbol_index,
+                index_ref,
+                workspace_ref,
+                profile,
                 lenient,
             );
             if hover.is_some() {
@@ -1861,7 +1932,9 @@ impl Backend {
         uri: &str,
         doc: &DocumentData,
         position: Position,
-        symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
+        index: Option<&SymbolIndex>,
+        workspace: Option<&Workspace>,
+        profile: u8,
         lenient: bool,
     ) -> (Option<Hover>, HoverTrace) {
         let Some(symbol_name) = find_symbol_at_position(&doc.text, position) else {
@@ -1870,21 +1943,22 @@ impl Backend {
                 HoverTrace::miss("symbol", "position_out_of_bounds_or_not_identifier", None),
             );
         };
+        let view = index.map(|idx| {
+            let scope = input_scope_for_uri(idx, workspace, uri);
+            ScopeView::new(idx, scope, profile)
+        });
 
         // 1. Member access (`obj.name`): resolve via the OBJECT's type.
         if let Some(program) = doc.program.as_ref()
             && let Some((object_expr, member)) = find_member_access_at(program, position)
         {
-            let Some(index_guard) = symbol_index.read().ok() else {
-                return (None, HoverTrace::miss("member_access", "index_lock_failed", Some(&member)));
-            };
-            let Some(index) = index_guard.as_ref() else {
+            let Some(view) = view.as_ref() else {
                 return (None, HoverTrace::miss("member_access", "index_not_ready", Some(&member)));
             };
             let enclosing = enclosing_class(program, position);
             let is_super = matches!(object_expr, Expression::Super(_));
             let Some(type_name) =
-                resolve_expr_type(object_expr, &doc, index, enclosing.as_deref())
+                resolve_expr_type(object_expr, &doc, view, enclosing.as_deref())
             else {
                 return (
                     None,
@@ -1893,7 +1967,7 @@ impl Backend {
             };
             if is_super {
                 if let Some(occ) =
-                    find_member_in_hierarchy_skip_uri(&type_name, member, index, uri)
+                    find_member_in_hierarchy_skip_uri(&type_name, member, view, uri)
                 {
                     return (
                         Some(symbol_to_hover(&occ.symbol)),
@@ -1907,12 +1981,12 @@ impl Backend {
                 );
             }
             let object_type =
-                resolve_expr_type_ref(object_expr, &doc, index, enclosing.as_deref());
+                resolve_expr_type_ref(object_expr, &doc, view, enclosing.as_deref());
             if let Some(symbol_table) = doc.symbol_table.as_ref()
                 && let Some(symbol) = symbol_table.lookup_in_class(&type_name, member)
             {
                 let display = match object_type.as_ref() {
-                    Some(receiver) => substituted_member_symbol(symbol, receiver, &doc, index),
+                    Some(receiver) => substituted_member_symbol(symbol, receiver, &doc, view),
                     None => symbol.clone(),
                 };
                 return (
@@ -1920,10 +1994,10 @@ impl Backend {
                     HoverTrace::hit("member_access_doc", member).with_type(&type_name),
                 );
             }
-            if let Some(occ) = find_member_in_hierarchy(&type_name, member, index) {
+            if let Some(occ) = find_member_in_hierarchy(&type_name, member, view) {
                 let display = match object_type.as_ref() {
                     Some(receiver) => {
-                        substituted_member_symbol(&occ.symbol, receiver, &doc, index)
+                        substituted_member_symbol(&occ.symbol, receiver, &doc, view)
                     }
                     None => occ.symbol.clone(),
                 };
@@ -1958,15 +2032,12 @@ impl Backend {
             && let Some(name) = class_name_at(program, position, &symbol_name)
             && is_modded_class_doc(&name, &doc)
         {
-            let Some(index_guard) = symbol_index.read().ok() else {
-                return (None, HoverTrace::miss("modded_class_origin", "index_lock_failed", Some(&name)));
-            };
-            let Some(index) = index_guard.as_ref() else {
+            let Some(view) = view.as_ref() else {
                 return (None, HoverTrace::miss("modded_class_origin", "index_not_ready", Some(&name)));
             };
-            let best = index
+            let best = view
                 .lookup(&name)
-                .iter()
+                .into_iter()
                 .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
             if let Some(m) = best {
                 return (
@@ -1994,9 +2065,8 @@ impl Backend {
                     HoverTrace::hit("class_member_doc", &symbol_name),
                 );
             }
-            if let Some(index_guard) = symbol_index.read().ok()
-                && let Some(index) = index_guard.as_ref()
-                && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, index)
+            if let Some(view) = view.as_ref()
+                && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, view)
             {
                 return (
                     Some(symbol_to_hover(&occ.symbol)),
@@ -2017,17 +2087,15 @@ impl Backend {
 
         // 4. Cross-file: a global symbol; in lenient mode, also a same-named
         //    member of another class.
-        let Some(index_guard) = symbol_index.read().ok() else {
-            return (None, HoverTrace::miss("global", "index_lock_failed", Some(&symbol_name)));
-        };
-        let Some(index) = index_guard.as_ref() else {
+        let Some(view) = view.as_ref() else {
             return (None, HoverTrace::miss("global", "index_not_ready", Some(&symbol_name)));
         };
-        let matches = index.lookup(&symbol_name);
+        let matches = view.lookup(&symbol_name);
         let best = matches
             .iter()
+            .copied()
             .find(|m| is_definition_kind(&m.symbol.kind))
-            .or_else(|| if lenient { matches.first() } else { None });
+            .or_else(|| if lenient { matches.first().copied() } else { None });
         if let Some(m) = best {
             return (
                 Some(symbol_to_hover(&m.symbol)),
@@ -2205,9 +2273,12 @@ fn inlay_hint_label_key(label: &InlayHintLabel) -> String {
 /// Inlay hints merged from active and alternate-profile ASTs (deduplicated by
 /// position and label).
 fn inlay_hints_for_doc(
+    uri: &str,
     doc: &DocumentData,
+    workspace: Option<&Workspace>,
     index: Option<&SymbolIndex>,
     range: Range,
+    active_profile: u8,
 ) -> Option<Vec<InlayHint>> {
     let alt = doc.alternate.as_deref();
     let any_program = doc.program.is_some()
@@ -2217,11 +2288,18 @@ fn inlay_hints_for_doc(
     }
     let mut hints: Vec<InlayHint> = Vec::new();
     let mut seen: HashSet<((u32, u32), String)> = HashSet::new();
-    for source in std::iter::once(doc).chain(alt.into_iter()) {
+    let sources: Vec<(&DocumentData, u8)> = std::iter::once((doc, active_profile))
+        .chain(alt.map(|alt| (alt, opposite_profile_mask(active_profile))))
+        .collect();
+    for (source, profile) in sources {
         let Some(program) = source.program.as_ref() else {
             continue;
         };
-        for hint in document_inlay_hints(source, program, index, range) {
+        let view = index.map(|idx| {
+            let scope = input_scope_for_uri(idx, workspace, uri);
+            ScopeView::new(idx, scope, profile)
+        });
+        for hint in document_inlay_hints(source, program, view.as_ref(), range) {
             let key = (
                 (hint.position.line, hint.position.character),
                 inlay_hint_label_key(&hint.label),
@@ -2450,6 +2528,20 @@ fn symbol_to_completion(symbol: &crate::semantic::Symbol) -> CompletionItem {
 /// Convert a semantic symbol to a hover.
 fn symbol_to_hover(symbol: &crate::semantic::Symbol) -> Hover {
     symbol_to_hover_with_type(symbol, None)
+}
+
+/// Basic signature help for a callable symbol.
+fn signature_help_for_symbol(symbol: &Symbol) -> SignatureHelp {
+    SignatureHelp {
+        signatures: vec![SignatureInformation {
+            label: format!("{}()", symbol.name),
+            documentation: None,
+            parameters: None,
+            active_parameter: None,
+        }],
+        active_signature: Some(0),
+        active_parameter: None,
+    }
 }
 
 /// Like `symbol_to_hover`, but displays `type_override` when the expression's
@@ -2999,6 +3091,211 @@ fn preferred_nav_doc<'a>(doc: &'a DocumentData, position: Position) -> &'a Docum
     doc
 }
 
+/// Active `#ifdef` profile of a navigation candidate: the document itself uses
+/// the active profile, the alternate-profile AST uses the opposite profile.
+fn nav_candidate_profile(doc: &DocumentData, candidate: &DocumentData, active_profile: u8) -> u8 {
+    if std::ptr::eq(candidate, &*doc) {
+        active_profile
+    } else {
+        opposite_profile_mask(active_profile)
+    }
+}
+
+/// Owning module key (`config.cpp` path) of a file URI: workspace lookup first
+/// (authoritative for open/unsaved configs), index assignment as fallback.
+fn module_key_for_uri(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    uri: &str,
+) -> Option<String> {
+    if let Some(ws) = workspace
+        && let Some(path) = uri_path_buf(uri)
+        && let Some(module) = ws.module_key_for(&path)
+    {
+        return Some(module);
+    }
+    index
+        .module_for_uri(uri)
+        .map(str::to_string)
+        .or_else(|| index.preferred_module_for_uri(uri))
+}
+
+/// Input visibility scope of a file URI (module + transitive requiredAddons +
+/// dependency roots), falling back to the full index scope without a workspace.
+fn input_scope_for_uri(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    uri: &str,
+) -> ModuleScope {
+    if let Some(ws) = workspace
+        && let Some(path) = uri_path_buf(uri)
+    {
+        return ws.input_scope_for_path(&path);
+    }
+    index.global_scope()
+}
+
+/// Ranking tier of a declaration URI for identity declaration selection: the
+/// context module wins, then modules visible in the context input scope
+/// (dependencies + dependency roots), then everything else.
+fn module_tier_for_uri(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    context_module: Option<&str>,
+    input_scope: &ModuleScope,
+    uri: &str,
+) -> u8 {
+    let module = module_key_for_uri(index, workspace, uri);
+    if module.is_some() && module.as_deref() == context_module {
+        return 0;
+    }
+    if module
+        .as_deref()
+        .is_some_and(|m| input_scope.modules.contains(m))
+    {
+        return 1;
+    }
+    if workspace.is_some_and(|ws| {
+        uri_path_buf(uri).is_some_and(|path| ws.is_dependency_path(&path))
+    }) {
+        return 1;
+    }
+    2
+}
+
+/// Declaration URI of an identity visible in the query document's input scope
+/// and profile: for `m:Class:member` the plain/base declaration is preferred
+/// over `modded` overrides; for `g:name` the visible top-level definition.
+fn visible_identity_declaration_uri(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    context_uri: &str,
+    identity: &str,
+    input_scope: &ModuleScope,
+    profile: u8,
+) -> Option<String> {
+    let context_module = module_key_for_uri(index, workspace, context_uri);
+    let mut candidates: Vec<(u8, &IndexedSymbol)> = Vec::new();
+    if let Some(rest) = identity.strip_prefix("m:") {
+        if let Some((class_name, member)) = rest.split_once(':') {
+            for candidate_name in [member.to_string(), format!("{}.{}", class_name, member)] {
+                for occ in index.lookup(&candidate_name) {
+                    if occ.symbol.parent.as_deref() != Some(class_name) {
+                        continue;
+                    }
+                    if !matches!(
+                        occ.symbol.kind,
+                        SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
+                    ) {
+                        continue;
+                    }
+                    if !index.symbol_visible(occ, input_scope, profile) {
+                        continue;
+                    }
+                    let modded_only = index
+                        .class_decl_is_modded_in_profile(class_name, &occ.uri, profile)
+                        && !index.class_decl_is_plain_in(class_name, &occ.uri);
+                    candidates.push((modded_only as u8, occ));
+                }
+            }
+        }
+    } else if let Some(name) = identity.strip_prefix("g:") {
+        for occ in index.lookup(name) {
+            if occ.symbol.parent.is_none()
+                && is_definition_kind(&occ.symbol.kind)
+                && index.symbol_visible(occ, input_scope, profile)
+            {
+                let modded_only = occ.symbol.kind == SymbolKind::Class
+                    && index.class_decl_is_modded_in_profile(name, &occ.uri, profile)
+                    && !index.class_decl_is_plain_in(name, &occ.uri);
+                candidates.push((modded_only as u8, occ));
+            }
+        }
+    }
+    candidates.sort_by(|(modded_a, a), (modded_b, b)| {
+        (
+            *modded_a,
+            module_tier_for_uri(
+                index,
+                workspace,
+                context_module.as_deref(),
+                input_scope,
+                &a.uri,
+            ),
+            a.uri.as_str(),
+            a.symbol.span.start.line,
+            a.symbol.span.start.column,
+        )
+            .cmp(&(
+                *modded_b,
+                module_tier_for_uri(
+                    index,
+                    workspace,
+                    context_module.as_deref(),
+                    input_scope,
+                    &b.uri,
+                ),
+                b.uri.as_str(),
+                b.symbol.span.start.line,
+                b.symbol.span.start.column,
+            ))
+    });
+    candidates.first().map(|(_, occ)| occ.uri.clone())
+}
+
+/// Query/reverse scope for a symbol declared in the file `decl_uri`: the
+/// declaration module's closure plus dependent modules plus dependency roots.
+/// Dependency-root declarations (and files without a workspace/config) keep
+/// the previous behavior (all project modules + dependency roots, or the full
+/// index scope when no workspace model exists).
+fn query_scope_for_declaration_uri(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    decl_uri: &str,
+    fallback: &ModuleScope,
+) -> ModuleScope {
+    let Some(ws) = workspace else {
+        return index.global_scope();
+    };
+    let Some(path) = uri_path_buf(decl_uri) else {
+        return ws.reverse_scope_for_dependency_root();
+    };
+    if ws.is_dependency_path(&path) {
+        return ws.reverse_scope_for_dependency_root();
+    }
+    match module_key_for_uri(index, Some(ws), decl_uri) {
+        Some(module) => ws.symbol_query_scope_for_module(&module),
+        None => fallback.clone(),
+    }
+}
+
+/// Query scope for a symbol identity referenced from `context_uri`: determine
+/// the visible declaration module (input scope + profile) and derive its
+/// union closure+dependents scope. Locals stay in the input scope.
+fn query_scope_for_identity(
+    index: &SymbolIndex,
+    workspace: Option<&Workspace>,
+    context_uri: &str,
+    identity: &str,
+    input_scope: &ModuleScope,
+    profile: u8,
+) -> ModuleScope {
+    if identity.starts_with("l:") {
+        return input_scope.clone();
+    }
+    let Some(decl_uri) = visible_identity_declaration_uri(
+        index,
+        workspace,
+        context_uri,
+        identity,
+        input_scope,
+        profile,
+    ) else {
+        return input_scope.clone();
+    };
+    query_scope_for_declaration_uri(index, workspace, &decl_uri, input_scope)
+}
+
 /// Local variables/parameters of the method/function enclosing `position`
 /// (span-scoped, like completion step 3).
 fn local_completion_symbols<'a>(
@@ -3228,22 +3525,13 @@ fn visit_expr_member<'a>(
 }
 
 /// Whether `name` is a known class type (has a parent entry or a Class symbol).
-fn is_class_type(name: &str, index: &SymbolIndex) -> bool {
-    if index.class_parents.contains_key(name) {
-        return true;
-    }
-    index
-        .lookup(name)
-        .iter()
-        .any(|occ| occ.symbol.kind == SymbolKind::Class)
+fn is_class_type(name: &str, view: &ScopeView) -> bool {
+    view.is_class_type(name)
 }
 
 /// Whether `name` is a known enum type (has an Enum symbol).
-fn is_enum_type(name: &str, index: &SymbolIndex) -> bool {
-    index
-        .lookup(name)
-        .iter()
-        .any(|occ| occ.symbol.kind == SymbolKind::Enum)
+fn is_enum_type(name: &str, view: &ScopeView) -> bool {
+    view.is_enum_type(name)
 }
 
 fn is_primitive_type_name(name: &str) -> bool {
@@ -3259,7 +3547,7 @@ fn is_primitive_type_name(name: &str) -> bool {
 fn resolve_identifier_type_ref(
     object: &str,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     enclosing: Option<&str>,
 ) -> Option<TypeRef> {
     // 1. Local variable / parameter / field declared in this document.
@@ -3273,8 +3561,8 @@ fn resolve_identifier_type_ref(
                 && let Some(t) = &s.type_ref
             {
                 let name = type_ref_base_name(t);
-                if is_class_type(&name, index)
-                    || is_enum_type(&name, index)
+                if is_class_type(&name, view)
+                    || is_enum_type(&name, view)
                     || is_primitive_type_name(&name)
                     || matches!(t, TypeRef::Template(..) | TypeRef::Array(..))
                 {
@@ -3285,15 +3573,15 @@ fn resolve_identifier_type_ref(
     }
 
     // 2. Object is a class or enum name (static member access).
-    if is_class_type(object, index) || is_enum_type(object, index) {
+    if is_class_type(object, view) || is_enum_type(object, view) {
         return Some(TypeRef::Class(object.to_string()));
     }
 
     // 3. Field/variable/parameter inherited from an ancestor class (declared in
     //    another file, so absent from this document's symbol table).
     if let Some(class) = enclosing {
-        for ancestor in ancestry_chain(class, index) {
-            if let Some(occ) = index.lookup(object).iter().find(|occ| {
+        for ancestor in view.ancestry_chain(class) {
+            if let Some(occ) = view.lookup(object).into_iter().find(|occ| {
                 matches!(
                     occ.symbol.kind,
                     SymbolKind::Field | SymbolKind::Variable | SymbolKind::Parameter
@@ -3301,8 +3589,8 @@ fn resolve_identifier_type_ref(
             }) && let Some(t) = &occ.symbol.type_ref
             {
                 let name = type_ref_base_name(t);
-                if is_class_type(&name, index)
-                    || is_enum_type(&name, index)
+                if is_class_type(&name, view)
+                    || is_enum_type(&name, view)
                     || is_primitive_type_name(&name)
                     || matches!(t, TypeRef::Template(..) | TypeRef::Array(..))
                 {
@@ -3321,7 +3609,7 @@ fn resolve_identifier_type_ref(
 fn resolve_callable_return_type_ref(
     name: &str,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     enclosing: Option<&str>,
 ) -> Option<TypeRef> {
     if let Some(st) = &doc.symbol_table {
@@ -3340,17 +3628,18 @@ fn resolve_callable_return_type_ref(
         }
     }
 
-    let matches = index.lookup(name);
+    let matches = view.lookup(name);
     if let Some(occ) = matches
         .iter()
+        .copied()
         .find(|m| m.symbol.kind == SymbolKind::Function && m.symbol.parent.is_none())
         && let Some(t) = &occ.symbol.type_ref
     {
         return Some(t.clone());
     }
     if let Some(enclosing_class) = enclosing {
-        for ancestor in ancestry_chain(enclosing_class, index) {
-            if let Some(occ) = matches.iter().find(|m| {
+        for ancestor in view.ancestry_chain(enclosing_class) {
+            if let Some(occ) = matches.iter().copied().find(|m| {
                 m.symbol.kind == SymbolKind::Method
                     && m.symbol.parent.as_deref() == Some(ancestor.as_str())
             }) && let Some(t) = &occ.symbol.type_ref
@@ -3368,7 +3657,7 @@ fn resolve_member_type_ref(
     class_name: &str,
     member: &str,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
 ) -> Option<TypeRef> {
     if let Some(st) = &doc.symbol_table {
         if let Some(sym) = st.lookup_in_class(class_name, member)
@@ -3382,7 +3671,7 @@ fn resolve_member_type_ref(
             return Some(t.clone());
         }
     }
-    find_member_in_hierarchy(class_name, member, index)
+    find_member_in_hierarchy(class_name, member, view)
         .and_then(|occ| occ.symbol.type_ref.clone())
 }
 
@@ -3431,7 +3720,7 @@ fn substitute_for_receiver(
     ty: TypeRef,
     receiver: &TypeRef,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
 ) -> TypeRef {
     let TypeRef::Template(name, args) = receiver else {
         return ty;
@@ -3442,7 +3731,7 @@ fn substitute_for_receiver(
     let params: Vec<String> = match name.as_str() {
         "array" | "set" => vec!["T".to_string()],
         "map" => vec!["TKey".to_string(), "TValue".to_string()],
-        _ => class_template_params_for(name, doc, index),
+        _ => class_template_params_for(name, doc, view.index()),
     };
     if params.is_empty() {
         return ty;
@@ -3463,11 +3752,11 @@ fn substituted_member_symbol(
     symbol: &Symbol,
     receiver: &TypeRef,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
 ) -> Symbol {
     let mut result = symbol.clone();
     if let Some(t) = &result.type_ref {
-        result.type_ref = Some(substitute_for_receiver(t.clone(), receiver, doc, index));
+        result.type_ref = Some(substitute_for_receiver(t.clone(), receiver, doc, view));
     }
     if !result.parameters.is_empty() {
         result.parameters = result
@@ -3475,7 +3764,7 @@ fn substituted_member_symbol(
             .iter()
             .map(|p| {
                 let mut p = p.clone();
-                p.type_ref = substitute_for_receiver(p.type_ref.clone(), receiver, doc, index);
+                p.type_ref = substitute_for_receiver(p.type_ref.clone(), receiver, doc, view);
                 p
             })
             .collect();
@@ -3490,12 +3779,12 @@ fn substituted_member_symbol(
 fn resolve_expr_type_ref(
     expr: &Expression,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     enclosing: Option<&str>,
 ) -> Option<TypeRef> {
     match expr {
         Expression::Identifier(name, _) => {
-            resolve_identifier_type_ref(name, doc, index, enclosing)
+            resolve_identifier_type_ref(name, doc, view, enclosing)
         }
         Expression::StringLiteral(_, _) => Some(TypeRef::Primitive("string".to_string())),
         Expression::IntLiteral(_, _) => Some(TypeRef::Primitive("int".to_string())),
@@ -3510,46 +3799,46 @@ fn resolve_expr_type_ref(
                 enclosing.map(|c| TypeRef::Class(c.to_string()))
             } else {
                 enclosing
-                    .and_then(|c| index.class_parents.get(c).cloned().flatten())
+                    .and_then(|c| view.class_parent(c))
                     .map(TypeRef::Class)
             }
         }
         Expression::MemberAccess { object, member, .. } => {
-            let obj_type = resolve_expr_type_ref(object, doc, index, enclosing)?;
+            let obj_type = resolve_expr_type_ref(object, doc, view, enclosing)?;
             let base = type_ref_base_name(&obj_type);
-            let member_type = resolve_member_type_ref(&base, member, doc, index)?;
-            Some(substitute_for_receiver(member_type, &obj_type, doc, index))
+            let member_type = resolve_member_type_ref(&base, member, doc, view)?;
+            Some(substitute_for_receiver(member_type, &obj_type, doc, view))
         }
         Expression::Call { callee, .. } => match callee.as_ref() {
             Expression::Identifier(name, _) => {
-                resolve_callable_return_type_ref(name, doc, index, enclosing)
-                    .or_else(|| resolve_expr_type_ref(callee, doc, index, enclosing))
+                resolve_callable_return_type_ref(name, doc, view, enclosing)
+                    .or_else(|| resolve_expr_type_ref(callee, doc, view, enclosing))
             }
             Expression::MemberAccess { object, member, .. } if member == "Cast" => {
-                resolve_expr_type_ref(object, doc, index, enclosing)
+                resolve_expr_type_ref(object, doc, view, enclosing)
             }
-            _ => resolve_expr_type_ref(callee, doc, index, enclosing),
+            _ => resolve_expr_type_ref(callee, doc, view, enclosing),
         },
         Expression::Cast { type_ref, .. } | Expression::New { type_ref, .. } => {
             Some(type_ref.clone())
         }
         Expression::TypeRef(t, _) => Some(t.clone()),
         Expression::Index { object, .. } => {
-            let obj_type = resolve_expr_type_ref(object, doc, index, enclosing)?;
+            let obj_type = resolve_expr_type_ref(object, doc, view, enclosing)?;
             element_type_ref(&obj_type)
         }
         Expression::Ternary {
             then_expr, else_expr, ..
-        } => resolve_expr_type_ref(then_expr, doc, index, enclosing)
-            .or_else(|| resolve_expr_type_ref(else_expr, doc, index, enclosing)),
+        } => resolve_expr_type_ref(then_expr, doc, view, enclosing)
+            .or_else(|| resolve_expr_type_ref(else_expr, doc, view, enclosing)),
         Expression::Binary {
             left,
             operator,
             right,
             ..
         } => {
-            let l = resolve_expr_type_ref(left, doc, index, enclosing);
-            let r = resolve_expr_type_ref(right, doc, index, enclosing);
+            let l = resolve_expr_type_ref(left, doc, view, enclosing);
+            let r = resolve_expr_type_ref(right, doc, view, enclosing);
             match operator.as_str() {
                 "+" => {
                     let ln = l.as_ref().map(type_ref_base_name);
@@ -3583,35 +3872,16 @@ fn resolve_expr_type_ref(
 fn resolve_expr_type(
     expr: &Expression,
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     enclosing: Option<&str>,
 ) -> Option<String> {
-    resolve_expr_type_ref(expr, doc, index, enclosing).map(|t| type_ref_base_name(&t))
+    resolve_expr_type_ref(expr, doc, view, enclosing).map(|t| type_ref_base_name(&t))
 }
 
 /// Build the inheritance chain `[class, parent, grandparent, …]`, guarding
 /// against cycles (via a step cap).
-fn ancestry_chain(class: &str, index: &SymbolIndex) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut current = Some(class.to_string());
-    let implicit_class = class != "Class" && is_class_type("Class", index);
-    let mut guard = 0;
-    while let Some(c) = current {
-        chain.push(c.clone());
-        let explicit = index.class_parents.get(&c).cloned().flatten();
-        current = explicit.or_else(|| {
-            if implicit_class && c != "Class" && !chain.iter().any(|x| x == "Class") {
-                Some("Class".to_string())
-            } else {
-                None
-            }
-        });
-        guard += 1;
-        if guard > 100 {
-            break;
-        }
-    }
-    chain
+fn ancestry_chain(class: &str, view: &ScopeView) -> Vec<String> {
+    view.ancestry_chain(class)
 }
 
 /// Whether `symbol` is a field/method declared directly in `class` (as opposed
@@ -3684,23 +3954,24 @@ fn member_completion_item(symbol: &Symbol) -> CompletionItem {
 /// (for members being edited right now).
 fn collect_members(
     type_name: &str,
-    index: &SymbolIndex,
+    view: &ScopeView,
     doc: &DocumentData,
     partial: &str,
 ) -> Vec<CompletionItem> {
     // Build the ancestry chain (type + all ancestors), guarding against cycles.
-    let chain = ancestry_chain(type_name, index);
+    let chain = view.ancestry_chain(type_name);
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut items = Vec::new();
 
     // 1. From the cross-file index.
-    for occs in index.by_name.values() {
+    for occs in view.index().by_name.values() {
         for occ in occs {
             if matches!(
                 occ.symbol.kind,
                 SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
-            ) && let Some(parent) = &occ.symbol.parent
+            ) && view.is_visible(occ)
+                && let Some(parent) = &occ.symbol.parent
                 && chain.contains(parent)
                 && seen.insert(occ.symbol.name.clone())
             {
@@ -3733,19 +4004,14 @@ fn collect_members(
 }
 
 /// Find the member `name` declared in `class` or any of its ancestors (walking
-/// `class_parents`). Used to resolve a field/method to its definition, including
-/// inherited members that live in another file.
+/// the scoped inheritance chain). Used to resolve a field/method to its
+/// definition, including inherited members that live in another file.
 fn find_member_in_hierarchy<'a>(
     class: &str,
     name: &str,
-    index: &'a SymbolIndex,
+    view: &ScopeView<'a>,
 ) -> Option<&'a IndexedSymbol> {
-    let chain = ancestry_chain(class, index);
-    index
-        .lookup(name)
-        .iter()
-        .find(|occ| occ.symbol.parent.as_ref().is_some_and(|p| chain.contains(p)))
-        .or_else(|| index.lookup(&format!("{}.{}", class, name)).first())
+    view.find_member_in_hierarchy(class, name)
 }
 
 /// Whether two URIs refer to the same file, ignoring normalization differences
@@ -3771,23 +4037,10 @@ fn same_file(a: &str, b: &str) -> bool {
 fn find_member_in_hierarchy_skip_uri<'a>(
     class: &str,
     name: &str,
-    index: &'a SymbolIndex,
+    view: &ScopeView<'a>,
     skip_uri: &str,
 ) -> Option<&'a IndexedSymbol> {
-    let chain = ancestry_chain(class, index);
-    index
-        .lookup(name)
-        .iter()
-        .find(|occ| {
-            !same_file(&occ.uri, skip_uri)
-                && occ.symbol.parent.as_ref().is_some_and(|p| chain.contains(p))
-        })
-        .or_else(|| {
-            index
-                .lookup(&format!("{}.{}", class, name))
-                .iter()
-                .find(|occ| !same_file(&occ.uri, skip_uri))
-        })
+    view.find_member_in_hierarchy_skip_uri(class, name, skip_uri)
 }
 
 const WORKSPACE_SYMBOL_LIMIT: usize = 200;
@@ -3826,26 +4079,8 @@ fn locations_to_goto_response(mut locations: Vec<Location>) -> Option<GotoDefini
 }
 
 /// All classes that transitively derive from `base` (deterministic order).
-fn derived_classes(base: &str, index: &SymbolIndex) -> Vec<String> {
-    if base == "Class" {
-        // Every class implicitly derives from `Class`; listing all symbols is
-        // not useful for go-to-implementation.
-        return Vec::new();
-    }
-    let mut derived: Vec<String> = index
-        .class_parents
-        .keys()
-        .filter(|name| {
-            name.as_str() != base
-                && ancestry_chain(name, index)
-                    .iter()
-                    .skip(1)
-                    .any(|ancestor| ancestor == base)
-        })
-        .cloned()
-        .collect();
-    derived.sort();
-    derived
+fn derived_classes(base: &str, view: &ScopeView) -> Vec<String> {
+    view.derived_classes(base)
 }
 
 fn position_inside_span(span: &Span, position: Position) -> bool {
@@ -3857,13 +4092,13 @@ fn position_inside_span(span: &Span, position: Position) -> bool {
 fn method_implementation_locations(
     base: &str,
     member: &str,
-    index: &SymbolIndex,
+    view: &ScopeView,
     exclude: Option<(&str, &Span)>,
 ) -> Vec<Location> {
     let mut classes = vec![base.to_string()];
-    classes.extend(derived_classes(base, index));
+    classes.extend(derived_classes(base, view));
     let mut locations = Vec::new();
-    for occ in index.lookup(member) {
+    for occ in view.lookup(member) {
         if occ.symbol.kind != SymbolKind::Method {
             continue;
         }
@@ -3891,10 +4126,10 @@ fn method_implementation_locations(
     locations
 }
 
-fn class_implementation_locations(base: &str, index: &SymbolIndex) -> Vec<Location> {
+fn class_implementation_locations(base: &str, view: &ScopeView) -> Vec<Location> {
     let mut locations = Vec::new();
-    for derived in derived_classes(base, index) {
-        for occ in index.lookup(&derived) {
+    for derived in derived_classes(base, view) {
+        for occ in view.lookup(&derived) {
             if occ.symbol.kind == SymbolKind::Class
                 && occ.symbol.parent.is_none()
                 && let Ok(url) = Url::parse(&occ.uri)
@@ -3915,8 +4150,10 @@ fn class_implementation_locations(base: &str, index: &SymbolIndex) -> Vec<Locati
 fn implementation_locations(
     doc: &DocumentData,
     index: &SymbolIndex,
+    workspace: Option<&Workspace>,
     uri: &str,
     position: Position,
+    profile: u8,
 ) -> Vec<Location> {
     let Some(program) = doc.program.as_ref() else {
         return Vec::new();
@@ -3925,30 +4162,43 @@ fn implementation_locations(
         return Vec::new();
     };
     let enclosing = enclosing_class(program, position);
+    let input_scope = input_scope_for_uri(index, workspace, uri);
+    let input_view = ScopeView::new(index, input_scope.clone(), profile);
+    let query_scope_for = |identity: &str| -> ModuleScope {
+        query_scope_for_identity(index, workspace, uri, identity, &input_scope, profile)
+    };
 
     // 1. Member access / member call: `obj.Method()`.
     if let Some((object_expr, member)) = find_member_access_at(program, position)
         && member == symbol_name
     {
-        let Some(obj_type) = resolve_expr_type(object_expr, doc, index, enclosing.as_deref()) else {
+        let Some(obj_type) =
+            resolve_expr_type(object_expr, doc, &input_view, enclosing.as_deref())
+        else {
             return Vec::new();
         };
-        let Some(def) = find_member_in_hierarchy(&obj_type, member, index) else {
+        let Some(def) = find_member_in_hierarchy(&obj_type, member, &input_view).cloned() else {
             return Vec::new();
         };
         return match def.symbol.kind {
-            SymbolKind::Method => def
-                .symbol
-                .parent
-                .as_deref()
-                .map(|parent| method_implementation_locations(parent, member, index, None))
-                .unwrap_or_default(),
+            SymbolKind::Method => {
+                let Some(parent) = def.symbol.parent.as_deref() else {
+                    return Vec::new();
+                };
+                let identity = format!("m:{}:{}", parent, member);
+                let query_view = ScopeView::new(index, query_scope_for(&identity), profile);
+                method_implementation_locations(parent, member, &query_view, None)
+            }
             SymbolKind::Field => def
                 .symbol
                 .type_ref
                 .as_ref()
                 .and_then(type_definition_target)
-                .map(|target| class_implementation_locations(&target, index))
+                .map(|target| {
+                    let identity = format!("g:{}", target);
+                    let query_view = ScopeView::new(index, query_scope_for(&identity), profile);
+                    class_implementation_locations(&target, &query_view)
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -3956,16 +4206,20 @@ fn implementation_locations(
 
     // 2. Cursor on a class declaration name (including `modded class X`).
     if class_name_at(program, position, &symbol_name).is_some() {
-        return class_implementation_locations(&symbol_name, index);
+        let identity = format!("g:{}", symbol_name);
+        let query_view = ScopeView::new(index, query_scope_for(&identity), profile);
+        return class_implementation_locations(&symbol_name, &query_view);
     }
 
     // 3. Cursor on a method declaration/name inside the enclosing class (or
     //    an inherited method).
     if let Some(class) = enclosing.as_deref()
-        && let Some(def) = find_member_in_hierarchy(class, &symbol_name, index)
+        && let Some(def) = find_member_in_hierarchy(class, &symbol_name, &input_view).cloned()
         && def.symbol.kind == SymbolKind::Method
         && let Some(parent) = def.symbol.parent.as_deref()
     {
+        let identity = format!("m:{}:{}", parent, &symbol_name);
+        let query_view = ScopeView::new(index, query_scope_for(&identity), profile);
         // For a regular class declaration, exclude the declaration under the
         // cursor (it is the base, not an implementation). In `modded class X`
         // the declaration is a merge/override of `X` itself, so include it —
@@ -3980,16 +4234,18 @@ fn implementation_locations(
         } else {
             None
         };
-        return method_implementation_locations(parent, &symbol_name, index, exclude);
+        return method_implementation_locations(parent, &symbol_name, &query_view, exclude);
     }
 
     // 4. Cursor on a class name used as a type/value.
-    if index
+    if input_view
         .lookup(&symbol_name)
         .iter()
         .any(|o| o.symbol.kind == SymbolKind::Class && !is_modded(&o.symbol))
     {
-        return class_implementation_locations(&symbol_name, index);
+        let identity = format!("g:{}", symbol_name);
+        let query_view = ScopeView::new(index, query_scope_for(&identity), profile);
+        return class_implementation_locations(&symbol_name, &query_view);
     }
 
     Vec::new()
@@ -4016,16 +4272,17 @@ fn type_definition_target(t: &TypeRef) -> Option<String> {
 fn find_type_definition_location(
     target: &str,
     current_uri: &str,
-    index: &SymbolIndex,
+    view: &ScopeView,
 ) -> Option<Location> {
-    let mut matches: Vec<&IndexedSymbol> = index
+    let mut matches: Vec<&IndexedSymbol> = view
         .lookup(target)
-        .iter()
+        .into_iter()
         .filter(|occ| matches!(occ.symbol.kind, SymbolKind::Class | SymbolKind::Enum))
         .collect();
     if matches.is_empty() {
         return None;
     }
+    let index = view.index();
     let preferred = index.preferred_module_for_uri(current_uri);
     matches.sort_by(|a, b| {
         let a_pref = preferred.is_some()
@@ -4053,7 +4310,7 @@ fn find_type_definition_location(
 /// Resolve go-to-type-definition for the symbol/expression at `position`.
 fn type_definition_location(
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     uri: &str,
     position: Position,
 ) -> Option<Location> {
@@ -4068,10 +4325,10 @@ fn type_definition_location(
         && let Some((object_expr, member)) = find_member_access_at(program, position)
         && member == symbol_name
     {
-        let obj_type = resolve_expr_type(object_expr, doc, index, enclosing.as_deref())?;
-        let occ = find_member_in_hierarchy(&obj_type, &symbol_name, index)?;
+        let obj_type = resolve_expr_type(object_expr, doc, view, enclosing.as_deref())?;
+        let occ = find_member_in_hierarchy(&obj_type, &symbol_name, view)?;
         let target = occ.symbol.type_ref.as_ref().and_then(type_definition_target)?;
-        return find_type_definition_location(&target, uri, index);
+        return find_type_definition_location(&target, uri, view);
     }
 
     let cursor_line = position.line as usize + 1;
@@ -4116,12 +4373,12 @@ fn type_definition_location(
     //    globals).
     if best_type.is_none() {
         if let Some(class) = enclosing.as_deref() {
-            if let Some(occ) = find_member_in_hierarchy(class, &symbol_name, index) {
+            if let Some(occ) = find_member_in_hierarchy(class, &symbol_name, view) {
                 best_type = occ.symbol.type_ref.clone();
             }
         }
         if best_type.is_none() {
-            for occ in index.lookup(&symbol_name) {
+            for occ in view.lookup(&symbol_name) {
                 if matches!(
                     occ.symbol.kind,
                     SymbolKind::Function
@@ -4139,16 +4396,16 @@ fn type_definition_location(
     if let Some(t) = best_type
         && let Some(target) = type_definition_target(&t)
     {
-        return find_type_definition_location(&target, uri, index);
+        return find_type_definition_location(&target, uri, view);
     }
 
     // 4. Cursor directly on a type name (class/enum/typedef usage).
-    if index
+    if view
         .lookup(&symbol_name)
         .iter()
         .any(|o| matches!(o.symbol.kind, SymbolKind::Class | SymbolKind::Enum))
     {
-        return find_type_definition_location(&symbol_name, uri, index);
+        return find_type_definition_location(&symbol_name, uri, view);
     }
 
     None
@@ -4444,10 +4701,10 @@ fn local_types_from_doc(doc: &DocumentData, method: Option<&Span>) -> HashMap<St
 
 /// Resolve the scope-aware identity + exact name range under `position`.
 /// Declarations are matched directly from the AST (including locals); usages
-/// go through the same identity resolution as `references`.
+/// go through the same scoped identity resolution as `references`.
 fn resolve_rename_target(
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     uri: &str,
     position: Position,
 ) -> Option<(String, String, Range)> {
@@ -4484,9 +4741,9 @@ fn resolve_rename_target(
         object_name,
         enclosing_class,
         enclosing_method_line,
-        profiles: PROFILE_BOTH,
+        profiles: view.profile(),
     };
-    let identity = index.resolve_usage_identity(&usage, &local_types)?;
+    let identity = view.resolve_usage_identity(&usage, &local_types)?;
     Some((identity, symbol_name, range))
 }
 
@@ -4494,7 +4751,7 @@ fn resolve_rename_target(
 /// find-references: member context + enclosing class/method + local types).
 fn usage_identity_at_position(
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     uri: &str,
     position: Position,
 ) -> Option<String> {
@@ -4526,9 +4783,9 @@ fn usage_identity_at_position(
         object_name,
         enclosing_class,
         enclosing_method_line,
-        profiles: PROFILE_BOTH,
+        profiles: view.profile(),
     };
-    index.resolve_usage_identity(&usage, &local_types)
+    view.resolve_usage_identity(&usage, &local_types)
 }
 
 /// Find references for the symbol at `position`: try navigation candidates in
@@ -4537,38 +4794,48 @@ fn usage_identity_at_position(
 fn reference_locations_for_doc(
     doc: &DocumentData,
     index: &SymbolIndex,
+    workspace: Option<&Workspace>,
     uri_str: &str,
     position: Position,
     include_declaration: bool,
-    target_module: Option<&str>,
+    active_profile: u8,
 ) -> Option<Vec<Location>> {
     for candidate in nav_doc_variants(doc, position) {
-        let Some(identity) = usage_identity_at_position(candidate, index, uri_str, position) else {
+        let profile = nav_candidate_profile(doc, candidate, active_profile);
+        let input_scope = input_scope_for_uri(index, workspace, uri_str);
+        let input_view = ScopeView::new(index, input_scope.clone(), profile);
+        let Some(identity) = usage_identity_at_position(candidate, &input_view, uri_str, position)
+        else {
             continue;
         };
+        let query_scope = query_scope_for_identity(
+            index,
+            workspace,
+            uri_str,
+            &identity,
+            &input_scope,
+            profile,
+        );
         let mut locations: Vec<Location> = index
-            .by_identity
-            .get(&identity)
-            .map(|occurrences| {
-                occurrences
-                    .iter()
-                    .filter_map(|(u, span)| {
-                        Some(Location {
-                            uri: Url::parse(u).ok()?,
-                            range: span_to_range(span),
-                        })
-                    })
-                    .collect()
+            .identity_occurrences_in_scope(&identity, &query_scope, profile)
+            .into_iter()
+            .filter_map(|(u, span)| {
+                Some(Location {
+                    uri: Url::parse(&u).ok()?,
+                    range: span_to_range(&span),
+                })
             })
-            .unwrap_or_default();
+            .collect();
         if include_declaration {
-            for (decl_uri, span) in collect_identity_declaration_spans_with_modded(
+            for (decl_uri, span) in collect_identity_declaration_spans_in_scope(
                 index,
+                workspace,
                 candidate,
                 uri_str,
                 &identity,
-                target_module,
-                true,
+                &query_scope,
+                &input_scope,
+                profile,
             ) {
                 if let Ok(url) = Url::parse(&decl_uri) {
                     locations.push(Location {
@@ -4589,22 +4856,34 @@ fn reference_locations_for_doc(
 }
 
 /// Prepare a call hierarchy item for the symbol at `position`, accepting the
-/// first candidate whose identity resolves to a callable declaration.
+/// first candidate whose identity resolves to a callable declaration visible
+/// in the document's input scope and profile.
 fn prepare_call_hierarchy_for_doc(
     doc: &DocumentData,
     index: &SymbolIndex,
+    workspace: Option<&Workspace>,
     uri_str: &str,
     position: Position,
-    target_module: Option<&str>,
+    active_profile: u8,
 ) -> Option<CallHierarchyItem> {
+    let target_module = target_module_for_uri(index, workspace, uri_str);
     for candidate in nav_doc_variants(doc, position) {
-        let Some(identity) = usage_identity_at_position(candidate, index, uri_str, position) else {
+        let profile = nav_candidate_profile(doc, candidate, active_profile);
+        let input_scope = input_scope_for_uri(index, workspace, uri_str);
+        let input_view = ScopeView::new(index, input_scope.clone(), profile);
+        let Some(identity) = usage_identity_at_position(candidate, &input_view, uri_str, position)
+        else {
             continue;
         };
-        let Some(occ) = index.declaration_for_identity(&identity, target_module) else {
+        let Some(occ) = index.declaration_for_identity_in_scope(
+            &identity,
+            target_module.as_deref(),
+            &input_scope,
+            profile,
+        ) else {
             continue;
         };
-        let Some(item) = call_hierarchy_item(index, &identity, &occ) else {
+        let Some(item) = call_hierarchy_item_in_profile(index, &identity, &occ, profile) else {
             continue;
         };
         return Some(item);
@@ -4612,21 +4891,14 @@ fn prepare_call_hierarchy_for_doc(
     None
 }
 
-/// Module key of a document: prefer the index assignment, fall back to the
-/// workspace config.cpp lookup for not-yet-indexed/open files.
+/// Module key of a document: workspace config lookup first, index assignment as
+/// fallback for not-yet-compiled/open files.
 fn target_module_for_uri(
     index: &SymbolIndex,
-    workspace: &Arc<RwLock<Option<Workspace>>>,
+    workspace: Option<&Workspace>,
     uri: &str,
 ) -> Option<String> {
-    index.preferred_module_for_uri(uri).or_else(|| {
-        let path = Url::parse(uri).ok()?.to_file_path().ok()?;
-        workspace
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|ws| ws.module_key_for(&path))
-    })
+    module_key_for_uri(index, workspace, uri)
 }
 
 /// LSP call hierarchy item for a callable declaration. `selection_range` is
@@ -4659,6 +4931,33 @@ fn call_hierarchy_item(
             "line": occ.symbol.span.start.line,
         })),
     })
+}
+
+/// Call hierarchy item with the document profile recorded in `data`, so the
+/// follow-up `incomingCalls`/`outgoingCalls` requests keep the profile of the
+/// document the item was prepared from (including alternate-profile ASTs).
+fn call_hierarchy_item_in_profile(
+    index: &SymbolIndex,
+    identity: &str,
+    occ: &IndexedSymbol,
+    profile: u8,
+) -> Option<CallHierarchyItem> {
+    let mut item = call_hierarchy_item(index, identity, occ)?;
+    if let Some(serde_json::Value::Object(map)) = item.data.as_mut() {
+        map.insert("profile".to_string(), serde_json::json!(profile));
+    }
+    Some(item)
+}
+
+fn call_hierarchy_item_profile(item: &CallHierarchyItem, active_profile: u8) -> u8 {
+    let stored = item
+        .data
+        .as_ref()
+        .and_then(|data| data.get("profile"))
+        .and_then(|value| value.as_u64())
+        .map(|value| value as u8)
+        .filter(|profile| *profile != 0 && profile & PROFILE_BOTH != 0);
+    stored.unwrap_or(active_profile)
 }
 
 /// Parser 1-based start line of the callable represented by a call hierarchy
@@ -4694,6 +4993,16 @@ fn call_hierarchy_identity_from_item(
     index: &SymbolIndex,
     item: &CallHierarchyItem,
 ) -> Option<String> {
+    let scope = index.global_scope();
+    call_hierarchy_identity_from_item_in_scope(index, item, &scope, PROFILE_BOTH)
+}
+
+fn call_hierarchy_identity_from_item_in_scope(
+    index: &SymbolIndex,
+    item: &CallHierarchyItem,
+    scope: &ModuleScope,
+    profile: u8,
+) -> Option<String> {
     if let Some(data) = item.data.as_ref()
         && let Some(value) = data.get("identity")
     {
@@ -4703,9 +5012,11 @@ fn call_hierarchy_identity_from_item(
         }
         return None;
     }
-    let decl = index.callable_declaration_at_line(
+    let decl = index.callable_declaration_at_line_in_scope(
         item.uri.as_str(),
         call_hierarchy_item_line(item),
+        scope,
+        profile,
     )?;
     identity_for_callable(&decl.symbol)
 }
@@ -4719,8 +5030,26 @@ fn call_hierarchy_outgoing_caller_line(
     item: &CallHierarchyItem,
     target_module: Option<&str>,
 ) -> Option<usize> {
+    let scope = index.global_scope();
+    call_hierarchy_outgoing_caller_line_in_scope(
+        index,
+        item,
+        target_module,
+        &scope,
+        PROFILE_BOTH,
+    )
+}
+
+fn call_hierarchy_outgoing_caller_line_in_scope(
+    index: &SymbolIndex,
+    item: &CallHierarchyItem,
+    target_module: Option<&str>,
+    scope: &ModuleScope,
+    profile: u8,
+) -> Option<usize> {
     if let Some(identity) = call_hierarchy_data_identity(item) {
-        let decl = index.declaration_for_identity(identity, target_module)?;
+        let decl =
+            index.declaration_for_identity_in_scope(identity, target_module, scope, profile)?;
         if decl.uri != item.uri.as_str() {
             return None;
         }
@@ -4735,17 +5064,25 @@ fn call_hierarchy_outgoing_caller_line(
         return Some(decl.symbol.span.start.line);
     }
     let line = call_hierarchy_item_line(item);
-    let decl = index.callable_declaration_at_line(item.uri.as_str(), line)?;
+    let decl = index.callable_declaration_at_line_in_scope(
+        item.uri.as_str(),
+        line,
+        scope,
+        profile,
+    )?;
     Some(decl.symbol.span.start.line)
 }
 
 fn call_hierarchy_incoming_calls(
     index: &SymbolIndex,
     identity: &str,
+    scope: &ModuleScope,
+    profile: u8,
 ) -> Vec<CallHierarchyIncomingCall> {
     let mut calls = Vec::new();
-    for target in index.incoming_calls_for(identity) {
-        let Some(from) = call_hierarchy_item(index, &target.identity, &target.declaration)
+    for target in index.incoming_calls_for_in_scope(identity, scope, profile) {
+        let Some(from) =
+            call_hierarchy_item_in_profile(index, &target.identity, &target.declaration, profile)
         else {
             continue;
         };
@@ -4760,10 +5097,15 @@ fn call_hierarchy_outgoing_calls(
     uri: &str,
     method_line: usize,
     preferred_module: Option<&str>,
+    scope: &ModuleScope,
+    profile: u8,
 ) -> Vec<CallHierarchyOutgoingCall> {
     let mut calls = Vec::new();
-    for target in index.outgoing_calls_for(uri, method_line, preferred_module) {
-        let Some(to) = call_hierarchy_item(index, &target.identity, &target.declaration)
+    for target in
+        index.outgoing_calls_for_in_scope(uri, method_line, preferred_module, scope, profile)
+    {
+        let Some(to) =
+            call_hierarchy_item_in_profile(index, &target.identity, &target.declaration, profile)
         else {
             continue;
         };
@@ -4773,58 +5115,37 @@ fn call_hierarchy_outgoing_calls(
     calls
 }
 
+fn uri_is_in_dependency_workspace(workspace: Option<&Workspace>, uri: &str) -> bool {
+    let Some(path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else {
+        return false;
+    };
+    workspace.is_some_and(|ws| ws.dependency_roots.iter().any(|root| path.starts_with(root)))
+}
+
 fn uri_is_in_dependency(
     uri: &str,
     workspace: &Arc<RwLock<Option<Workspace>>>,
 ) -> bool {
-    let Some(path) = Url::parse(uri).ok().and_then(|u| u.to_file_path().ok()) else {
-        return false;
-    };
     let guard = workspace.read().unwrap();
-    guard
-        .as_ref()
-        .is_some_and(|ws| ws.dependency_roots.iter().any(|root| path.starts_with(root)))
+    uri_is_in_dependency_workspace(guard.as_ref(), uri)
 }
 
-/// Declaration spans for an identity from the index (+ the current open AST).
+/// Declaration spans for an identity from the index (+ the current open AST),
+/// filtered to declarations visible in `scope` and `profile`. `input_scope` is
+/// the query document's input scope, used to pick the plain/base declaration
+/// origin (unrelated duplicate plain classes in other modules stay excluded).
 /// Returns `(uri, exact name span)` pairs.
-fn collect_identity_declaration_spans(
+fn collect_identity_declaration_spans_in_scope(
     index: &SymbolIndex,
+    workspace: Option<&Workspace>,
     doc: &DocumentData,
     doc_uri: &str,
     identity: &str,
-    target_module: Option<&str>,
-) -> Vec<(String, Span)> {
-    collect_identity_declaration_spans_with_modded(
-        index,
-        doc,
-        doc_uri,
-        identity,
-        target_module,
-        false,
-    )
-}
-
-/// Same as `collect_identity_declaration_spans`, optionally including
-/// declarations of the same `m:Class:member` from other modules when the
-/// class participates in a `modded class` chain (references use this;
-/// rename keeps the strict module filter to avoid touching duplicate plain
-/// classes).
-fn collect_identity_declaration_spans_with_modded(
-    index: &SymbolIndex,
-    doc: &DocumentData,
-    doc_uri: &str,
-    identity: &str,
-    target_module: Option<&str>,
-    include_modded_chain: bool,
+    scope: &ModuleScope,
+    input_scope: &ModuleScope,
+    profile: u8,
 ) -> Vec<(String, Span)> {
     let mut result = Vec::new();
-    let module_matches = |uri: &str| -> bool {
-        match target_module {
-            None => true,
-            Some(module) => index.module_for_uri(uri) == Some(module),
-        }
-    };
 
     if identity.starts_with("l:") {
         for (uri, span) in index.local_declaration_spans(identity) {
@@ -4846,7 +5167,7 @@ fn collect_identity_declaration_spans_with_modded(
         for occ in index.lookup(name) {
             if occ.symbol.parent.is_none()
                 && is_definition_kind(&occ.symbol.kind)
-                && module_matches(&occ.uri)
+                && index.symbol_visible(occ, scope, profile)
             {
                 let span = index
                     .name_span_for_symbol(&occ.uri, &occ.symbol)
@@ -4856,62 +5177,71 @@ fn collect_identity_declaration_spans_with_modded(
         }
     } else if let Some(rest) = identity.strip_prefix("m:") {
         if let Some((class_name, member)) = rest.split_once(':') {
-            let modded_in =
-                |uri: &str| -> bool { index.class_decl_is_modded_in(class_name, uri) };
+            let modded_in = |uri: &str| -> bool {
+                index.class_decl_is_modded_in_profile(class_name, uri, profile)
+            };
             let plain_in =
                 |uri: &str| -> bool { index.class_decl_is_plain_in(class_name, uri) };
-            let current_modded = include_modded_chain
-                && (modded_in(doc_uri)
-                    || doc.program.as_ref().is_some_and(|program| {
-                        program.declarations.iter().any(|decl| {
-                            matches!(
-                                decl,
-                                Declaration::Class(class)
-                                    if class.name == class_name
-                                        && class
-                                            .modifiers
-                                            .iter()
-                                            .any(|m| m == "modded")
-                            )
-                        })
-                    }));
-            // Plain origin declaration is only included for a modded chain
-            // when it belongs to a transitive dependency module of the
-            // document's module (or the document file itself). Unrelated
-            // duplicate plain classes stay excluded.
-            let plain_origin_allowed = |uri: &str| -> bool {
-                if !current_modded || !plain_in(uri) {
-                    return false;
-                }
-                if uri == doc_uri {
-                    return true;
-                }
-                match (target_module, index.module_for_uri(uri)) {
-                    (Some(doc_module), Some(occ_module)) => {
-                        index.is_transitive_dependency_of(doc_module, occ_module)
-                    }
+            let current_modded = modded_in(doc_uri)
+                || doc.program.as_ref().is_some_and(|program| {
+                    program.declarations.iter().any(|decl| {
+                        matches!(
+                            decl,
+                            Declaration::Class(class)
+                                if class.name == class_name
+                                    && class.modifiers.iter().any(|m| m == "modded")
+                        )
+                    })
+                });
+            let preferred_decl = visible_identity_declaration_uri(
+                index,
+                workspace,
+                doc_uri,
+                identity,
+                input_scope,
+                profile,
+            );
+            let origin_module = preferred_decl
+                .as_deref()
+                .and_then(|uri| module_key_for_uri(index, workspace, uri));
+            let same_origin_module = |uri: &str| -> bool {
+                match (
+                    module_key_for_uri(index, workspace, uri),
+                    origin_module.as_deref(),
+                ) {
+                    (Some(module), Some(origin)) => module == origin,
+                    (None, None) => true,
                     _ => false,
                 }
             };
+            let container_is_class = index.lookup(class_name).iter().any(|occ| {
+                occ.symbol.kind == SymbolKind::Class && occ.symbol.parent.is_none()
+            });
             let mut candidates: Vec<String> = vec![member.to_string()];
             candidates.push(format!("{}.{}", class_name, member));
             // `Class` is the implicit root of all Enforce classes: its
             // declarations (Cast/CastTo/ToString) usually live in a dependency
-            // root and must be included in references regardless of module.
-            let implicit_root_member = include_modded_chain && class_name == "Class";
+            // root and must be included regardless of module.
+            let implicit_root_member = class_name == "Class";
             for candidate in candidates {
                 for occ in index.lookup(&candidate) {
-                    if occ.symbol.parent.as_deref() == Some(class_name)
-                        && matches!(
+                    if occ.symbol.parent.as_deref() != Some(class_name)
+                        || !matches!(
                             occ.symbol.kind,
                             SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
                         )
-                        && (module_matches(&occ.uri)
-                            || implicit_root_member
-                            || (include_modded_chain
-                                && (modded_in(&occ.uri)
-                                    || plain_origin_allowed(&occ.uri))))
+                        || !index.symbol_visible(occ, scope, profile)
                     {
+                        continue;
+                    }
+                    let include = implicit_root_member
+                        || (!container_is_class
+                            && (occ.uri == doc_uri || same_origin_module(&occ.uri)))
+                        || (plain_in(&occ.uri)
+                            && (occ.uri == doc_uri || same_origin_module(&occ.uri)))
+                        || modded_in(&occ.uri)
+                        || (current_modded && occ.uri == doc_uri);
+                    if include {
                         let span = index
                             .name_span_for_symbol(&occ.uri, &occ.symbol)
                             .unwrap_or_else(|| occ.symbol.span.clone());
@@ -4993,11 +5323,12 @@ fn read_document_text(
 /// scope (local method scope, class hierarchy, or global scope).
 fn rename_collision_error(
     doc: &DocumentData,
-    index: &SymbolIndex,
+    view: &ScopeView,
     uri: &str,
     identity: &str,
     new_name: &str,
 ) -> Option<String> {
+    let index = view.index();
     if let Some(rest) = identity.strip_prefix("l:") {
         let prefix = rest.rsplit_once(':')?.0;
         let new_identity = format!("l:{}:{}", prefix, new_name);
@@ -5015,11 +5346,11 @@ fn rename_collision_error(
 
     if let Some(rest) = identity.strip_prefix("m:") {
         let (class_name, _member) = rest.split_once(':')?;
-        let mut classes = ancestry_chain(class_name, index);
-        classes.extend(derived_classes(class_name, index));
+        let mut classes = view.ancestry_chain(class_name);
+        classes.extend(view.derived_classes(class_name));
         classes.sort();
         classes.dedup();
-        let in_index = index.lookup(new_name).iter().any(|occ| {
+        let in_index = view.lookup(new_name).into_iter().any(|occ| {
             matches!(
                 occ.symbol.kind,
                 SymbolKind::Field | SymbolKind::Method | SymbolKind::EnumVariant
@@ -5029,9 +5360,8 @@ fn rename_collision_error(
                 .as_ref()
                 .is_some_and(|parent| classes.contains(parent))
         }) || classes.iter().any(|class| {
-            index
-                .lookup(&format!("{}.{}", class, new_name))
-                .iter()
+            view.lookup(&format!("{}.{}", class, new_name))
+                .into_iter()
                 .any(|occ| occ.symbol.parent.as_deref() == Some(class.as_str()))
         });
         let in_doc = doc.symbol_table.as_ref().is_some_and(|table| {
@@ -5056,7 +5386,7 @@ fn rename_collision_error(
     }
 
     if identity.starts_with("g:") {
-        let in_index = index.lookup(new_name).iter().any(|occ| {
+        let in_index = view.lookup(new_name).into_iter().any(|occ| {
             occ.symbol.parent.is_none() && is_definition_kind(&occ.symbol.kind)
         });
         let in_ast = doc.program.as_ref().is_some_and(|program| {
@@ -5083,16 +5413,57 @@ fn build_rename_edit(
     new_name: &str,
     documents: &Arc<DashMap<String, DocumentData>>,
     workspace: &Arc<RwLock<Option<Workspace>>>,
+    active_profile: u8,
+) -> std::result::Result<Option<WorkspaceEdit>, String> {
+    let workspace_guard = workspace.read().unwrap();
+    build_rename_edit_with_workspace(
+        doc,
+        index,
+        uri,
+        position,
+        new_name,
+        documents,
+        workspace_guard.as_ref(),
+        active_profile,
+    )
+}
+
+fn build_rename_edit_with_workspace(
+    doc: &DocumentData,
+    index: &SymbolIndex,
+    uri: &str,
+    position: Position,
+    new_name: &str,
+    documents: &Arc<DashMap<String, DocumentData>>,
+    workspace_ref: Option<&Workspace>,
+    active_profile: u8,
 ) -> std::result::Result<Option<WorkspaceEdit>, String> {
     if !is_renameable_identifier(new_name) {
         return Err(format!("'{}' is not a valid Enforce Script identifier", new_name));
     }
-    if uri_is_in_dependency(uri, workspace) {
+    if uri_is_in_dependency_workspace(workspace_ref, uri) {
         return Err("Cannot rename symbols declared in dependency roots".to_string());
     }
-    let Some((identity, current_name, _range)) =
-        resolve_rename_target(doc, index, uri, position)
-    else {
+    let mut resolved: Option<(
+        &DocumentData,
+        u8,
+        ModuleScope,
+        String,
+        String,
+        Range,
+    )> = None;
+    for candidate in nav_doc_variants(doc, position) {
+        let profile = nav_candidate_profile(doc, candidate, active_profile);
+        let input_scope = input_scope_for_uri(index, workspace_ref, uri);
+        let input_view = ScopeView::new(index, input_scope.clone(), profile);
+        if let Some((identity, current_name, range)) =
+            resolve_rename_target(candidate, &input_view, uri, position)
+        {
+            resolved = Some((candidate, profile, input_scope, identity, current_name, range));
+            break;
+        }
+    }
+    let Some((candidate, profile, input_scope, identity, current_name, _range)) = resolved else {
         return Err("No renameable symbol at position".to_string());
     };
     if !is_renameable_identifier(&current_name) {
@@ -5101,11 +5472,20 @@ fn build_rename_edit(
     if current_name == new_name {
         return Ok(None);
     }
-    if let Some(message) = rename_collision_error(doc, index, uri, &identity, new_name) {
+    let query_scope = query_scope_for_identity(
+        index,
+        workspace_ref,
+        uri,
+        &identity,
+        &input_scope,
+        profile,
+    );
+    let query_view = ScopeView::new(index, query_scope.clone(), profile);
+    if let Some(message) = rename_collision_error(candidate, &query_view, uri, &identity, new_name) {
         return Err(message);
     }
 
-    let target_module = target_module_for_uri(index, workspace, uri);
+    let target_module = target_module_for_uri(index, workspace_ref, uri);
 
     // Renaming a method must also rename overrides in derived classes: their
     // usages resolve to `m:<Derived>:<method>` identities. Include those
@@ -5114,23 +5494,19 @@ fn build_rename_edit(
     if let Some(rest) = identity.strip_prefix("m:")
         && let Some((class_name, member)) = rest.split_once(':')
     {
-        let is_method = index
-            .lookup(member)
-            .iter()
+        let is_method = query_view.lookup(member).into_iter().any(|occ| {
+            occ.symbol.kind == SymbolKind::Method
+                && occ.symbol.parent.as_deref() == Some(class_name)
+        }) || query_view
+            .lookup(&format!("{}.{}", class_name, member))
+            .into_iter()
             .any(|occ| {
                 occ.symbol.kind == SymbolKind::Method
                     && occ.symbol.parent.as_deref() == Some(class_name)
-            })
-            || index
-                .lookup(&format!("{}.{}", class_name, member))
-                .iter()
-                .any(|occ| {
-                    occ.symbol.kind == SymbolKind::Method
-                        && occ.symbol.parent.as_deref() == Some(class_name)
-                });
+            });
         if is_method {
-            for derived in derived_classes(class_name, index) {
-                let declares = index.lookup(member).iter().any(|occ| {
+            for derived in query_view.derived_classes(class_name) {
+                let declares = query_view.lookup(member).into_iter().any(|occ| {
                     occ.symbol.kind == SymbolKind::Method
                         && occ.symbol.parent.as_deref() == Some(derived.as_str())
                 });
@@ -5142,45 +5518,41 @@ fn build_rename_edit(
     }
 
     let mut spans_by_uri: HashMap<String, Vec<Span>> = HashMap::new();
-    let mut all_decls_dependency = true;
+    let mut dependency_decl_seen = false;
     let mut decl_count = 0usize;
     for target_identity in &target_identities {
-        let decl_spans = collect_identity_declaration_spans(
+        let decl_spans = collect_identity_declaration_spans_in_scope(
             index,
-            doc,
+            workspace_ref,
+            candidate,
             uri,
             target_identity,
-            target_module.as_deref(),
+            &query_scope,
+            &input_scope,
+            profile,
         );
         for (decl_uri, span) in decl_spans {
-            decl_count += 1;
-            if !uri_is_in_dependency(&decl_uri, workspace) {
-                all_decls_dependency = false;
+            if uri_is_in_dependency_workspace(workspace_ref, &decl_uri) {
+                dependency_decl_seen = true;
+                continue;
             }
+            decl_count += 1;
             spans_by_uri.entry(decl_uri).or_default().push(span);
         }
-        if let Some(occurrences) = index.by_identity.get(target_identity) {
-            let is_local = target_identity.starts_with("l:");
-            for (occ_uri, span) in occurrences {
-                if !is_local {
-                    if let Some(module) = target_module.as_deref()
-                        && index.module_for_uri(occ_uri) != Some(module)
-                    {
-                        continue;
-                    }
-                }
-                spans_by_uri
-                    .entry(occ_uri.clone())
-                    .or_default()
-                    .push(span.clone());
+        let occurrences =
+            index.identity_occurrences_in_scope(target_identity, &query_scope, profile);
+        for (occ_uri, span) in occurrences {
+            if uri_is_in_dependency_workspace(workspace_ref, &occ_uri) {
+                continue;
             }
+            spans_by_uri.entry(occ_uri).or_default().push(span);
         }
     }
     if decl_count == 0 {
+        if dependency_decl_seen {
+            return Err("Cannot rename symbols declared in dependency roots".to_string());
+        }
         return Err(format!("Cannot determine declaration for '{}'", current_name));
-    }
-    if all_decls_dependency {
-        return Err("Cannot rename symbols declared in dependency roots".to_string());
     }
 
     let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
@@ -5769,33 +6141,54 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
 
         if let Some(doc) = self.documents.get(&uri) {
+            let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+            let workspace_guard = self.workspace.read().unwrap();
+            let workspace_ref = workspace_guard.as_ref();
+            let index_guard = self.symbol_index.read().unwrap();
+            let index_ref = index_guard.as_ref();
             for candidate in nav_doc_variants(&doc, position) {
                 // Find symbol name at position (would need better parsing to find function being called)
-                if let Some(symbol_name) = find_symbol_at_position(&candidate.text, position)
-                    && let Some(symbol_table) = candidate.symbol_table.as_ref()
+                let Some(symbol_name) = find_symbol_at_position(&candidate.text, position) else {
+                    continue;
+                };
+                if let Some(symbol_table) = candidate.symbol_table.as_ref()
                     && let Some(symbol) = symbol_table.lookup(&symbol_name)
-                {
-                    // Only provide signature help for functions and methods
-                    if matches!(
+                    && matches!(
                         symbol.kind,
                         crate::semantic::SymbolKind::Function
                             | crate::semantic::SymbolKind::Method
-                    ) {
-                        // For now, provide basic signature info
-                        // A full implementation would parse parameters from the symbol
-                        let signature = SignatureInformation {
-                            label: format!("{}()", symbol.name),
-                            documentation: None,
-                            parameters: None,
-                            active_parameter: None,
-                        };
-
-                        return Ok(Some(SignatureHelp {
-                            signatures: vec![signature],
-                            active_signature: Some(0),
-                            active_parameter: None,
-                        }));
-                    }
+                    )
+                {
+                    return Ok(Some(signature_help_for_symbol(symbol)));
+                }
+                let Some(index) = index_ref else {
+                    continue;
+                };
+                let profile = nav_candidate_profile(&doc, candidate, active_profile);
+                let scope = input_scope_for_uri(index, workspace_ref, &uri);
+                let view = ScopeView::new(index, scope, profile);
+                let enclosing = candidate
+                    .program
+                    .as_ref()
+                    .and_then(|program| enclosing_class(program, position));
+                let chain = enclosing
+                    .as_deref()
+                    .map(|class| view.ancestry_chain(class));
+                let found = view.lookup(&symbol_name).into_iter().find(|occ| match occ.symbol.kind {
+                    SymbolKind::Function => occ.symbol.parent.is_none(),
+                    SymbolKind::Method => occ
+                        .symbol
+                        .parent
+                        .as_deref()
+                        .is_some_and(|parent| {
+                            chain
+                                .as_ref()
+                                .is_some_and(|chain| chain.iter().any(|c| c == parent))
+                        }),
+                    _ => false,
+                });
+                if let Some(occ) = found {
+                    return Ok(Some(signature_help_for_symbol(&occ.symbol)));
                 }
             }
         }
@@ -5822,16 +6215,26 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let lenient = self.lenient_member_scope.load(Ordering::Relaxed);
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
+        let index_guard = self.symbol_index.read().unwrap();
+        let index_ref = index_guard.as_ref();
         for candidate in nav_doc_variants(&doc, position) {
-            if let Some(location) = self.widget_reference_location(candidate, position) {
+            if let Some(location) =
+                self.widget_reference_location(candidate, position, workspace_ref)
+            {
                 return Ok(Some(GotoDefinitionResponse::Scalar(location)));
             }
+            let profile = nav_candidate_profile(&doc, candidate, active_profile);
             if let Some(location) = Self::goto_definition_in_doc(
                 &uri,
                 &uri_str,
                 candidate,
                 position,
-                &self.symbol_index,
+                index_ref,
+                workspace_ref,
+                profile,
                 lenient,
             ) {
                 return Ok(Some(GotoDefinitionResponse::Scalar(location)));
@@ -5858,22 +6261,21 @@ impl LanguageServer for Backend {
             }
         }
 
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let target_module = if params.context.include_declaration {
-            target_module_for_uri(index, &self.workspace, &uri_str)
-        } else {
-            None
-        };
         Ok(reference_locations_for_doc(
             &doc,
             index,
+            workspace_ref,
             &uri_str,
             position,
             params.context.include_declaration,
-            target_module.as_deref(),
+            active_profile,
         ))
     }
 
@@ -5897,17 +6299,20 @@ impl LanguageServer for Backend {
                 index.ensure_identities();
             }
         }
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
         let item = prepare_call_hierarchy_for_doc(
             &doc,
             index,
+            workspace_ref,
             &uri_str,
             position,
-            target_module.as_deref(),
+            active_profile,
         );
         Ok(item.map(|item| vec![item]))
     }
@@ -5925,14 +6330,35 @@ impl LanguageServer for Backend {
                 index.ensure_identities();
             }
         }
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let profile = call_hierarchy_item_profile(&item, active_profile);
+        let item_uri = item.uri.as_str().to_string();
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let Some(identity) = call_hierarchy_identity_from_item(index, &item) else {
+        let input_scope = input_scope_for_uri(index, workspace_ref, &item_uri);
+        let Some(identity) =
+            call_hierarchy_identity_from_item_in_scope(index, &item, &input_scope, profile)
+        else {
             return Ok(None);
         };
-        Ok(Some(call_hierarchy_incoming_calls(index, &identity)))
+        let query_scope = query_scope_for_identity(
+            index,
+            workspace_ref,
+            &item_uri,
+            &identity,
+            &input_scope,
+            profile,
+        );
+        Ok(Some(call_hierarchy_incoming_calls(
+            index,
+            &identity,
+            &query_scope,
+            profile,
+        )))
     }
 
     async fn outgoing_calls(
@@ -5948,21 +6374,33 @@ impl LanguageServer for Backend {
                 index.ensure_identities();
             }
         }
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let profile = call_hierarchy_item_profile(&item, active_profile);
+        let item_uri = item.uri.as_str().to_string();
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let target_module = target_module_for_uri(index, &self.workspace, &uri_str);
-        let Some(method_line) =
-            call_hierarchy_outgoing_caller_line(index, &item, target_module.as_deref())
-        else {
+        let target_module = target_module_for_uri(index, workspace_ref, &item_uri);
+        let input_scope = input_scope_for_uri(index, workspace_ref, &item_uri);
+        let Some(method_line) = call_hierarchy_outgoing_caller_line_in_scope(
+            index,
+            &item,
+            target_module.as_deref(),
+            &input_scope,
+            profile,
+        ) else {
             return Ok(None);
         };
         let calls = call_hierarchy_outgoing_calls(
             index,
-            &uri_str,
+            &item_uri,
             method_line,
             target_module.as_deref(),
+            &input_scope,
+            profile,
         );
         Ok(Some(calls))
     }
@@ -6001,12 +6439,23 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
         for candidate in nav_doc_variants(&doc, position) {
-            let locations = implementation_locations(candidate, index, &uri_str, position);
+            let profile = nav_candidate_profile(&doc, candidate, active_profile);
+            let locations = implementation_locations(
+                candidate,
+                index,
+                workspace_ref,
+                &uri_str,
+                position,
+                profile,
+            );
             if !locations.is_empty() {
                 return Ok(locations_to_goto_response(locations));
             }
@@ -6025,13 +6474,19 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
         for candidate in nav_doc_variants(&doc, position) {
+            let profile = nav_candidate_profile(&doc, candidate, active_profile);
+            let input_scope = input_scope_for_uri(index, workspace_ref, &uri_str);
+            let view = ScopeView::new(index, input_scope, profile);
             if let Some(location) =
-                type_definition_location(candidate, index, &uri_str, position)
+                type_definition_location(candidate, &view, &uri_str, position)
             {
                 return Ok(Some(GotoDefinitionResponse::Scalar(location)));
             }
@@ -6093,31 +6548,61 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri_str) else {
             return Ok(None);
         };
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        let Some((identity, name, range)) =
-            resolve_rename_target(&doc, index, &uri_str, position)
-        else {
+        let mut resolved: Option<(
+            &DocumentData,
+            u8,
+            ModuleScope,
+            String,
+            String,
+            Range,
+        )> = None;
+        for candidate in nav_doc_variants(&doc, position) {
+            let profile = nav_candidate_profile(&doc, candidate, active_profile);
+            let input_scope = input_scope_for_uri(index, workspace_ref, &uri_str);
+            let input_view = ScopeView::new(index, input_scope.clone(), profile);
+            if let Some((identity, name, range)) =
+                resolve_rename_target(candidate, &input_view, &uri_str, position)
+            {
+                resolved = Some((candidate, profile, input_scope, identity, name, range));
+                break;
+            }
+        }
+        let Some((candidate, profile, input_scope, identity, name, range)) = resolved else {
             return Ok(None);
         };
-        if !is_renameable_identifier(&name) || uri_is_in_dependency(&uri_str, &self.workspace) {
+        if !is_renameable_identifier(&name) || uri_is_in_dependency_workspace(workspace_ref, &uri_str)
+        {
             return Ok(None);
         }
-        let target_module =
-            target_module_for_uri(index, &self.workspace, &uri_str);
-        let decls = collect_identity_declaration_spans(
+        let query_scope = query_scope_for_identity(
             index,
-            &doc,
+            workspace_ref,
             &uri_str,
             &identity,
-            target_module.as_deref(),
+            &input_scope,
+            profile,
+        );
+        let decls = collect_identity_declaration_spans_in_scope(
+            index,
+            workspace_ref,
+            candidate,
+            &uri_str,
+            &identity,
+            &query_scope,
+            &input_scope,
+            profile,
         );
         if decls.is_empty()
             || decls
                 .iter()
-                .all(|(decl_uri, _)| uri_is_in_dependency(decl_uri, &self.workspace))
+                .all(|(decl_uri, _)| uri_is_in_dependency_workspace(workspace_ref, decl_uri))
         {
             return Ok(None);
         }
@@ -6141,18 +6626,22 @@ impl LanguageServer for Backend {
                 index.ensure_identities();
             }
         }
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         let Some(index) = index_guard.as_ref() else {
             return Ok(None);
         };
-        match build_rename_edit(
+        match build_rename_edit_with_workspace(
             &doc,
             index,
             &uri_str,
             position,
             &params.new_name,
             &self.documents,
-            &self.workspace,
+            workspace_ref,
+            active_profile,
         ) {
             Ok(edit) => Ok(edit),
             Err(message) => Err(tower_lsp::jsonrpc::Error::invalid_params(message)),
@@ -6176,11 +6665,17 @@ impl LanguageServer for Backend {
         let Some(doc) = self.documents.get(&uri) else {
             return Ok(None);
         };
+        let active_profile = self.active_profile_mask.load(Ordering::Relaxed);
+        let workspace_guard = self.workspace.read().unwrap();
+        let workspace_ref = workspace_guard.as_ref();
         let index_guard = self.symbol_index.read().unwrap();
         Ok(inlay_hints_for_doc(
+            &uri,
             &doc,
+            workspace_ref,
             index_guard.as_ref(),
             params.range,
+            active_profile,
         ))
     }
 }
@@ -6191,27 +6686,33 @@ impl Backend {
         uri_str: &str,
         doc: &DocumentData,
         position: Position,
-        symbol_index: &Arc<RwLock<Option<SymbolIndex>>>,
+        index: Option<&SymbolIndex>,
+        workspace: Option<&Workspace>,
+        profile: u8,
         lenient: bool,
     ) -> Option<Location> {
         let symbol_name = find_symbol_at_position(&doc.text, position)?;
+        let view = index.map(|idx| {
+            let scope = input_scope_for_uri(idx, workspace, uri_str);
+            ScopeView::new(idx, scope, profile)
+        });
 
         // 1. Member access (`obj.name`): resolve the member via the OBJECT's type
         //    (not the enclosing class), including inherited members.
         if let Some(program) = doc.program.as_ref()
             && let Some((object_expr, member)) = find_member_access_at(program, position)
         {
-            if let Some(index) = symbol_index.read().unwrap().as_ref() {
+            if let Some(view) = view.as_ref() {
                 let enclosing = enclosing_class(program, position);
                 let is_super = matches!(object_expr, Expression::Super(_));
                 if let Some(type_name) =
-                    resolve_expr_type(object_expr, doc, index, enclosing.as_deref())
+                    resolve_expr_type(object_expr, doc, view, enclosing.as_deref())
                 {
                     // `super.Member` resolves to the origin/parent declaration, not
                     // the modded override living in the current file.
                     if is_super {
                         if let Some(occ) =
-                            find_member_in_hierarchy_skip_uri(&type_name, member, index, uri_str)
+                            find_member_in_hierarchy_skip_uri(&type_name, member, view, uri_str)
                             && let Ok(url) = Url::parse(&occ.uri)
                         {
                             return Some(Location {
@@ -6229,7 +6730,7 @@ impl Backend {
                             range: span_to_range(&symbol.span),
                         });
                     }
-                    if let Some(occ) = find_member_in_hierarchy(&type_name, member, index)
+                    if let Some(occ) = find_member_in_hierarchy(&type_name, member, view)
                         && let Ok(url) = Url::parse(&occ.uri)
                     {
                         return Some(Location {
@@ -6250,10 +6751,10 @@ impl Backend {
             && let Some(name) = class_name_at(program, position, &symbol_name)
             && is_modded_class_doc(&name, doc)
         {
-            if let Some(index) = symbol_index.read().unwrap().as_ref() {
-                let best = index
+            if let Some(view) = view.as_ref() {
+                let best = view
                     .lookup(&name)
-                    .iter()
+                    .into_iter()
                     .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
                 if let Some(m) = best
                     && let Ok(url) = Url::parse(&m.uri)
@@ -6282,8 +6783,8 @@ impl Backend {
                     range: span_to_range(&symbol.span),
                 });
             }
-            if let Some(index) = symbol_index.read().unwrap().as_ref()
-                && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, index)
+            if let Some(view) = view.as_ref()
+                && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, view)
                 && let Ok(url) = Url::parse(&occ.uri)
             {
                 return Some(Location {
@@ -6305,12 +6806,13 @@ impl Backend {
 
         // 4. Cross-file: a global symbol (class/enum/function/variable). Only in
         //    lenient mode do we also fall back to a same-named member of another class.
-        if let Some(index) = symbol_index.read().unwrap().as_ref() {
-            let matches = index.lookup(&symbol_name);
+        if let Some(view) = view.as_ref() {
+            let matches = view.lookup(&symbol_name);
             let best = matches
                 .iter()
+                .copied()
                 .find(|m| is_definition_kind(&m.symbol.kind))
-                .or_else(|| if lenient { matches.first() } else { None });
+                .or_else(|| if lenient { matches.first().copied() } else { None });
             if let Some(m) = best
                 && let Ok(url) = Url::parse(&m.uri)
             {
@@ -6652,7 +7154,7 @@ fn position_in_range(position: Position, range: Range) -> bool {
 fn callable_parameters(
     callee: &Expression,
     doc: &DocumentData,
-    index: Option<&SymbolIndex>,
+    view: Option<&ScopeView>,
     enclosing: Option<&str>,
 ) -> Option<Vec<Parameter>> {
     match callee {
@@ -6672,18 +7174,18 @@ fn callable_parameters(
                     }
                 }
             }
-            let index = index?;
-            if let Some(occ) = index
+            let view = view?;
+            if let Some(occ) = view
                 .lookup(name)
-                .iter()
+                .into_iter()
                 .find(|m| m.symbol.kind == SymbolKind::Function && m.symbol.parent.is_none())
                 && !occ.symbol.parameters.is_empty()
             {
                 return Some(occ.symbol.parameters.clone());
             }
             if let Some(enclosing_class) = enclosing {
-                for ancestor in ancestry_chain(enclosing_class, index) {
-                    if let Some(occ) = index.lookup(name).iter().find(|m| {
+                for ancestor in view.ancestry_chain(enclosing_class) {
+                    if let Some(occ) = view.lookup(name).into_iter().find(|m| {
                         m.symbol.kind == SymbolKind::Method
                             && m.symbol.parent.as_deref() == Some(ancestor.as_str())
                     }) && !occ.symbol.parameters.is_empty()
@@ -6695,15 +7197,15 @@ fn callable_parameters(
             None
         }
         Expression::MemberAccess { object, member, .. } => {
-            let index = index?;
-            let obj_type = resolve_expr_type(object, doc, index, enclosing)?;
+            let view = view?;
+            let obj_type = resolve_expr_type(object, doc, view, enclosing)?;
             if let Some(st) = &doc.symbol_table
                 && let Some(sym) = st.lookup_in_class(&obj_type, member)
                 && !sym.parameters.is_empty()
             {
                 return Some(sym.parameters.clone());
             }
-            let occ = find_member_in_hierarchy(&obj_type, member, index)?;
+            let occ = find_member_in_hierarchy(&obj_type, member, view)?;
             if occ.symbol.parameters.is_empty() {
                 None
             } else {
@@ -6714,21 +7216,21 @@ fn callable_parameters(
     }
 }
 
-struct InlayHintCollector<'a> {
+struct InlayHintCollector<'a, 'v> {
     doc: &'a DocumentData,
-    index: Option<&'a SymbolIndex>,
+    view: Option<&'a ScopeView<'v>>,
     enclosing: Option<&'a str>,
     range: Range,
     hints: Vec<InlayHint>,
 }
 
-impl<'a> InlayHintCollector<'a> {
+impl<'a, 'v> InlayHintCollector<'a, 'v> {
     fn add_parameter_hints(&mut self, call: &Expression, callee: &Expression, arguments: &[Expression]) {
         let _ = call;
         if arguments.is_empty() {
             return;
         }
-        let Some(params) = callable_parameters(callee, self.doc, self.index, self.enclosing) else {
+        let Some(params) = callable_parameters(callee, self.doc, self.view, self.enclosing) else {
             return;
         };
         for (arg, param) in arguments.iter().zip(params.iter()) {
@@ -6770,8 +7272,8 @@ impl<'a> InlayHintCollector<'a> {
                     if let Some(expr) = init {
                         self.walk_expression(expr);
                         if is_auto
-                            && let (Some(index), Some(span)) = (self.index, name_spans.get(idx))
-                            && let Some(ty) = resolve_expr_type_ref(expr, self.doc, index, self.enclosing)
+                            && let (Some(view), Some(span)) = (self.view, name_spans.get(idx))
+                            && let Some(ty) = resolve_expr_type_ref(expr, self.doc, view, self.enclosing)
                         {
                             let display = type_ref_display(&ty);
                             if display != "auto" && display != "void" {
@@ -6914,15 +7416,15 @@ impl<'a> InlayHintCollector<'a> {
     }
 }
 
-fn document_inlay_hints(
-    doc: &DocumentData,
-    program: &Program,
-    index: Option<&SymbolIndex>,
+fn document_inlay_hints<'a, 'v>(
+    doc: &'a DocumentData,
+    program: &'a Program,
+    view: Option<&'a ScopeView<'v>>,
     range: Range,
 ) -> Vec<InlayHint> {
     let mut collector = InlayHintCollector {
         doc,
-        index,
+        view,
         enclosing: None,
         range,
         hints: Vec::new(),
@@ -7132,10 +7634,11 @@ mod tests {
         );
 
         // A member inherited from `Base` resolves for `Child` (walk the hierarchy).
-        let found = find_member_in_hierarchy("Child", "m_value", &index).unwrap();
+        let view = ScopeView::global(&index);
+        let found = find_member_in_hierarchy("Child", "m_value", &view).unwrap();
         assert_eq!(found.symbol.parent.as_deref(), Some("Base"));
         // Not part of the hierarchy → None.
-        assert!(find_member_in_hierarchy("Unrelated", "m_value", &index).is_none());
+        assert!(find_member_in_hierarchy("Unrelated", "m_value", &view).is_none());
     }
 
     #[test]
@@ -7215,21 +7718,22 @@ class Test {
 }"#;
         let (doc, index) = test_doc_and_index(code);
         let program = doc.program.as_ref().unwrap();
+        let view = ScopeView::global(&index);
 
         let pos_players = position_of(code, "GetPlayers(players)");
         let (obj_players, member) = find_member_access_at(program, pos_players).unwrap();
         assert_eq!(member, "GetPlayers");
         assert_eq!(
-            resolve_expr_type(obj_players, &doc, &index, Some("Test")),
+            resolve_expr_type(obj_players, &doc, &view, Some("Test")),
             Some("DayZGame".to_string())
         );
-        assert!(find_member_in_hierarchy("DayZGame", "GetPlayers", &index).is_some());
+        assert!(find_member_in_hierarchy("DayZGame", "GetPlayers", &view).is_some());
 
         let pos_calllater = position_of(code, "CallLater()");
         let (obj_calllater, member) = find_member_access_at(program, pos_calllater).unwrap();
         assert_eq!(member, "CallLater");
         assert_eq!(
-            resolve_expr_type(obj_calllater, &doc, &index, Some("Test")),
+            resolve_expr_type(obj_calllater, &doc, &view, Some("Test")),
             Some("ScriptCallQueue".to_string())
         );
     }
@@ -7465,6 +7969,7 @@ class Test {
             "RenamedField",
             &documents,
             &workspace,
+            PROFILE_BOTH,
         )
         .expect("rename ok")
         .expect("edits");
@@ -7489,6 +7994,7 @@ class Test {
             "Bar",
             &documents,
             &workspace,
+            PROFILE_BOTH,
         )
         .expect("rename class ok")
         .expect("edits");
@@ -7540,7 +8046,16 @@ class Test {
 
         let try_rename = |marker: &str, new_name: &str| {
             let pos = position_of(code, marker);
-            build_rename_edit(&doc, &index, uri, pos, new_name, &documents, &workspace)
+            build_rename_edit(
+                &doc,
+                &index,
+                uri,
+                pos,
+                new_name,
+                &documents,
+                &workspace,
+                PROFILE_BOTH,
+            )
         };
 
         // Field a -> b (already exists in class): refused.
@@ -7592,8 +8107,10 @@ class Test {
         let locs = implementation_locations(
             &doc,
             &index,
+            None,
             mod_uri,
             Position::new(pos.line, pos.character),
+            PROFILE_BOTH,
         );
         assert!(
             locs.iter().any(|l| l.uri.as_str() == mod_uri),
@@ -7689,8 +8206,9 @@ class Test {
 }"#;
         let (doc, index) = test_doc_and_index(code);
         let program = doc.program.as_ref().unwrap();
+        let view = ScopeView::global(&index);
         let range = Range::new(Position::new(0, 0), Position::new(100, 0));
-        let hints = document_inlay_hints(&doc, program, Some(&index), range);
+        let hints = document_inlay_hints(&doc, program, Some(&view), range);
         let labels: Vec<String> = hints
             .iter()
             .map(|h| match &h.label {
@@ -7718,15 +8236,16 @@ class Test {
 }"#;
         let (doc, index) = test_doc_and_index(code);
         let program = doc.program.as_ref().unwrap();
+        let view = ScopeView::global(&index);
 
         let pos_items = position_of(code, "items[0].Ping");
         let pos_items = Position::new(pos_items.line, pos_items.character + "items[0].".len() as u32);
         let (obj_items, _) = find_member_access_at(program, pos_items).unwrap();
         assert_eq!(
-            resolve_expr_type(obj_items, &doc, &index, Some("Test")),
+            resolve_expr_type(obj_items, &doc, &view, Some("Test")),
             Some("Item".to_string())
         );
-        let members = collect_members("Item", &index, &doc, "");
+        let members = collect_members("Item", &view, &doc, "");
         assert!(members.iter().any(|m| m.label == "Ping"), "{:?}", members);
 
         let lookup_line = code
@@ -7742,7 +8261,7 @@ class Test {
         let pos_lookup = Position::new(lookup_line, lookup_col);
         let (obj_lookup, _) = find_member_access_at(program, pos_lookup).unwrap();
         assert_eq!(
-            resolve_expr_type(obj_lookup, &doc, &index, Some("Test")),
+            resolve_expr_type(obj_lookup, &doc, &view, Some("Test")),
             Some("Item".to_string())
         );
     }
@@ -7763,6 +8282,7 @@ class Test {
 }"#;
         let (doc, index) = test_doc_and_index(code);
         let program = doc.program.as_ref().unwrap();
+        let view = ScopeView::global(&index);
 
         let literal_line = code
             .lines()
@@ -7777,10 +8297,10 @@ class Test {
         let literal_pos = Position::new(literal_line, literal_col);
         let (literal_obj, _) = find_member_access_at(program, literal_pos).unwrap();
         assert_eq!(
-            resolve_expr_type(literal_obj, &doc, &index, Some("Test")),
+            resolve_expr_type(literal_obj, &doc, &view, Some("Test")),
             Some("string".to_string())
         );
-        let string_members = collect_members("string", &index, &doc, "");
+        let string_members = collect_members("string", &view, &doc, "");
         assert!(
             string_members.iter().any(|m| m.label == "Length"),
             "{:?}",
@@ -7800,10 +8320,10 @@ class Test {
         let zero_pos = Position::new(zero_line, zero_col);
         let (zero_obj, _) = find_member_access_at(program, zero_pos).unwrap();
         assert_eq!(
-            resolve_expr_type(zero_obj, &doc, &index, Some("Test")),
+            resolve_expr_type(zero_obj, &doc, &view, Some("Test")),
             Some("vector".to_string())
         );
-        let vector_members = collect_members("vector", &index, &doc, "");
+        let vector_members = collect_members("vector", &view, &doc, "");
         assert!(
             vector_members.iter().any(|m| m.label == "Zero"),
             "{:?}",
@@ -7829,8 +8349,9 @@ class Test {
 }"#;
         let (doc, index) = test_doc_and_index(code);
         let program = doc.program.as_ref().unwrap();
+        let view = ScopeView::global(&index);
         let range = Range::new(Position::new(0, 0), Position::new(100, 0));
-        let hints = document_inlay_hints(&doc, program, Some(&index), range);
+        let hints = document_inlay_hints(&doc, program, Some(&view), range);
         let labels: Vec<String> = hints
             .iter()
             .filter_map(|h| match &h.label {
@@ -7850,7 +8371,7 @@ class Test {
             TypeRef::Class("T".to_string()),
             &receiver,
             &doc,
-            &index,
+            &view,
         );
         assert_eq!(type_ref_display(&substituted), "Player");
 
@@ -7863,13 +8384,13 @@ class Test {
         // Substituted member symbols update return type, parameter types and signature.
         let table = doc.symbol_table.as_ref().unwrap();
         let get_sym = table.lookup_in_class("Box", "Get").unwrap();
-        let get_sub = substituted_member_symbol(get_sym, &receiver, &doc, &index);
+        let get_sub = substituted_member_symbol(get_sym, &receiver, &doc, &view);
         assert_eq!(
             type_ref_display(get_sub.type_ref.as_ref().unwrap()),
             "Player"
         );
         let set_sym = table.lookup_in_class("Box", "Set").unwrap();
-        let set_sub = substituted_member_symbol(set_sym, &receiver, &doc, &index);
+        let set_sub = substituted_member_symbol(set_sym, &receiver, &doc, &view);
         let sig = set_sub.signature.as_deref().unwrap_or("");
         assert!(sig.contains("Player v"), "{sig}");
     }
@@ -8047,39 +8568,28 @@ class Test {
             alternate: None,
         };
 
-        // Rename keeps the strict module filter (duplicate plain classes).
-        let strict = collect_identity_declaration_spans(
+        // References and rename include the base declaration across the modded
+        // chain (query scope of the declaration module plus its dependents).
+        let scope = index.global_scope();
+        let spans = collect_identity_declaration_spans_in_scope(
             &index,
+            None,
             &doc,
             mod_uri,
             "m:X:Check",
-            Some("modB"),
-        );
-        assert!(strict.iter().any(|(uri, _)| uri == mod_uri), "{:?}", strict);
-        assert!(
-            !strict.iter().any(|(uri, _)| uri == base_uri),
-            "{:?}",
-            strict
-        );
-
-        // References include the base declaration across the modded chain.
-        let widened = collect_identity_declaration_spans_with_modded(
-            &index,
-            &doc,
-            mod_uri,
-            "m:X:Check",
-            Some("modB"),
-            true,
+            &scope,
+            &scope,
+            PROFILE_BOTH,
         );
         assert!(
-            widened.iter().any(|(uri, _)| uri == base_uri),
+            spans.iter().any(|(uri, _)| uri == base_uri),
             "{:?}",
-            widened
+            spans
         );
         assert!(
-            widened.iter().any(|(uri, _)| uri == mod_uri),
+            spans.iter().any(|(uri, _)| uri == mod_uri),
             "{:?}",
-            widened
+            spans
         );
     }
 
@@ -8134,28 +8644,31 @@ class Test {
             alternate: None,
         };
 
-        let widened = collect_identity_declaration_spans_with_modded(
+        let scope = index.global_scope();
+        let spans = collect_identity_declaration_spans_in_scope(
             &index,
+            None,
             &doc,
             mod_uri,
             "m:X:Check",
-            Some("modB"),
-            true,
+            &scope,
+            &scope,
+            PROFILE_BOTH,
         );
         assert!(
-            widened.iter().any(|(uri, _)| uri == base_uri),
+            spans.iter().any(|(uri, _)| uri == base_uri),
             "dependency origin declaration must be included: {:?}",
-            widened
+            spans
         );
         assert!(
-            widened.iter().any(|(uri, _)| uri == mod_uri),
+            spans.iter().any(|(uri, _)| uri == mod_uri),
             "modded declaration must be included: {:?}",
-            widened
+            spans
         );
         assert!(
-            !widened.iter().any(|(uri, _)| uri == dup_uri),
+            !spans.iter().any(|(uri, _)| uri == dup_uri),
             "unrelated plain duplicate must be excluded: {:?}",
-            widened
+            spans
         );
     }
 
@@ -8195,6 +8708,8 @@ class Test {
         let mut index = SymbolIndex::default();
         index.index_text_with_options(uri, code, &HashSet::new(), true, None);
         index.resolve_identities();
+        let view = ScopeView::global(&index);
+        let scope = index.global_scope();
         let decl_pos = |needle: &str| -> Position {
             let mut position = position_of(code, needle);
             position.character += "void ".len() as u32;
@@ -8202,7 +8717,7 @@ class Test {
         };
 
         // Prepare on the declaration name `Start`.
-        let identity = usage_identity_at_position(&doc, &index, uri, decl_pos("void Start"))
+        let identity = usage_identity_at_position(&doc, &view, uri, decl_pos("void Start"))
             .expect("declaration resolves");
         assert_eq!(identity, "m:A:Start");
         let occ = index
@@ -8230,12 +8745,13 @@ class Test {
 
         // Prepare on a call site resolves the callee declaration.
         let call_pos = position_of(code, "Middle();");
-        let call_identity = usage_identity_at_position(&doc, &index, uri, call_pos)
+        let call_identity = usage_identity_at_position(&doc, &view, uri, call_pos)
             .expect("call site resolves");
         assert_eq!(call_identity, "m:A:Middle");
 
         // Outgoing calls from Start: Middle (two call sites) and Helper.
-        let outgoing = call_hierarchy_outgoing_calls(&index, uri, 3, None);
+        let outgoing =
+            call_hierarchy_outgoing_calls(&index, uri, 3, None, &scope, PROFILE_BOTH);
         assert_eq!(outgoing.len(), 2, "{:?}", outgoing);
         assert_eq!(outgoing[0].to.name, "Middle");
         assert_eq!(
@@ -8265,7 +8781,8 @@ class Test {
         );
 
         // Incoming calls for Helper: Start and Middle.
-        let incoming = call_hierarchy_incoming_calls(&index, "m:A:Helper");
+        let incoming =
+            call_hierarchy_incoming_calls(&index, "m:A:Helper", &scope, PROFILE_BOTH);
         assert_eq!(incoming.len(), 2, "{:?}", incoming);
         assert_eq!(incoming[0].from.name, "Start");
         assert_eq!(incoming[0].from.detail.as_deref(), Some("A"));
@@ -8342,10 +8859,12 @@ class Test {
             alternate: None,
         };
 
+        let view = ScopeView::global(&index);
+        let scope = index.global_scope();
         // Cursor on `Check` in `super.Check()` resolves to the origin identity.
         let mut super_pos = position_of(mod_code, "super.Check");
         super_pos.character += "super.".len() as u32;
-        let identity = usage_identity_at_position(&doc, &index, mod_uri, super_pos)
+        let identity = usage_identity_at_position(&doc, &view, mod_uri, super_pos)
             .expect("super.Check resolves");
         assert_eq!(identity, "m:X:Check");
 
@@ -8361,7 +8880,14 @@ class Test {
 
         // Outgoing from the modded override: `super.Check()` points to the
         // base/plain declaration (other file), not to the override itself.
-        let outgoing = call_hierarchy_outgoing_calls(&index, mod_uri, 3, Some("modB"));
+        let outgoing = call_hierarchy_outgoing_calls(
+            &index,
+            mod_uri,
+            3,
+            Some("modB"),
+            &scope,
+            PROFILE_BOTH,
+        );
         assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
         assert_eq!(outgoing[0].to.name, "Check");
         assert_eq!(outgoing[0].to.uri.as_str(), base_uri);
@@ -8378,7 +8904,8 @@ class Test {
         );
 
         // Incoming for the shared identity includes the modded override caller.
-        let incoming = call_hierarchy_incoming_calls(&index, "m:X:Check");
+        let incoming =
+            call_hierarchy_incoming_calls(&index, "m:X:Check", &scope, PROFILE_BOTH);
         assert_eq!(incoming.len(), 1, "{:?}", incoming);
         assert_eq!(incoming[0].from.name, "Check");
         assert_eq!(incoming[0].from.uri.as_str(), mod_uri);
@@ -8538,13 +9065,16 @@ class Test {
             .declaration_for_identity("m:Class:Cast", Some("project"))
             .expect("Class.Cast declaration");
         assert_eq!(decl.uri, dep_uri);
-        let spans = collect_identity_declaration_spans_with_modded(
+        let scope = index.global_scope();
+        let spans = collect_identity_declaration_spans_in_scope(
             &index,
+            None,
             &doc,
             project_uri,
             "m:Class:Cast",
-            Some("project"),
-            true,
+            &scope,
+            &scope,
+            PROFILE_BOTH,
         );
         assert!(
             spans.iter().any(|(uri, _)| uri == dep_uri),
@@ -8640,19 +9170,23 @@ class Test {
         );
         index.resolve_identities();
 
+        let view = ScopeView::global(&index);
+        let scope = index.global_scope();
         let pos_cast = position_of(code, "Cast(item)");
-        let local_identity = usage_identity_at_position(alt, &index, uri, pos_local)
+        let local_identity = usage_identity_at_position(alt, &view, uri, pos_local)
             .expect("local identity via alt");
         assert!(local_identity.starts_with("l:"), "{local_identity}");
         assert!(local_identity.ends_with(":local"), "{local_identity}");
         let decl_line = position_of(code, "int local").line;
-        let local_spans = collect_identity_declaration_spans_with_modded(
+        let local_spans = collect_identity_declaration_spans_in_scope(
             &index,
+            None,
             alt,
             uri,
             &local_identity,
-            None,
-            true,
+            &scope,
+            &scope,
+            PROFILE_BOTH,
         );
         assert!(
             local_spans
@@ -8661,7 +9195,7 @@ class Test {
             "{:?}",
             local_spans
         );
-        let cast_identity = usage_identity_at_position(alt, &index, uri, pos_cast)
+        let cast_identity = usage_identity_at_position(alt, &view, uri, pos_cast)
             .expect("member identity via alt");
         assert_eq!(cast_identity, "m:Class:Cast");
         assert!(
@@ -8679,17 +9213,30 @@ class Test {
             "member references via alt"
         );
 
-        let symbol_index = Arc::new(RwLock::new(Some(index)));
-        let (hover_local, trace_local) =
-            Backend::get_hover_traced_in_doc(uri, alt, pos_local, &symbol_index, false);
+        let (hover_local, trace_local) = Backend::get_hover_traced_in_doc(
+            uri,
+            alt,
+            pos_local,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
         assert!(
             hover_local.is_some(),
             "branch={} reason={}",
             trace_local.branch,
             trace_local.reason
         );
-        let (hover_cast, trace_cast) =
-            Backend::get_hover_traced_in_doc(uri, alt, pos_cast, &symbol_index, false);
+        let (hover_cast, trace_cast) = Backend::get_hover_traced_in_doc(
+            uri,
+            alt,
+            pos_cast,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
         assert!(
             hover_cast.is_some(),
             "branch={} reason={}",
@@ -8702,7 +9249,9 @@ class Test {
             uri,
             alt,
             pos_local,
-            &symbol_index,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
             false,
         )
         .expect("goto local via alt");
@@ -8713,7 +9262,9 @@ class Test {
             uri,
             alt,
             pos_cast,
-            &symbol_index,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
             false,
         )
         .expect("goto member via alt");
@@ -8746,9 +9297,15 @@ class Test {
             Some("project".to_string()),
         );
         index.resolve_identities();
-        let symbol_index = Arc::new(RwLock::new(Some(index)));
-        let (hover, trace) =
-            Backend::get_hover_traced_in_doc(uri, alt, pos_count, &symbol_index, false);
+        let (hover, trace) = Backend::get_hover_traced_in_doc(
+            uri,
+            alt,
+            pos_count,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
         assert!(
             hover.is_some(),
             "branch={} reason={}",
@@ -8761,7 +9318,9 @@ class Test {
             uri,
             alt,
             pos_count,
-            &symbol_index,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
             false,
         )
         .expect("goto local via alt");
@@ -8787,12 +9346,13 @@ class Test {
         let common_variants = nav_doc_variants(&doc, pos_common);
         assert!(std::ptr::eq(common_variants[0], &doc));
 
-        let empty_index: Arc<RwLock<Option<SymbolIndex>>> = Arc::new(RwLock::new(None));
         let (hover_x, trace_x) = Backend::get_hover_traced_in_doc(
             uri,
             server_variants[0],
             pos_server,
-            &empty_index,
+            None,
+            None,
+            PROFILE_BOTH,
             false,
         );
         assert!(
@@ -8805,7 +9365,9 @@ class Test {
             uri,
             client_variants[0],
             pos_client,
-            &empty_index,
+            None,
+            None,
+            PROFILE_BOTH,
             false,
         );
         assert!(
@@ -8818,7 +9380,9 @@ class Test {
             uri,
             common_variants[0],
             pos_common,
-            &empty_index,
+            None,
+            None,
+            PROFILE_BOTH,
             false,
         );
         assert!(
@@ -8897,9 +9461,10 @@ class Test {
         );
         index.resolve_identities();
 
+        let view = ScopeView::global(&index);
         // Active AST sees only the enclosing class span and yields a fake
         // `l:<uri>:0:x` identity; references must use the alt identity instead.
-        let active_identity = usage_identity_at_position(&doc, &index, uri, pos_x);
+        let active_identity = usage_identity_at_position(&doc, &view, uri, pos_x);
         assert!(
             active_identity
                 .as_deref()
@@ -8907,13 +9472,14 @@ class Test {
             "{:?}",
             active_identity
         );
-        let locations = reference_locations_for_doc(&doc, &index, uri, pos_x, false, Some("project"))
-            .expect("references x via alt");
+        let locations =
+            reference_locations_for_doc(&doc, &index, None, uri, pos_x, false, PROFILE_BOTH)
+                .expect("references x via alt");
         assert!(!locations.is_empty());
         assert!(locations.iter().all(|loc| loc.uri.as_str() == uri), "{:?}", locations);
         let decl_line = position_of(code, "int x = 1").line;
         let with_decl =
-            reference_locations_for_doc(&doc, &index, uri, pos_x, true, Some("project"))
+            reference_locations_for_doc(&doc, &index, None, uri, pos_x, true, PROFILE_BOTH)
                 .expect("references x with declaration");
         assert!(
             with_decl.iter().any(|loc| loc.range.start.line == decl_line),
@@ -8930,16 +9496,23 @@ class Test {
         assert!(local_names.contains(&"x".to_string()), "{:?}", local_names);
 
         let pos_s = position_of(code, "S()");
-        let item = prepare_call_hierarchy_for_doc(&doc, &index, uri, pos_s, Some("project"))
+        let item = prepare_call_hierarchy_for_doc(&doc, &index, None, uri, pos_s, PROFILE_BOTH)
             .expect("call hierarchy S via alt");
         assert_eq!(item.name, "S");
         assert!(
-            prepare_call_hierarchy_for_doc(&doc, &index, uri, pos_x, Some("project")).is_none()
+            prepare_call_hierarchy_for_doc(&doc, &index, None, uri, pos_x, PROFILE_BOTH)
+                .is_none()
         );
 
-        let symbol_index = Arc::new(RwLock::new(Some(index)));
-        let (hover, trace) =
-            Backend::get_hover_traced_in_doc(uri, selected, pos_x, &symbol_index, false);
+        let (hover, trace) = Backend::get_hover_traced_in_doc(
+            uri,
+            selected,
+            pos_x,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
         assert!(
             hover.is_some(),
             "branch={} reason={}",
@@ -8952,7 +9525,9 @@ class Test {
             uri,
             selected,
             pos_x,
-            &symbol_index,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
             false,
         )
         .expect("goto x via alt");
@@ -9021,7 +9596,8 @@ class Test {
             Position::new(0, 0),
             Position::new(code.lines().count() as u32 + 1, 0),
         );
-        let hints = inlay_hints_for_doc(&doc, None, range).expect("inlay hints");
+        let hints = inlay_hints_for_doc("file:///test/Mixed.c", &doc, None, None, range, PROFILE_BOTH)
+            .expect("inlay hints");
         let labels: Vec<String> = hints
             .iter()
             .map(|hint| inlay_hint_label_key(&hint.label))
@@ -9460,5 +10036,572 @@ class Test {
             "{:?}",
             diags
         );
+    }
+
+    #[test]
+    fn test_scoped_input_resolution_hides_invisible_sibling_module() {
+        let mod_a = "/proj/modA/config.cpp";
+        let mod_dep = "/proj/modDep/config.cpp";
+        let mod_c = "/proj/modC/config.cpp";
+        let ws = dup_workspace(
+            &[
+                (mod_a, &[mod_dep], &["/proj/modA/4_World"]),
+                (mod_dep, &[], &["/proj/modDep/4_World"]),
+                (mod_c, &[], &["/proj/modC/4_World"]),
+            ],
+            &[],
+        );
+        let dep_uri = dup_uri("/proj/modDep/4_World/Dep.c");
+        let hidden_uri = dup_uri("/proj/modC/4_World/Hidden.c");
+        let use_uri = dup_uri("/proj/modA/4_World/Use.c");
+        let dep_code = "class DepBase { void Pulse() {} }\n";
+        let hidden_code = "class Hidden { void Secret() {} }\n";
+        let use_code = "class Use\n{\n    void F(DepBase d, Hidden h)\n    {\n        d.Pulse();\n        h.Secret();\n    }\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(&dep_uri, dep_code, &empty, true, Some(mod_dep.to_string()));
+        index.index_text_with_options(&hidden_uri, hidden_code, &empty, true, Some(mod_c.to_string()));
+        index.index_text_with_options(&use_uri, use_code, &empty, true, Some(mod_a.to_string()));
+        index.resolve_identities();
+
+        let input_scope = ws.input_scope_for_path(std::path::Path::new("/proj/modA/4_World/Use.c"));
+        let view = ScopeView::new(&index, input_scope, PROFILE_BOTH);
+        assert!(!view.lookup("DepBase").is_empty());
+        assert!(view.lookup("Hidden").is_empty());
+        assert!(view.is_class_type("DepBase"));
+        assert!(!view.is_class_type("Hidden"));
+
+        let doc = parse_doc_with_defines(use_code, &empty);
+        let program = doc.program.as_ref().unwrap();
+        let pulse_pos = position_of(use_code, "Pulse()");
+        let (pulse_obj, _) = find_member_access_at(program, pulse_pos).unwrap();
+        assert_eq!(
+            resolve_expr_type(pulse_obj, &doc, &view, Some("Use")),
+            Some("DepBase".to_string())
+        );
+        let secret_pos = position_of(use_code, "Secret()");
+        let (secret_obj, _) = find_member_access_at(program, secret_pos).unwrap();
+        assert_eq!(resolve_expr_type(secret_obj, &doc, &view, Some("Use")), None);
+
+        let visible_members = collect_members("DepBase", &view, &doc, "");
+        assert!(visible_members.iter().any(|m| m.label == "Pulse"));
+        let hidden_members = collect_members("Hidden", &view, &doc, "");
+        assert!(hidden_members.is_empty(), "{:?}", hidden_members);
+
+        let index_guard = Some(&index);
+        let (pulse_hover, pulse_trace) = Backend::get_hover_traced_in_doc(
+            &use_uri,
+            &doc,
+            pulse_pos,
+            index_guard,
+            Some(&ws),
+            PROFILE_BOTH,
+            false,
+        );
+        assert!(
+            pulse_hover.is_some(),
+            "branch={} reason={}",
+            pulse_trace.branch,
+            pulse_trace.reason
+        );
+        let (secret_hover, _) = Backend::get_hover_traced_in_doc(
+            &use_uri,
+            &doc,
+            secret_pos,
+            index_guard,
+            Some(&ws),
+            PROFILE_BOTH,
+            false,
+        );
+        assert!(secret_hover.is_none(), "hidden sibling must not resolve");
+
+        let uri_url = Url::parse(&use_uri).unwrap();
+        let pulse_def = Backend::goto_definition_in_doc(
+            &uri_url,
+            &use_uri,
+            &doc,
+            pulse_pos,
+            index_guard,
+            Some(&ws),
+            PROFILE_BOTH,
+            false,
+        )
+        .expect("visible dependency member resolves");
+        assert_eq!(pulse_def.uri.as_str(), dep_uri.as_str());
+        let secret_def = Backend::goto_definition_in_doc(
+            &uri_url,
+            &use_uri,
+            &doc,
+            secret_pos,
+            index_guard,
+            Some(&ws),
+            PROFILE_BOTH,
+            false,
+        );
+        assert!(secret_def.is_none(), "hidden sibling member must not resolve");
+    }
+
+    #[test]
+    fn test_profile_aware_parents_members_and_alt_profile_resolution() {
+        let mod_cfg = "/proj/mod/config.cpp";
+        let ws = dup_workspace(&[(mod_cfg, &[], &["/proj/mod/4_World"])], &[]);
+        let man_code = "#ifdef SERVER\nclass ManBase { void ServerMember() {} }\nclass Man : ManBase { void ServerOnly() {} }\n#else\nclass InventoryBase { void ClientMember() {} }\nclass Man : InventoryBase { void ClientOnly() {} }\n#endif\n";
+        let hook_code = "#ifdef SERVER\nclass Hook\n{\n    void F(Man m)\n    {\n        m.ServerMember();\n    }\n}\n#endif\n";
+        let man_uri = dup_uri("/proj/mod/4_World/Man.c");
+        let hook_uri = dup_uri("/proj/mod/4_World/Hook.c");
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let profiles = vec![
+            (empty.clone(), PROFILE_CLIENT),
+            (server.clone(), PROFILE_SERVER),
+        ];
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(&man_uri, man_code, &profiles, true, Some(mod_cfg.to_string()));
+        index.index_text_multi_profiles(&hook_uri, hook_code, &profiles, true, Some(mod_cfg.to_string()));
+        index.resolve_identities();
+
+        let scope = ws.input_scope_for_path(std::path::Path::new("/proj/mod/4_World/Man.c"));
+        let server_view = ScopeView::new(&index, scope.clone(), PROFILE_SERVER);
+        let client_view = ScopeView::new(&index, scope, PROFILE_CLIENT);
+        assert_eq!(server_view.class_parent("Man").as_deref(), Some("ManBase"));
+        assert_eq!(client_view.class_parent("Man").as_deref(), Some("InventoryBase"));
+        assert!(server_view.find_member_in_hierarchy("Man", "ServerMember").is_some());
+        assert!(server_view.find_member_in_hierarchy("Man", "ClientMember").is_none());
+        assert!(client_view.find_member_in_hierarchy("Man", "ClientMember").is_some());
+        assert!(client_view.find_member_in_hierarchy("Man", "ServerMember").is_none());
+        assert!(!server_view.lookup("ServerOnly").is_empty());
+        assert!(server_view.lookup("ClientOnly").is_empty());
+        assert!(!client_view.lookup("ClientOnly").is_empty());
+        assert!(client_view.lookup("ServerOnly").is_empty());
+
+        // Alternate-profile document (server AST while active profile is
+        // client) resolves the server-only member through the server profile.
+        let hook_doc = doc_with_alt_profile(hook_code, &[], &["SERVER"]);
+        let alt = hook_doc.alternate.as_deref().unwrap();
+        let server_pos = position_of(hook_code, "ServerMember()");
+        let (hover_server, server_trace) = Backend::get_hover_traced_in_doc(
+            &hook_uri,
+            alt,
+            server_pos,
+            Some(&index),
+            Some(&ws),
+            PROFILE_SERVER,
+            false,
+        );
+        assert!(
+            hover_server.is_some(),
+            "branch={} reason={}",
+            server_trace.branch,
+            server_trace.reason
+        );
+        let (hover_client, _) = Backend::get_hover_traced_in_doc(
+            &hook_uri,
+            alt,
+            server_pos,
+            Some(&index),
+            Some(&ws),
+            PROFILE_CLIENT,
+            false,
+        );
+        assert!(
+            hover_client.is_none(),
+            "server-only member must not resolve in the client profile"
+        );
+
+        // Active client profile + position in the `#ifdef SERVER` branch uses
+        // the alternate-profile AST and its server profile.
+        let variants = nav_doc_variants(&hook_doc, server_pos);
+        let selected = variants[0];
+        assert!(std::ptr::eq(selected, alt));
+        let profile = nav_candidate_profile(&hook_doc, selected, PROFILE_CLIENT);
+        assert_eq!(profile, PROFILE_SERVER);
+        let input_scope =
+            ws.input_scope_for_path(std::path::Path::new("/proj/mod/4_World/Hook.c"));
+        let view = ScopeView::new(&index, input_scope, profile);
+        assert_eq!(
+            usage_identity_at_position(selected, &view, &hook_uri, server_pos).as_deref(),
+            Some("m:ManBase:ServerMember")
+        );
+    }
+
+    const REVERSE_BASE_CODE: &str = "class Base\n{\n    void Check() {}\n}\n";
+    const REVERSE_USER_CODE: &str = "class User\n{\n    void Run(Base b)\n    {\n        b.Check();\n    }\n}\n";
+    const REVERSE_OVERRIDE_CODE: &str = "modded class Base\n{\n    override void Check()\n    {\n        super.Check();\n    }\n}\nclass Caller\n{\n    void Call(Base b)\n    {\n        b.Check();\n    }\n}\n";
+    const REVERSE_OTHER_CODE: &str = "class Base\n{\n    void Check() {}\n}\nclass Other\n{\n    void Call(Base b)\n    {\n        b.Check();\n    }\n}\n";
+
+    struct ReverseScopeFixture {
+        ws: Workspace,
+        index: SymbolIndex,
+        mod_a: String,
+        mod_b: String,
+        base_uri: String,
+        user_uri: String,
+        override_uri: String,
+        other_uri: String,
+        base_doc: DocumentData,
+        override_doc: DocumentData,
+        check_pos: Position,
+        override_check_pos: Position,
+    }
+
+    fn reverse_scope_fixture() -> ReverseScopeFixture {
+        let mod_a = "/proj/modA/config.cpp".to_string();
+        let mod_b = "/proj/modB/config.cpp".to_string();
+        let mod_c = "/proj/modC/config.cpp".to_string();
+        let ws = dup_workspace(
+            &[
+                (mod_a.as_str(), &[], &["/proj/modA/4_World"]),
+                (mod_b.as_str(), &[mod_a.as_str()], &["/proj/modB/4_World"]),
+                (mod_c.as_str(), &[], &["/proj/modC/4_World"]),
+            ],
+            &[],
+        );
+        let base_uri = dup_uri("/proj/modA/4_World/Base.c");
+        let user_uri = dup_uri("/proj/modA/4_World/User.c");
+        let override_uri = dup_uri("/proj/modB/4_World/Override.c");
+        let other_uri = dup_uri("/proj/modC/4_World/Other.c");
+        let empty: HashSet<String> = HashSet::new();
+        let mut index = SymbolIndex::default();
+        index.index_text_with_options(&base_uri, REVERSE_BASE_CODE, &empty, true, Some(mod_a.clone()));
+        index.index_text_with_options(&user_uri, REVERSE_USER_CODE, &empty, true, Some(mod_a.clone()));
+        index.index_text_with_options(
+            &override_uri,
+            REVERSE_OVERRIDE_CODE,
+            &empty,
+            true,
+            Some(mod_b.clone()),
+        );
+        index.index_text_with_options(&other_uri, REVERSE_OTHER_CODE, &empty, true, Some(mod_c));
+        index.resolve_identities();
+        let base_doc = parse_doc_with_defines(REVERSE_BASE_CODE, &empty);
+        let override_doc = parse_doc_with_defines(REVERSE_OVERRIDE_CODE, &empty);
+        let check_pos = position_of(REVERSE_BASE_CODE, "Check()");
+        let override_check_pos = {
+            let mut pos = position_of(REVERSE_OVERRIDE_CODE, "Check()");
+            // `override void Check()` is the first `Check()` in the override file.
+            pos.character += 0;
+            pos
+        };
+        ReverseScopeFixture {
+            ws,
+            index,
+            mod_a,
+            mod_b,
+            base_uri,
+            user_uri,
+            override_uri,
+            other_uri,
+            base_doc,
+            override_doc,
+            check_pos,
+            override_check_pos,
+        }
+    }
+
+    #[test]
+    fn test_references_reverse_scope_profile_and_include_declaration() {
+        let fx = reverse_scope_fixture();
+        let locations = reference_locations_for_doc(
+            &fx.base_doc,
+            &fx.index,
+            Some(&fx.ws),
+            &fx.base_uri,
+            fx.check_pos,
+            false,
+            PROFILE_BOTH,
+        )
+        .expect("references from base");
+        let uris: HashSet<&str> = locations.iter().map(|l| l.uri.as_str()).collect();
+        assert!(uris.contains(fx.user_uri.as_str()), "{:?}", uris);
+        assert!(uris.contains(fx.override_uri.as_str()), "{:?}", uris);
+        assert!(!uris.contains(fx.other_uri.as_str()), "unrelated sibling leaked: {:?}", uris);
+        assert!(
+            locations.iter().all(|l| l.uri.as_str() != fx.base_uri.as_str()),
+            "declaration must be omitted without include_declaration: {:?}",
+            locations
+        );
+        let with_decl = reference_locations_for_doc(
+            &fx.base_doc,
+            &fx.index,
+            Some(&fx.ws),
+            &fx.base_uri,
+            fx.check_pos,
+            true,
+            PROFILE_BOTH,
+        )
+        .expect("references from base with declaration");
+        assert!(
+            with_decl.iter().any(|l| l.uri.as_str() == fx.base_uri.as_str()),
+            "base declaration expected with include_declaration: {:?}",
+            with_decl
+        );
+        assert!(
+            with_decl.iter().any(|l| l.uri.as_str() == fx.override_uri.as_str()),
+            "modded override in dependent module expected: {:?}",
+            with_decl
+        );
+        assert!(
+            with_decl.iter().all(|l| l.uri.as_str() != fx.other_uri.as_str()),
+            "unrelated sibling leaked: {:?}",
+            with_decl
+        );
+
+        // Querying from the modded override in the dependent module still
+        // includes the base declaration in the dependency module.
+        let from_override = reference_locations_for_doc(
+            &fx.override_doc,
+            &fx.index,
+            Some(&fx.ws),
+            &fx.override_uri,
+            fx.override_check_pos,
+            true,
+            PROFILE_BOTH,
+        )
+        .expect("references from override");
+        let override_uris: HashSet<&str> =
+            from_override.iter().map(|l| l.uri.as_str()).collect();
+        assert!(override_uris.contains(fx.base_uri.as_str()), "{:?}", override_uris);
+        assert!(override_uris.contains(fx.override_uri.as_str()), "{:?}", override_uris);
+        assert!(!override_uris.contains(fx.other_uri.as_str()), "{:?}", override_uris);
+    }
+
+    #[test]
+    fn test_references_profile_filter_excludes_inactive_ifdef_usage() {
+        let mod_cfg = "/proj/mod/config.cpp";
+        let ws = dup_workspace(&[(mod_cfg, &[], &["/proj/mod/4_World"])], &[]);
+        let uri = dup_uri("/proj/mod/4_World/Profile.c");
+        let code = "class X\n{\n    void Check() {}\n}\nclass Caller\n{\n    void Common()\n    {\n        X x;\n        x.Check();\n    }\n#ifdef SERVER\n    void ServerOnly()\n    {\n        X x;\n        x.Check();\n    }\n#endif\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let server: HashSet<String> = ["SERVER".to_string()].into_iter().collect();
+        let profiles = vec![
+            (empty.clone(), PROFILE_CLIENT),
+            (server.clone(), PROFILE_SERVER),
+        ];
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(&uri, code, &profiles, true, Some(mod_cfg.to_string()));
+        index.resolve_identities();
+        let doc = parse_doc_with_defines(code, &empty);
+        let check_pos = position_of(code, "Check() {}");
+
+        let client_locs = reference_locations_for_doc(
+            &doc,
+            &index,
+            Some(&ws),
+            &uri,
+            check_pos,
+            false,
+            PROFILE_CLIENT,
+        )
+        .expect("client references");
+        assert_eq!(client_locs.len(), 1, "{:?}", client_locs);
+        let server_usage_line = code
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("x.Check();"))
+            .map(|(line, _)| line as u32)
+            .last()
+            .unwrap();
+        assert!(
+            client_locs.iter().all(|loc| loc.range.start.line != server_usage_line),
+            "server-only usage leaked into client references: {:?}",
+            client_locs
+        );
+
+        let server_locs = reference_locations_for_doc(
+            &doc,
+            &index,
+            Some(&ws),
+            &uri,
+            check_pos,
+            false,
+            PROFILE_SERVER,
+        )
+        .expect("server references");
+        assert_eq!(server_locs.len(), 2, "{:?}", server_locs);
+        assert!(
+            server_locs
+                .iter()
+                .any(|loc| loc.range.start.line == server_usage_line),
+            "server-only usage missing in server references: {:?}",
+            server_locs
+        );
+    }
+
+    #[test]
+    fn test_implementation_and_call_hierarchy_reverse_scope() {
+        let fx = reverse_scope_fixture();
+
+        let impl_locs = implementation_locations(
+            &fx.base_doc,
+            &fx.index,
+            Some(&fx.ws),
+            &fx.base_uri,
+            fx.check_pos,
+            PROFILE_BOTH,
+        );
+        assert_eq!(impl_locs.len(), 1, "{:?}", impl_locs);
+        assert_eq!(impl_locs[0].uri.as_str(), fx.override_uri.as_str());
+
+        let query_scope = fx.ws.symbol_query_scope_for_module(&fx.mod_a);
+        assert!(query_scope.modules.contains(&fx.mod_b));
+        let incoming = call_hierarchy_incoming_calls(
+            &fx.index,
+            "m:Base:Check",
+            &query_scope,
+            PROFILE_BOTH,
+        );
+        assert!(!incoming.is_empty(), "incoming calls expected");
+        assert!(
+            incoming
+                .iter()
+                .any(|call| call.from.uri.as_str() == fx.user_uri.as_str()),
+            "{:?}",
+            incoming
+        );
+        assert!(
+            incoming
+                .iter()
+                .any(|call| call.from.uri.as_str() == fx.override_uri.as_str()),
+            "dependent module callers must be included: {:?}",
+            incoming
+        );
+        assert!(
+            incoming
+                .iter()
+                .all(|call| call.from.uri.as_str() != fx.other_uri.as_str()),
+            "unrelated sibling caller leaked: {:?}",
+            incoming
+        );
+
+        let mod_b_input_scope =
+            fx.ws
+                .input_scope_for_path(std::path::Path::new("/proj/modB/4_World/Override.c"));
+        let override_method_line = REVERSE_OVERRIDE_CODE
+            .lines()
+            .position(|line| line.contains("override void Check"))
+            .unwrap() as usize
+            + 1;
+        let outgoing = call_hierarchy_outgoing_calls(
+            &fx.index,
+            &fx.override_uri,
+            override_method_line,
+            Some(&fx.mod_b),
+            &mod_b_input_scope,
+            PROFILE_BOTH,
+        );
+        assert_eq!(outgoing.len(), 1, "{:?}", outgoing);
+        assert_eq!(outgoing[0].to.name, "Check");
+        assert_eq!(outgoing[0].to.uri.as_str(), fx.base_uri.as_str());
+        assert!(
+            outgoing
+                .iter()
+                .all(|call| call.to.uri.as_str() != fx.other_uri.as_str())
+        );
+    }
+
+    #[test]
+    fn test_rename_reverse_scope_and_dependency_refusal() {
+        let fx = reverse_scope_fixture();
+        let documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
+        for (uri, code) in [
+            (&fx.base_uri, REVERSE_BASE_CODE),
+            (&fx.user_uri, REVERSE_USER_CODE),
+            (&fx.override_uri, REVERSE_OVERRIDE_CODE),
+            (&fx.other_uri, REVERSE_OTHER_CODE),
+        ] {
+            documents.insert(
+                uri.clone(),
+                DocumentData {
+                    text: code.to_string(),
+                    program: None,
+                    symbol_table: None,
+                    diagnostics: Vec::new(),
+                    generation: 0,
+                    widget_refs: Vec::new(),
+                    alternate: None,
+                },
+            );
+        }
+        let workspace = Arc::new(RwLock::new(Some(fx.ws.clone())));
+        let edit = build_rename_edit(
+            &fx.base_doc,
+            &fx.index,
+            &fx.base_uri,
+            fx.check_pos,
+            "RenamedCheck",
+            &documents,
+            &workspace,
+            PROFILE_BOTH,
+        )
+        .expect("rename from base")
+        .expect("edits");
+        let changes = edit.changes.unwrap();
+        let changed: HashSet<String> = changes.keys().map(|url| url.to_string()).collect();
+        assert!(changed.contains(&fx.base_uri), "{:?}", changed);
+        assert!(changed.contains(&fx.user_uri), "{:?}", changed);
+        assert!(changed.contains(&fx.override_uri), "{:?}", changed);
+        assert!(!changed.contains(&fx.other_uri), "unrelated sibling edited: {:?}", changed);
+
+        let override_edit = build_rename_edit(
+            &fx.override_doc,
+            &fx.index,
+            &fx.override_uri,
+            fx.override_check_pos,
+            "RenamedCheck",
+            &documents,
+            &workspace,
+            PROFILE_BOTH,
+        )
+        .expect("rename from override")
+        .expect("edits");
+        let override_changes = override_edit.changes.unwrap();
+        let override_changed: HashSet<String> =
+            override_changes.keys().map(|url| url.to_string()).collect();
+        assert!(override_changed.contains(&fx.base_uri), "{:?}", override_changed);
+        assert!(override_changed.contains(&fx.override_uri), "{:?}", override_changed);
+        assert!(!override_changed.contains(&fx.other_uri), "{:?}", override_changed);
+
+        // Renaming a symbol declared only in a dependency root is refused.
+        let dep_mod = "/proj/mod/config.cpp";
+        let dep_root = "/dep";
+        let dep_ws = dup_workspace(&[(dep_mod, &[], &["/proj/mod/4_World"])], &[dep_root]);
+        let dep_uri = dup_uri("/dep/scripts/Dep.c");
+        let use_uri = dup_uri("/proj/mod/4_World/UseDep.c");
+        let dep_code = "class Dep { void M() {} }\n";
+        let use_code = "class UseDep\n{\n    void F(Dep d)\n    {\n        d.M();\n    }\n}\n";
+        let empty: HashSet<String> = HashSet::new();
+        let mut dep_index = SymbolIndex::default();
+        dep_index.set_dependency_roots_for_test(vec![PathBuf::from(dep_root)]);
+        dep_index.index_text_with_options(&dep_uri, dep_code, &empty, true, Some("/dep/scripts/config.cpp".to_string()));
+        dep_index.index_text_with_options(&use_uri, use_code, &empty, true, Some(dep_mod.to_string()));
+        dep_index.resolve_identities();
+        let use_doc = parse_doc_with_defines(use_code, &empty);
+        let dep_documents: Arc<DashMap<String, DocumentData>> = Arc::new(DashMap::new());
+        dep_documents.insert(
+            use_uri.clone(),
+            DocumentData {
+                text: use_code.to_string(),
+                program: None,
+                symbol_table: None,
+                diagnostics: Vec::new(),
+                generation: 0,
+                widget_refs: Vec::new(),
+                alternate: None,
+            },
+        );
+        let dep_workspace = Arc::new(RwLock::new(Some(dep_ws)));
+        let m_pos = position_of(use_code, "M();");
+        let err = build_rename_edit(
+            &use_doc,
+            &dep_index,
+            &use_uri,
+            m_pos,
+            "RenamedM",
+            &dep_documents,
+            &dep_workspace,
+            PROFILE_BOTH,
+        )
+        .expect_err("dependency-root symbol rename must be refused");
+        assert!(err.contains("dependency roots"), "{err}");
     }
 }

@@ -563,6 +563,25 @@ impl Workspace {
         self.reverse_scope_for_dependency_root()
     }
 
+    /// Query scope for a symbol declared in `module`: the module's own
+    /// dependency closure (so a `modded` override in a dependent module still
+    /// sees the base declaration) plus every dependent module (so queries from
+    /// the base see callers/overrides in dependent modules), plus all dependency
+    /// roots. Unrelated sibling modules are excluded. For dependency-root or
+    /// unknown modules every project module is included (dependency symbols are
+    /// visible to all modules).
+    pub fn symbol_query_scope_for_module(&self, module: &str) -> ModuleScope {
+        if !self.is_project_module(module) {
+            return self.reverse_scope_for_dependency_root();
+        }
+        let mut modules = self.module_closure(module);
+        modules.extend(self.reverse_dependent_modules(module));
+        ModuleScope {
+            modules,
+            all_dependency_roots: true,
+        }
+    }
+
     /// Reverse scope for symbols coming from `dependency_roots`: every project
     /// module is dependent on them, plus all dependency roots.
     pub fn reverse_scope_for_dependency_root(&self) -> ModuleScope {
@@ -1689,6 +1708,85 @@ class CfgMods
         assert!(ws.scope_contains_path(&global, &loose_file));
         assert!(ws.scope_contains_path(&ws.input_scope_for_path(&osd_file), &loose_file));
         assert!(ws.scope_contains_path(&global, &dep_file));
+    }
+
+    #[test]
+    fn test_symbol_query_scope_for_module_unions_closure_and_dependents() {
+        let fx = scope_fixture();
+        let ws = &fx.ws;
+        let core = fx.core();
+        let craft = fx.craft();
+        let languagecore = fx.languagecore();
+        let osd = fx.oneshot_devaliada();
+        let tr = fx.tr_custom();
+        let dep_config = fx.dependency_config();
+
+        let osd_query = ws.symbol_query_scope_for_module(&osd);
+        assert!(osd_query.modules.contains(&osd));
+        assert!(osd_query.modules.contains(&languagecore));
+        assert!(osd_query.modules.contains(&tr));
+        assert!(!osd_query.modules.contains(&core));
+        assert!(!osd_query.modules.contains(&craft));
+        assert!(osd_query.all_dependency_roots);
+
+        let tr_query = ws.symbol_query_scope_for_module(&tr);
+        assert!(tr_query.modules.contains(&tr));
+        assert!(tr_query.modules.contains(&osd));
+        assert!(tr_query.modules.contains(&languagecore));
+        assert!(!tr_query.modules.contains(&core));
+        assert!(!tr_query.modules.contains(&craft));
+
+        let core_query = ws.symbol_query_scope_for_module(&core);
+        assert!(core_query.modules.contains(&core));
+        assert!(core_query.modules.contains(&craft));
+        assert!(!core_query.modules.contains(&osd));
+        assert!(!core_query.modules.contains(&tr));
+
+        let dep_query = ws.symbol_query_scope_for_module(&dep_config);
+        assert_eq!(dep_query, ws.reverse_scope_for_dependency_root());
+        for module in [&core, &craft, &languagecore, &osd, &tr] {
+            assert!(dep_query.modules.contains(module));
+        }
+        assert_eq!(
+            ws.symbol_query_scope_for_module("/no/such/config.cpp"),
+            ws.reverse_scope_for_dependency_root()
+        );
+    }
+
+    #[test]
+    fn test_symbol_query_scope_reflects_config_overrides() {
+        let root_tmp = TestTempDir::new("ws-query-override");
+        let root = root_tmp.path().to_path_buf();
+        let a_cfg = root.join("src/mods/ModA/config.cpp");
+        let b_cfg = root.join("src/mods/ModB/config.cpp");
+        write_config(&a_cfg, "ModA", &[]);
+        write_config(&b_cfg, "ModB", &["ModA"]);
+        let a = config_key(&a_cfg);
+        let b = config_key(&b_cfg);
+
+        let ws = Workspace::build(&root, Vec::new(), Vec::new());
+        assert!(
+            ws.symbol_query_scope_for_module(&a).modules.contains(&b),
+            "dependent module must be in the query scope"
+        );
+        assert!(ws.input_scope_for_path(&root.join("src/mods/ModB/4_World/B.c")).modules.contains(&a));
+
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            b_cfg.clone(),
+            "class CfgPatches { class ModB { requiredAddons[] = { }; }; };\n".to_string(),
+        );
+        let reloaded = Workspace::build_with_overrides(&root, Vec::new(), Vec::new(), &overrides);
+        assert!(
+            !reloaded.symbol_query_scope_for_module(&a).modules.contains(&b),
+            "removed requiredAddons must vanish from the query scope after reload"
+        );
+        assert!(
+            !reloaded
+                .input_scope_for_path(&root.join("src/mods/ModB/4_World/B.c"))
+                .modules
+                .contains(&a)
+        );
     }
 
     #[test]

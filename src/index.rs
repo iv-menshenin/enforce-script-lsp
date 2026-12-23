@@ -1,3 +1,4 @@
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -160,8 +161,10 @@ pub struct SymbolIndex {
     /// Canonical scope-aware identity → occurrences `(uri, span)`. Identity is
     /// `g:<name>` (global), `m:<class>:<name>` (member) or
     /// `l:<uri>:<method_line>:<name>` (local). Populated during `index_file`.
-    #[allow(dead_code)] // Read by scope-aware find-references (next step).
     pub by_identity: HashMap<String, Vec<(String, Span)>>,
+    /// Profile visibility mask parallel to `by_identity` occurrences, used to
+    /// filter references/call hierarchy to the requested profile.
+    by_identity_profiles: HashMap<String, Vec<u8>>,
     /// Per-file local variable/parameter types (uri → name → base type name),
     /// used to resolve a `MemberMember` object's type during the second pass.
     by_local_types: HashMap<String, HashMap<String, String>>,
@@ -289,6 +292,224 @@ struct ResolveContext {
     types: HashSet<String>,
     /// class name → field name → base type name.
     class_field_types: HashMap<String, HashMap<String, String>>,
+    /// Effective class parent chain restricted to the context's scope/profile.
+    class_parents: HashMap<String, Option<String>>,
+}
+
+/// Scope/profile view over a `SymbolIndex` for navigation queries: every
+/// lookup, class parent and member/ancestry walk only sees declarations visible
+/// in `scope` and `profile`. Visibility results are cached per URI, and the
+/// scoped identity resolve context is built lazily once per view.
+pub struct ScopeView<'a> {
+    index: &'a SymbolIndex,
+    scope: ModuleScope,
+    profile: u8,
+    visibility: RefCell<HashMap<String, bool>>,
+    resolve_ctx: OnceCell<ResolveContext>,
+}
+
+fn same_uri(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (uri_to_path(a), uri_to_path(b)) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+impl<'a> ScopeView<'a> {
+    pub fn new(index: &'a SymbolIndex, scope: ModuleScope, profile: u8) -> Self {
+        ScopeView {
+            index,
+            scope,
+            profile,
+            visibility: RefCell::new(HashMap::new()),
+            resolve_ctx: OnceCell::new(),
+        }
+    }
+
+    pub fn with_scope(index: &'a SymbolIndex, scope: &ModuleScope, profile: u8) -> Self {
+        Self::new(index, scope.clone(), profile)
+    }
+
+    /// View over the whole index in both profiles (legacy/tooling default).
+    pub fn global(index: &'a SymbolIndex) -> Self {
+        let scope = index.global_scope();
+        Self::new(index, scope, PROFILE_BOTH)
+    }
+
+    pub fn index(&self) -> &'a SymbolIndex {
+        self.index
+    }
+
+    pub fn scope(&self) -> &ModuleScope {
+        &self.scope
+    }
+
+    pub fn profile(&self) -> u8 {
+        self.profile
+    }
+
+    fn uri_visible(&self, uri: &str) -> bool {
+        if let Some(&visible) = self.visibility.borrow().get(uri) {
+            return visible;
+        }
+        let visible = self.index.uri_visible_in_scope(uri, &self.scope);
+        self.visibility.borrow_mut().insert(uri.to_string(), visible);
+        visible
+    }
+
+    pub fn is_visible(&self, occ: &IndexedSymbol) -> bool {
+        occ.visible_in_profile(self.profile) && self.uri_visible(&occ.uri)
+    }
+
+    pub fn lookup(&self, name: &str) -> Vec<&'a IndexedSymbol> {
+        self.index
+            .lookup(name)
+            .iter()
+            .filter(|occ| self.is_visible(occ))
+            .collect()
+    }
+
+    fn class_parent_entry(&self, class: &str) -> Option<Option<String>> {
+        let mut visibility = self.visibility.borrow_mut();
+        self.index
+            .class_parent_entry_in_scope(class, &self.scope, self.profile, &mut *visibility)
+    }
+
+    pub fn class_parent(&self, class: &str) -> Option<String> {
+        self.class_parent_entry(class).flatten()
+    }
+
+    pub fn is_class_type(&self, name: &str) -> bool {
+        if self.class_parent_entry(name).is_some() {
+            return true;
+        }
+        self.lookup(name)
+            .iter()
+            .any(|occ| occ.symbol.kind == SymbolKind::Class)
+    }
+
+    pub fn is_enum_type(&self, name: &str) -> bool {
+        self.lookup(name)
+            .iter()
+            .any(|occ| occ.symbol.kind == SymbolKind::Enum)
+    }
+
+    pub fn class_exists(&self, name: &str) -> bool {
+        self.lookup(name)
+            .iter()
+            .any(|occ| occ.symbol.kind == SymbolKind::Class)
+    }
+
+    pub fn ancestry_chain(&self, class: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut current = Some(class.to_string());
+        let implicit_class = class != "Class" && self.is_class_type("Class");
+        let mut guard = 0;
+        while let Some(c) = current {
+            chain.push(c.clone());
+            let explicit = self.class_parent(&c);
+            current = explicit.or_else(|| {
+                if implicit_class && c != "Class" && !chain.iter().any(|x| x == "Class") {
+                    Some("Class".to_string())
+                } else {
+                    None
+                }
+            });
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        chain
+    }
+
+    pub fn find_member_in_hierarchy(&self, class: &str, name: &str) -> Option<&'a IndexedSymbol> {
+        let chain = self.ancestry_chain(class);
+        self.lookup(name)
+            .into_iter()
+            .find(|occ| occ.symbol.parent.as_ref().is_some_and(|p| chain.contains(p)))
+            .or_else(|| {
+                self.lookup(&format!("{}.{}", class, name))
+                    .into_iter()
+                    .next()
+            })
+    }
+
+    pub fn find_member_in_hierarchy_skip_uri(
+        &self,
+        class: &str,
+        name: &str,
+        skip_uri: &str,
+    ) -> Option<&'a IndexedSymbol> {
+        let chain = self.ancestry_chain(class);
+        self.lookup(name)
+            .into_iter()
+            .find(|occ| {
+                !same_uri(&occ.uri, skip_uri)
+                    && occ.symbol.parent.as_ref().is_some_and(|p| chain.contains(p))
+            })
+            .or_else(|| {
+                self.lookup(&format!("{}.{}", class, name))
+                    .into_iter()
+                    .find(|occ| !same_uri(&occ.uri, skip_uri))
+            })
+    }
+
+    /// Visible classes that transitively derive from `base` (deterministic).
+    pub fn derived_classes(&self, base: &str) -> Vec<String> {
+        if base == "Class" {
+            return Vec::new();
+        }
+        let mut candidates: HashSet<String> = self.index.class_parents.keys().cloned().collect();
+        for occs in self.index.by_name.values() {
+            for occ in occs {
+                if occ.symbol.kind == SymbolKind::Class
+                    && occ.symbol.parent.is_none()
+                    && self.is_visible(occ)
+                {
+                    candidates.insert(occ.symbol.name.clone());
+                }
+            }
+        }
+        let mut derived: Vec<String> = candidates
+            .into_iter()
+            .filter(|name| {
+                name.as_str() != base
+                    && self.is_class_type(name)
+                    && self
+                        .ancestry_chain(name)
+                        .iter()
+                        .skip(1)
+                        .any(|ancestor| ancestor == base)
+            })
+            .collect();
+        derived.sort();
+        derived
+    }
+
+    fn resolve_context(&self) -> &ResolveContext {
+        self.resolve_ctx.get_or_init(|| {
+            self.index
+                .build_resolve_context_in_scope(&self.scope, self.profile)
+        })
+    }
+
+    /// Scope- and profile-aware usage identity resolution.
+    pub fn resolve_usage_identity(
+        &self,
+        usage: &IndexedUsage,
+        local_types: &HashMap<String, String>,
+    ) -> Option<String> {
+        self.index.resolve_usage_identity_ctx(
+            usage,
+            local_types,
+            self.resolve_context(),
+            self.profile,
+        )
+    }
 }
 
 impl SymbolIndex {
@@ -942,9 +1163,20 @@ impl SymbolIndex {
 
     /// Whether `class_name` has a `modded class` declaration in `uri`.
     pub(crate) fn class_decl_is_modded_in(&self, class_name: &str, uri: &str) -> bool {
+        self.class_decl_is_modded_in_profile(class_name, uri, PROFILE_BOTH)
+    }
+
+    /// Profile-aware variant of `class_decl_is_modded_in`.
+    pub(crate) fn class_decl_is_modded_in_profile(
+        &self,
+        class_name: &str,
+        uri: &str,
+        profile: u8,
+    ) -> bool {
         self.by_name.get(class_name).is_some_and(|occs| {
             occs.iter().any(|occ| {
                 occ.uri == uri
+                    && occ.visible_in_profile(profile)
                     && occ.symbol.kind == SymbolKind::Class
                     && occ.symbol.parent.is_none()
                     && occ.symbol.modifiers.iter().any(|m| m == "modded")
@@ -972,11 +1204,24 @@ impl SymbolIndex {
         class_name: &str,
         uri: &str,
     ) -> Option<Option<String>> {
+        self.class_decl_parent_in_uri_profile(class_name, uri, PROFILE_BOTH)
+    }
+
+    /// Profile-aware variant of `class_decl_parent_in_uri`.
+    pub(crate) fn class_decl_parent_in_uri_profile(
+        &self,
+        class_name: &str,
+        uri: &str,
+        profile: u8,
+    ) -> Option<Option<String>> {
         self.class_decl_parents.get(class_name).and_then(|decls| {
             decls
                 .iter()
                 .rev()
-                .find(|decl| decl.uri == uri)
+                .find(|decl| {
+                    decl.uri == uri
+                        && (profile == PROFILE_BOTH || profile_matches(decl.profiles, profile))
+                })
                 .map(|decl| decl.parent.clone())
         })
     }
@@ -1030,12 +1275,63 @@ impl SymbolIndex {
         self.dependency_roots = roots;
     }
 
-    /// Usages whose resolved identity equals `identity` (requires fresh
-    /// `by_identity` — call `ensure_identities` first).
-    pub fn usages_for_identity(&self, identity: &str) -> Vec<IndexedUsage> {
+    /// Occurrences of an identity visible in `scope` and `profile` (requires
+    /// fresh `by_identity` — call `ensure_identities` first).
+    pub fn identity_occurrences_in_scope(
+        &self,
+        identity: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<(String, Span)> {
         let Some(occurrences) = self.by_identity.get(identity) else {
             return Vec::new();
         };
+        let masks = self.by_identity_profiles.get(identity);
+        let mut result = Vec::new();
+        for (idx, (uri, span)) in occurrences.iter().enumerate() {
+            let mask = masks.and_then(|m| m.get(idx)).copied().unwrap_or(PROFILE_BOTH);
+            if !profile_matches(mask, profile) {
+                continue;
+            }
+            if !self.uri_visible_in_scope(uri, scope) {
+                continue;
+            }
+            result.push((uri.clone(), span.clone()));
+        }
+        result
+    }
+
+    /// Usages whose resolved identity equals `identity` (requires fresh
+    /// `by_identity` — call `ensure_identities` first).
+    pub fn usages_for_identity(&self, identity: &str) -> Vec<IndexedUsage> {
+        let occurrences = self
+            .by_identity
+            .get(identity)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        self.usages_matching_occurrences(identity, occurrences)
+    }
+
+    /// Usages whose resolved identity equals `identity`, restricted to
+    /// occurrences visible in `scope` and `profile`.
+    pub fn usages_for_identity_in_scope(
+        &self,
+        identity: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<IndexedUsage> {
+        let occurrences = self.identity_occurrences_in_scope(identity, scope, profile);
+        self.usages_matching_occurrences(identity, &occurrences)
+    }
+
+    fn usages_matching_occurrences(
+        &self,
+        identity: &str,
+        occurrences: &[(String, Span)],
+    ) -> Vec<IndexedUsage> {
+        if occurrences.is_empty() {
+            return Vec::new();
+        }
         let name = identity.rsplit(':').next().unwrap_or(identity);
         let Some(usages) = self.by_usage.get(name) else {
             return Vec::new();
@@ -1083,6 +1379,17 @@ impl SymbolIndex {
     /// returned as-is. Call-hierarchy-only: references/rename keep lexical
     /// identities.
     pub fn call_hierarchy_family_identities(&self, identity: &str) -> Vec<String> {
+        let scope = self.global_scope();
+        self.call_hierarchy_family_identities_in_scope(identity, &scope, PROFILE_BOTH)
+    }
+
+    /// Scope/profile-aware variant of `call_hierarchy_family_identities`.
+    pub fn call_hierarchy_family_identities_in_scope(
+        &self,
+        identity: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<String> {
         let Some(rest) = identity.strip_prefix("m:") else {
             if identity.starts_with("g:") {
                 return vec![identity.to_string()];
@@ -1092,9 +1399,11 @@ impl SymbolIndex {
         let Some((class_name, member)) = rest.split_once(':') else {
             return Vec::new();
         };
-        let Some(method_occs) = self.by_name.get(member) else {
+        let view = ScopeView::with_scope(self, scope, profile);
+        let method_occs = view.lookup(member);
+        if method_occs.is_empty() {
             return vec![identity.to_string()];
-        };
+        }
         let declaring_classes: HashSet<String> = method_occs
             .iter()
             .filter(|occ| occ.symbol.kind == SymbolKind::Method)
@@ -1115,14 +1424,17 @@ impl SymbolIndex {
             if declaring_classes.contains(class.as_str()) {
                 anchor = class.clone();
             }
-            current = self.class_parents.get(&class).cloned().flatten();
+            current = view.class_parent(&class);
         }
         let mut result: HashSet<String> = HashSet::new();
         result.insert(identity.to_string());
         let mut classes: HashSet<String> = self.class_parents.keys().cloned().collect();
         for occs in self.by_name.values() {
             for occ in occs {
-                if occ.symbol.kind == SymbolKind::Class && occ.symbol.parent.is_none() {
+                if occ.symbol.kind == SymbolKind::Class
+                    && occ.symbol.parent.is_none()
+                    && view.is_visible(occ)
+                {
                     classes.insert(occ.symbol.name.clone());
                 }
             }
@@ -1133,11 +1445,7 @@ impl SymbolIndex {
             }
             let mut is_family = candidate == anchor;
             if !is_family {
-                let mut current = self
-                    .class_parents
-                    .get(&candidate)
-                    .cloned()
-                    .flatten();
+                let mut current = view.class_parent(&candidate);
                 let mut guard = 0usize;
                 while let Some(class) = current {
                     guard += 1;
@@ -1148,7 +1456,7 @@ impl SymbolIndex {
                         is_family = true;
                         break;
                     }
-                    current = self.class_parents.get(&class).cloned().flatten();
+                    current = view.class_parent(&class);
                 }
             }
             if is_family {
@@ -1162,12 +1470,15 @@ impl SymbolIndex {
 
     /// Core declaration selection. `prefer_plain` (used for `super.Method`
     /// calls) ranks plain/non-modded declarations before modded overrides,
-    /// then applies the usual module preference tiers.
+    /// then applies the usual module preference tiers. `scope` / `profile`
+    /// optionally restrict the visible declarations.
     fn declaration_for_identity_with_preference(
         &self,
         identity: &str,
         preferred_module: Option<&str>,
         prefer_plain: bool,
+        scope: Option<&ModuleScope>,
+        profile: u8,
     ) -> Option<IndexedSymbol> {
         let dependency_modules: HashSet<String> = preferred_module
             .map(|module| self.transitive_module_dependencies(module))
@@ -1187,10 +1498,14 @@ impl SymbolIndex {
                 return 0;
             }
             let modded_only = occ.symbol.parent.as_deref().is_some_and(|class| {
-                self.class_decl_is_modded_in(class, &occ.uri)
+                self.class_decl_is_modded_in_profile(class, &occ.uri, profile)
                     && !self.class_decl_is_plain_in(class, &occ.uri)
             });
             if modded_only { 1 } else { 0 }
+        };
+        let visible = |occ: &IndexedSymbol| -> bool {
+            occ.visible_in_profile(profile)
+                && scope.is_none_or(|scope| self.uri_visible_in_scope(&occ.uri, scope))
         };
         let mut matches: Vec<&IndexedSymbol> = Vec::new();
         if let Some(rest) = identity.strip_prefix("m:") {
@@ -1198,6 +1513,7 @@ impl SymbolIndex {
                 for occ in self.lookup(member) {
                     if occ.symbol.parent.as_deref() == Some(class_name)
                         && occ.symbol.kind == SymbolKind::Method
+                        && visible(occ)
                     {
                         matches.push(occ);
                     }
@@ -1205,7 +1521,10 @@ impl SymbolIndex {
             }
         } else if let Some(name) = identity.strip_prefix("g:") {
             for occ in self.lookup(name) {
-                if occ.symbol.parent.is_none() && occ.symbol.kind == SymbolKind::Function {
+                if occ.symbol.parent.is_none()
+                    && occ.symbol.kind == SymbolKind::Function
+                    && visible(occ)
+                {
                     matches.push(occ);
                 }
             }
@@ -1237,7 +1556,30 @@ impl SymbolIndex {
         identity: &str,
         preferred_module: Option<&str>,
     ) -> Option<IndexedSymbol> {
-        self.declaration_for_identity_with_preference(identity, preferred_module, false)
+        self.declaration_for_identity_with_preference(
+            identity,
+            preferred_module,
+            false,
+            None,
+            PROFILE_BOTH,
+        )
+    }
+
+    /// Scope/profile-aware variant of `declaration_for_identity`.
+    pub fn declaration_for_identity_in_scope(
+        &self,
+        identity: &str,
+        preferred_module: Option<&str>,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Option<IndexedSymbol> {
+        self.declaration_for_identity_with_preference(
+            identity,
+            preferred_module,
+            false,
+            Some(scope),
+            profile,
+        )
     }
 
     /// Callable (`Method`/`Function`) declaration starting at `line` (parser
@@ -1263,15 +1605,54 @@ impl SymbolIndex {
         None
     }
 
+    /// Scope/profile-aware variant of `callable_declaration_at_line`.
+    pub fn callable_declaration_at_line_in_scope(
+        &self,
+        uri: &str,
+        line: usize,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Option<IndexedSymbol> {
+        for occs in self.by_name.values() {
+            for occ in occs {
+                if occ.uri == uri
+                    && matches!(
+                        occ.symbol.kind,
+                        SymbolKind::Method | SymbolKind::Function
+                    )
+                    && occ.symbol.span.start.line == line
+                    && self.symbol_visible(occ, scope, profile)
+                {
+                    return Some(occ.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// Incoming calls for `identity`: usages of the override family (root +
     /// overrides, incl. modded) grouped by caller declaration. Caller
     /// declarations are resolved once per `(uri, method_line)` in a single
     /// pass over `by_name`.
     pub fn incoming_calls_for(&self, identity: &str) -> Vec<CallTarget> {
-        let family = self.call_hierarchy_family_identities(identity);
+        let scope = self.global_scope();
+        self.incoming_calls_for_in_scope(identity, &scope, PROFILE_BOTH)
+    }
+
+    /// Scope/profile-aware variant of `incoming_calls_for`.
+    pub fn incoming_calls_for_in_scope(
+        &self,
+        identity: &str,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<CallTarget> {
+        let family = self.call_hierarchy_family_identities_in_scope(identity, scope, profile);
         let mut by_caller: HashMap<(String, usize), Vec<Span>> = HashMap::new();
         for family_identity in &family {
-            for usage in self.usages_for_identity(family_identity) {
+            for usage in self.usages_for_identity_in_scope(family_identity, scope, profile) {
+                if !self.usage_visible(&usage, scope, profile) {
+                    continue;
+                }
                 let Some(method_line) = usage.enclosing_method_line else {
                     continue;
                 };
@@ -1288,6 +1669,9 @@ impl SymbolIndex {
         for occs in self.by_name.values() {
             for occ in occs {
                 if !matches!(occ.symbol.kind, SymbolKind::Method | SymbolKind::Function) {
+                    continue;
+                }
+                if !self.symbol_visible(occ, scope, profile) {
                     continue;
                 }
                 let key = (occ.uri.clone(), occ.symbol.span.start.line);
@@ -1330,11 +1714,30 @@ impl SymbolIndex {
         method_line: usize,
         preferred_module: Option<&str>,
     ) -> Vec<CallTarget> {
+        let scope = self.global_scope();
+        self.outgoing_calls_for_in_scope(
+            uri,
+            method_line,
+            preferred_module,
+            &scope,
+            PROFILE_BOTH,
+        )
+    }
+
+    /// Scope/profile-aware variant of `outgoing_calls_for`.
+    pub fn outgoing_calls_for_in_scope(
+        &self,
+        uri: &str,
+        method_line: usize,
+        preferred_module: Option<&str>,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> Vec<CallTarget> {
         let method_key = (uri.to_string(), method_line);
         let Some(names) = self.usage_names_by_method.get(&method_key) else {
             return Vec::new();
         };
-        let ctx = self.build_resolve_context();
+        let view = ScopeView::with_scope(self, scope, profile);
         let empty = HashMap::new();
         let local_types = self.by_local_types.get(uri).unwrap_or(&empty);
         let mut groups: HashMap<String, (Vec<Span>, bool)> = HashMap::new();
@@ -1346,12 +1749,13 @@ impl SymbolIndex {
                 if usage.uri != uri || usage.enclosing_method_line != Some(method_line) {
                     continue;
                 }
+                if !self.usage_visible(usage, scope, profile) {
+                    continue;
+                }
                 if !matches!(usage.role, UsageRole::Bare | UsageRole::MemberMember) {
                     continue;
                 }
-                let Some(identity) =
-                    self.resolve_usage_identity_ctx(usage, local_types, &ctx)
-                else {
+                let Some(identity) = view.resolve_usage_identity(usage, local_types) else {
                     continue;
                 };
                 if !identity.starts_with("m:") && !identity.starts_with("g:") {
@@ -1375,6 +1779,8 @@ impl SymbolIndex {
                 &identity,
                 preferred_module,
                 prefer_base,
+                Some(scope),
+                profile,
             ) else {
                 continue;
             };
@@ -1714,12 +2120,30 @@ impl SymbolIndex {
     /// derived from `by_name`, so per-usage resolution is O(chain depth) with
     /// O(1) lookups instead of scanning every occurrence of a name.
     fn build_resolve_context(&self) -> ResolveContext {
+        let scope = self.global_scope();
+        self.build_resolve_context_in_scope(&scope, PROFILE_BOTH)
+    }
+
+    /// Scope/profile-aware resolve context: only declarations visible in
+    /// `scope` and `profile` contribute members/globals/parents.
+    fn build_resolve_context_in_scope(
+        &self,
+        scope: &ModuleScope,
+        profile: u8,
+    ) -> ResolveContext {
+        let mut visibility: HashMap<String, bool> = HashMap::new();
         let mut class_members: HashMap<String, HashSet<String>> = HashMap::new();
         let mut globals: HashSet<String> = HashSet::new();
         let mut types: HashSet<String> = HashSet::new();
         let mut class_field_types: HashMap<String, HashMap<String, String>> = HashMap::new();
         for (name, occs) in &self.by_name {
             for occ in occs {
+                if !occ.visible_in_profile(profile) {
+                    continue;
+                }
+                if !self.uri_visible_cached(&occ.uri, scope, &mut visibility) {
+                    continue;
+                }
                 match &occ.symbol.parent {
                     Some(parent) => match occ.symbol.kind {
                         SymbolKind::EnumVariant => {
@@ -1760,23 +2184,34 @@ impl SymbolIndex {
                 }
             }
         }
+        let mut class_parents: HashMap<String, Option<String>> = HashMap::new();
+        let mut parent_names: Vec<&String> = self.class_ops_by_name.keys().collect();
+        parent_names.sort();
+        for name in parent_names {
+            if let Some(parent) =
+                self.class_parent_entry_in_scope(name, scope, profile, &mut visibility)
+            {
+                class_parents.insert(name.clone(), parent);
+            }
+        }
         ResolveContext {
             class_members,
             globals,
             types,
             class_field_types,
+            class_parents,
         }
     }
 
     /// Compute the canonical identity for one usage (public entry point; builds
-    /// the resolve context on demand — used by the single-usage handler).
+    /// the resolve context over the whole index and both profiles).
     pub fn resolve_usage_identity(
         &self,
         usage: &IndexedUsage,
         local_types: &HashMap<String, String>,
     ) -> Option<String> {
         let ctx = self.build_resolve_context();
-        self.resolve_usage_identity_ctx(usage, local_types, &ctx)
+        self.resolve_usage_identity_ctx(usage, local_types, &ctx, PROFILE_BOTH)
     }
 
     fn resolve_usage_identity_ctx(
@@ -1784,6 +2219,7 @@ impl SymbolIndex {
         usage: &IndexedUsage,
         local_types: &HashMap<String, String>,
         ctx: &ResolveContext,
+        profile: u8,
     ) -> Option<String> {
         match usage.role {
             UsageRole::Type => {
@@ -1794,7 +2230,9 @@ impl SymbolIndex {
                 }
             }
             UsageRole::Bare | UsageRole::MemberObject => self.resolve_bare_identity(usage, ctx),
-            UsageRole::MemberMember => self.resolve_member_identity(usage, local_types, ctx),
+            UsageRole::MemberMember => {
+                self.resolve_member_identity(usage, local_types, ctx, profile)
+            }
         }
     }
 
@@ -1829,9 +2267,10 @@ impl SymbolIndex {
         usage: &IndexedUsage,
         local_types: &HashMap<String, String>,
         ctx: &ResolveContext,
+        profile: u8,
     ) -> Option<String> {
         let object = usage.object_name.as_deref()?;
-        let object_type = self.resolve_object_type(object, usage, local_types, ctx)?;
+        let object_type = self.resolve_object_type(object, usage, local_types, ctx, profile)?;
         let declaring = self.find_declaring_class(&object_type, &usage.name, ctx)?;
         Some(format!("m:{}:{}", declaring, usage.name))
     }
@@ -1844,11 +2283,13 @@ impl SymbolIndex {
         usage: &IndexedUsage,
         local_types: &HashMap<String, String>,
         ctx: &ResolveContext,
+        profile: u8,
     ) -> Option<String> {
         // Chained field access (`objective.ToComplete.Quantity`): resolve the
         // head identifier, then walk each `.field` through known field types.
         if let Some((head, rest)) = object.split_once('.') {
-            let mut current = self.resolve_object_type(head, usage, local_types, ctx)?;
+            let mut current =
+                self.resolve_object_type(head, usage, local_types, ctx, profile)?;
             for segment in rest.split('.') {
                 current = self.find_field_type(&current, segment, ctx)?;
             }
@@ -1864,20 +2305,17 @@ impl SymbolIndex {
             // present), not to the base class's parent. Only match a modded
             // declaration in the usage's own URI: the same class name may have
             // multiple declarations (base + modded in different modules).
-            let is_modded_here = self.class_decl_is_modded_in(enclosing, &usage.uri);
+            let is_modded_here =
+                self.class_decl_is_modded_in_profile(enclosing, &usage.uri, profile);
             if is_modded_here {
                 let explicit_parent = self
-                    .class_decl_parent_in_uri(enclosing, &usage.uri)
+                    .class_decl_parent_in_uri_profile(enclosing, &usage.uri, profile)
                     .flatten();
                 return Some(explicit_parent.unwrap_or_else(|| enclosing.clone()));
             }
-            return self
-                .class_parents
-                .get(enclosing)
-                .cloned()
-                .flatten();
+            return ctx.class_parents.get(enclosing).cloned().flatten();
         }
-        if self.class_parents.contains_key(object) || ctx.types.contains(object) {
+        if ctx.class_parents.contains_key(object) || ctx.types.contains(object) {
             return Some(object.to_string());
         }
         // Local/parameter types are scoped by enclosing method line to avoid
@@ -1912,7 +2350,7 @@ impl SymbolIndex {
             if ctx.class_members.get(&c).is_some_and(|m| m.contains(name)) {
                 return Some(c);
             }
-            current = self.class_parents.get(&c).cloned().flatten();
+            current = ctx.class_parents.get(&c).cloned().flatten();
             guard += 1;
             if guard > 100 {
                 break;
@@ -1941,7 +2379,7 @@ impl SymbolIndex {
             if let Some(t) = ctx.class_field_types.get(&c).and_then(|f| f.get(name)) {
                 return Some(t.clone());
             }
-            current = self.class_parents.get(&c).cloned().flatten();
+            current = ctx.class_parents.get(&c).cloned().flatten();
             guard += 1;
             if guard > 100 {
                 break;
@@ -2943,18 +3381,26 @@ impl SymbolIndex {
         let ctx = self.build_resolve_context();
         let empty = HashMap::new();
         let mut by_identity: HashMap<String, Vec<(String, Span)>> = HashMap::new();
+        let mut by_identity_profiles: HashMap<String, Vec<u8>> = HashMap::new();
         for usages in self.by_usage.values() {
             for usage in usages {
                 let local_types = self.by_local_types.get(&usage.uri).unwrap_or(&empty);
-                if let Some(identity) = self.resolve_usage_identity_ctx(usage, local_types, &ctx) {
+                if let Some(identity) =
+                    self.resolve_usage_identity_ctx(usage, local_types, &ctx, PROFILE_BOTH)
+                {
                     by_identity
-                        .entry(identity)
+                        .entry(identity.clone())
                         .or_default()
                         .push((usage.uri.clone(), usage.span.clone()));
+                    by_identity_profiles
+                        .entry(identity)
+                        .or_default()
+                        .push(usage.profiles);
                 }
             }
         }
         self.by_identity = by_identity;
+        self.by_identity_profiles = by_identity_profiles;
         self.by_identity_stale = false;
     }
 
@@ -3170,6 +3616,7 @@ impl SymbolIndex {
         }
 
         self.by_identity.clear();
+        self.by_identity_profiles.clear();
         self.by_identity_stale = true;
     }
 
@@ -5860,5 +6307,57 @@ mod scope_environment_tests {
                 .as_deref(),
             Some("BBase")
         );
+    }
+
+    #[test]
+    fn identity_occurrences_in_scope_respect_profile_and_scope() {
+        let uri = "file:///modA/Profile.c";
+        let code = "class X\n{\n    void Check() {}\n}\nclass Caller\n{\n    void Common()\n    {\n        X x;\n        x.Check();\n    }\n#ifdef SERVER\n    void ServerOnly()\n    {\n        X x;\n        x.Check();\n    }\n#endif\n}\n";
+        let mut index = SymbolIndex::default();
+        index.index_text_multi_profiles(
+            uri,
+            code,
+            &profile_sets(),
+            true,
+            Some("/modA/config.cpp".to_string()),
+        );
+        index_file(
+            &mut index,
+            "file:///modB/Other.c",
+            "class Caller { void Call(X x) { x.Check(); } }\nclass X { void Check() {} }\n",
+            "/modB/config.cpp",
+        );
+        index.resolve_identities();
+        let scope_a = scope(&["/modA/config.cpp"], true);
+        let scope_both = scope(&["/modA/config.cpp", "/modB/config.cpp"], true);
+
+        let client_occs =
+            index.identity_occurrences_in_scope("m:X:Check", &scope_a, PROFILE_CLIENT);
+        let server_occs =
+            index.identity_occurrences_in_scope("m:X:Check", &scope_a, PROFILE_SERVER);
+        assert_eq!(client_occs.len(), 1, "{:?}", client_occs);
+        assert_eq!(server_occs.len(), 2, "{:?}", server_occs);
+        assert!(
+            index
+                .identity_occurrences_in_scope("m:X:Check", &scope_a, PROFILE_SERVER)
+                .iter()
+                .all(|(occurrence_uri, _)| occurrence_uri.as_str() == uri)
+        );
+
+        let both_occs =
+            index.identity_occurrences_in_scope("m:X:Check", &scope_both, PROFILE_SERVER);
+        assert!(
+            both_occs
+                .iter()
+                .any(|(occurrence_uri, _)| occurrence_uri.as_str() == "file:///modB/Other.c"),
+            "{:?}",
+            both_occs
+        );
+        let client_usages =
+            index.usages_for_identity_in_scope("m:X:Check", &scope_a, PROFILE_CLIENT);
+        assert_eq!(client_usages.len(), 1, "{:?}", client_usages);
+        let server_usages =
+            index.usages_for_identity_in_scope("m:X:Check", &scope_a, PROFILE_SERVER);
+        assert_eq!(server_usages.len(), 2, "{:?}", server_usages);
     }
 }
