@@ -111,7 +111,11 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
   members); inside `.layout`: style names (`style ...`) and classes (`scriptclass "..."`).
 - **Hover** — symbol kind/type/signature/value and definition range; method parameters with
   `out`/`inout`/`ref` and defaults; generic member types are shown substituted for the
-  receiver instantiation.
+  receiver instantiation. If a doc comment sits directly above the declaration (a contiguous
+  `/* ... */` block or consecutive `//` lines; attribute/preprocessor lines are skipped, a
+  blank line breaks the attachment), it is appended below a `---` separator, capped at
+  20 lines / 2 KB. For index/dependency symbols the source file is read lazily on hover
+  (comments are not stored in the index/cache).
 - **Go to Definition** — cross-file declarations, call chains through return types, inherited
   members, `modded class` origins; inside `.layout`: `scriptclass` → class, `style` → style
   declaration, `layout "..."` → template file; in `.c`: `CreateWidgets("path")` → layout file,

@@ -2040,7 +2040,7 @@ impl Backend {
                     find_member_in_hierarchy_skip_uri(&type_name, member, view, uri)
                 {
                     return (
-                        Some(symbol_to_hover(&occ.symbol)),
+                        Some(hover_for_indexed_symbol(occ, uri, &doc.text)),
                         HoverTrace::hit("member_access_super", member).with_type(&type_name),
                     );
                 }
@@ -2060,7 +2060,7 @@ impl Backend {
                     None => symbol.clone(),
                 };
                 return (
-                    Some(symbol_to_hover(&display)),
+                    Some(hover_for_current_doc_symbol(&display, &doc.text)),
                     HoverTrace::hit("member_access_doc", member).with_type(&type_name),
                 );
             }
@@ -2072,7 +2072,12 @@ impl Backend {
                     None => occ.symbol.clone(),
                 };
                 return (
-                    Some(symbol_to_hover(&display)),
+                    Some(hover_for_symbol_source(
+                        &display,
+                        &occ.uri,
+                        uri,
+                        &doc.text,
+                    )),
                     HoverTrace::hit("member_access_index", member).with_type(&type_name),
                 );
             }
@@ -2111,7 +2116,7 @@ impl Backend {
                 .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
             if let Some(m) = best {
                 return (
-                    Some(symbol_to_hover(&m.symbol)),
+                    Some(hover_for_indexed_symbol(m, uri, &doc.text)),
                     HoverTrace::hit("modded_class_origin", &name),
                 );
             }
@@ -2131,7 +2136,7 @@ impl Backend {
                 && let Some(symbol) = symbol_table.lookup_in_class(&class, &symbol_name)
             {
                 return (
-                    Some(symbol_to_hover(symbol)),
+                    Some(hover_for_current_doc_symbol(symbol, &doc.text)),
                     HoverTrace::hit("class_member_doc", &symbol_name),
                 );
             }
@@ -2139,7 +2144,7 @@ impl Backend {
                 && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, view)
             {
                 return (
-                    Some(symbol_to_hover(&occ.symbol)),
+                    Some(hover_for_indexed_symbol(occ, uri, &doc.text)),
                     HoverTrace::hit("class_member_index", &symbol_name),
                 );
             }
@@ -2150,7 +2155,7 @@ impl Backend {
             && let Some(symbol) = symbol_table.lookup(&symbol_name)
         {
             return (
-                Some(symbol_to_hover(symbol)),
+                Some(hover_for_current_doc_symbol(symbol, &doc.text)),
                 HoverTrace::hit("local", &symbol_name),
             );
         }
@@ -2168,7 +2173,7 @@ impl Backend {
             .or_else(|| if lenient { matches.first().copied() } else { None });
         if let Some(m) = best {
             return (
-                Some(symbol_to_hover(&m.symbol)),
+                Some(hover_for_indexed_symbol(m, uri, &doc.text)),
                 HoverTrace::hit("global", &symbol_name),
             );
         }
@@ -3431,9 +3436,189 @@ fn symbol_to_completion(symbol: &crate::semantic::Symbol) -> CompletionItem {
     }
 }
 
+/// Maximum number of doc-comment lines shown in hover.
+const DOC_COMMENT_MAX_LINES: usize = 20;
+/// Maximum size (bytes) of the doc-comment text shown in hover.
+const DOC_COMMENT_MAX_BYTES: usize = 2048;
+
+/// Whether a line between a doc comment and its declaration should be skipped:
+/// attributes (`[Attribute(...)]`) and preprocessor directives (`#ifdef`, ...).
+fn is_doc_comment_skip_line(trimmed: &str) -> bool {
+    trimmed.starts_with('#') || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+/// A line consisting only of decorative separators (`// ---`, `***`, ...).
+fn is_decorative_doc_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '=' | '*' | '_' | '/' | '#' | '~' | '.' | '+'))
+}
+
+/// Extract the doc comment directly above the declaration at `decl_line`
+/// (1-based, matching `Span::start.line`).
+///
+/// Heuristics:
+/// - a contiguous `/* ... */` block, or consecutive `//` lines without a blank
+///   line in between;
+/// - attribute (`[...]`) and preprocessor (`#...`) lines immediately above the
+///   declaration are skipped; a blank line breaks the attachment;
+/// - comment markers / leading `*` are stripped, surrounding blank lines are
+///   dropped, and a block of only decorative separators is ignored;
+/// - the result is capped at 20 lines / 2 KB with a trailing `…`.
+fn extract_doc_comment(text: &str, decl_line: usize) -> Option<String> {
+    if decl_line == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let decl_idx = decl_line - 1;
+    if decl_idx > lines.len() {
+        return None;
+    }
+    let mut idx = decl_idx.min(lines.len());
+    while idx > 0 && is_doc_comment_skip_line(lines[idx - 1].trim()) {
+        idx -= 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+    let last = idx - 1;
+    let last_trimmed = lines[last].trim();
+    if last_trimmed.is_empty() {
+        return None;
+    }
+
+    let mut raw: Vec<String> = Vec::new();
+    if last_trimmed.ends_with("*/") {
+        let start = (0..=last).rev().find(|&j| lines[j].contains("/*"))?;
+        for (j, &line) in lines.iter().enumerate().take(last + 1).skip(start) {
+            if j == start {
+                let pos = line.find("/*")?;
+                if !line[..pos].trim().is_empty() {
+                    return None;
+                }
+                let mut rest = &line[pos + 2..];
+                if j == last
+                    && let Some(end) = rest.rfind("*/")
+                {
+                    rest = &rest[..end];
+                }
+                if let Some(stripped) = rest.strip_prefix('*') {
+                    rest = stripped;
+                }
+                raw.push(rest.trim().to_string());
+            } else {
+                let mut rest = line;
+                if j == last
+                    && let Some(end) = rest.rfind("*/")
+                {
+                    rest = &rest[..end];
+                }
+                let trimmed_start = rest.trim_start();
+                let after_marker = trimmed_start.strip_prefix('*').unwrap_or(trimmed_start);
+                raw.push(after_marker.trim().to_string());
+            }
+        }
+    } else if last_trimmed.starts_with("//") {
+        let mut start = last;
+        while start > 0 && lines[start - 1].trim().starts_with("//") {
+            start -= 1;
+        }
+        for &line in &lines[start..=last] {
+            let trimmed = line.trim();
+            let mut rest = &trimmed[2..];
+            if let Some(r) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('!')) {
+                rest = r;
+            }
+            raw.push(rest.trim().to_string());
+        }
+    } else {
+        return None;
+    }
+
+    while raw.first().is_some_and(|l| l.trim().is_empty()) {
+        raw.remove(0);
+    }
+    while raw.last().is_some_and(|l| l.trim().is_empty()) {
+        raw.pop();
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let non_empty: Vec<&String> = raw.iter().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() || non_empty.iter().all(|l| is_decorative_doc_line(l)) {
+        return None;
+    }
+
+    let mut truncated = raw.len() > DOC_COMMENT_MAX_LINES;
+    if truncated {
+        raw.truncate(DOC_COMMENT_MAX_LINES);
+    }
+    let mut result = raw.join("\n");
+    if result.len() > DOC_COMMENT_MAX_BYTES {
+        let mut cut = DOC_COMMENT_MAX_BYTES;
+        while cut > 0 && !result.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        result.truncate(cut);
+        let trimmed_len = result.trim_end().len();
+        result.truncate(trimmed_len);
+        truncated = true;
+    }
+    if truncated {
+        result.push_str("\n…");
+    }
+    Some(result)
+}
+
+/// Read the doc comment at `decl_line` from the declaring file: uses the
+/// current document text when `decl_uri` is the open document, otherwise reads
+/// the source file lazily from disk (comments are not stored in the index).
+fn doc_comment_for_uri(
+    decl_uri: &str,
+    current_uri: &str,
+    current_text: &str,
+    decl_line: usize,
+) -> Option<String> {
+    if same_file(decl_uri, current_uri) {
+        return extract_doc_comment(current_text, decl_line);
+    }
+    let path = Url::parse(decl_uri).ok()?.to_file_path().ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    extract_doc_comment(&text, decl_line)
+}
+
 /// Convert a semantic symbol to a hover.
 fn symbol_to_hover(symbol: &crate::semantic::Symbol) -> Hover {
     symbol_to_hover_with_type(symbol, None)
+}
+
+/// Hover for a symbol declared in the currently open document.
+fn hover_for_current_doc_symbol(symbol: &crate::semantic::Symbol, current_text: &str) -> Hover {
+    let comment = extract_doc_comment(current_text, symbol.span.start.line);
+    symbol_to_hover_with_type_and_doc(symbol, None, comment.as_deref())
+}
+
+/// Hover for a symbol whose declaration lives in `decl_uri` (possibly another
+/// file / a dependency root).
+fn hover_for_symbol_source(
+    symbol: &crate::semantic::Symbol,
+    decl_uri: &str,
+    current_uri: &str,
+    current_text: &str,
+) -> Hover {
+    let comment = doc_comment_for_uri(decl_uri, current_uri, current_text, symbol.span.start.line);
+    symbol_to_hover_with_type_and_doc(symbol, None, comment.as_deref())
+}
+
+/// Hover for an indexed symbol (global/member/inherited declaration).
+fn hover_for_indexed_symbol(
+    indexed: &IndexedSymbol,
+    current_uri: &str,
+    current_text: &str,
+) -> Hover {
+    hover_for_symbol_source(&indexed.symbol, &indexed.uri, current_uri, current_text)
 }
 
 /// Basic signature help for a callable symbol.
@@ -3457,6 +3642,16 @@ fn symbol_to_hover_with_type(
     symbol: &crate::semantic::Symbol,
     type_override: Option<&TypeRef>,
 ) -> Hover {
+    symbol_to_hover_with_type_and_doc(symbol, type_override, None)
+}
+
+/// Like `symbol_to_hover_with_type`, optionally appending a doc comment below
+/// the signature (`---` separator), godoc-style.
+fn symbol_to_hover_with_type_and_doc(
+    symbol: &crate::semantic::Symbol,
+    type_override: Option<&TypeRef>,
+    doc_comment: Option<&str>,
+) -> Hover {
     let kind_str = match symbol.kind {
         SymbolKind::Class => "class",
         SymbolKind::Enum => "enum",
@@ -3474,7 +3669,7 @@ fn symbol_to_hover_with_type(
     let signature = symbol.signature.as_deref().unwrap_or("");
     // Show the literal value of a constant/field initializer (`= 50.0`) inline,
     // so it's visible without jumping to the definition.
-    let value = match &symbol.value {
+    let mut value = match &symbol.value {
         Some(v) => format!(
             "```enforcescript\n({}) {}{}: {} = {}\n```",
             kind_str, symbol.name, signature, type_str, v
@@ -3484,6 +3679,10 @@ fn symbol_to_hover_with_type(
             kind_str, symbol.name, signature, type_str
         ),
     };
+    if let Some(doc) = doc_comment.map(str::trim).filter(|d| !d.is_empty()) {
+        value.push_str("\n\n---\n");
+        value.push_str(doc);
+    }
     Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
@@ -8732,6 +8931,158 @@ class Test {
             call_later.signature.as_deref(),
             Some("(func fn, int delay = 0, bool repeat = false)")
         );
+    }
+
+    #[test]
+    fn test_extract_doc_comment_block_and_line_styles() {
+        let block = "/**\n * Try to safely down-cast base class.\n * Returns true on success.\n */\nclass ItemBase\n{\n}\n";
+        assert_eq!(
+            extract_doc_comment(block, 5).as_deref(),
+            Some("Try to safely down-cast base class.\nReturns true on success.")
+        );
+        // Single-line `/* ... */` with CRLF line endings.
+        let crlf = "/* short note */\r\nvoid Foo();\r\n";
+        assert_eq!(extract_doc_comment(crlf, 2).as_deref(), Some("short note"));
+        // Consecutive `//` / `///` / `//!` lines.
+        let line = "// First line\n/// Second line\n//! Third line\nvoid Bar();\n";
+        assert_eq!(
+            extract_doc_comment(line, 4).as_deref(),
+            Some("First line\nSecond line\nThird line")
+        );
+        // Non-comment code stops the upward run.
+        let stopped = "// stray\nint x = 1;\n// doc for F\nvoid F();\n";
+        assert_eq!(extract_doc_comment(stopped, 4).as_deref(), Some("doc for F"));
+        // Interior blank line inside a block comment is kept.
+        let paragraphs = "/*\n * First paragraph.\n *\n * Second paragraph.\n */\nclass P {}\n";
+        assert_eq!(
+            extract_doc_comment(paragraphs, 6).as_deref(),
+            Some("First paragraph.\n\nSecond paragraph.")
+        );
+    }
+
+    #[test]
+    fn test_extract_doc_comment_blank_line_attributes_and_preprocessor() {
+        let gap = "// Not attached\n\nvoid Foo();\n";
+        assert!(extract_doc_comment(gap, 3).is_none());
+
+        let attr = "/// Doc for Foo\n[Attribute(0.5, false)]\n#ifdef SERVER\n#else\nvoid Foo();\n#endif\n";
+        assert_eq!(extract_doc_comment(attr, 5).as_deref(), Some("Doc for Foo"));
+
+        let gap_attr = "// Not attached\n\n[Attr]\nvoid Foo();\n";
+        assert!(extract_doc_comment(gap_attr, 4).is_none());
+
+        // No comment above the declaration at all.
+        assert!(extract_doc_comment("void Foo();\n", 1).is_none());
+    }
+
+    #[test]
+    fn test_extract_doc_comment_decorative_and_limits() {
+        let deco = "// -----\n// *****\nvoid Foo();\n";
+        assert!(extract_doc_comment(deco, 3).is_none());
+        let deco_block = "/**\n * ----\n * ====\n */\nvoid Foo();\n";
+        assert!(extract_doc_comment(deco_block, 5).is_none());
+
+        let mut many = String::new();
+        for i in 1..=25 {
+            many.push_str(&format!("// item {}\n", i));
+        }
+        many.push_str("void Foo();\n");
+        let capped = extract_doc_comment(&many, 26).expect("long doc capped, not dropped");
+        let capped_lines: Vec<&str> = capped.lines().collect();
+        assert_eq!(capped_lines.len(), DOC_COMMENT_MAX_LINES + 1);
+        assert_eq!(capped_lines[DOC_COMMENT_MAX_LINES - 1], "item 20");
+        assert_eq!(capped_lines[DOC_COMMENT_MAX_LINES], "…");
+
+        let huge = format!("// {}\nvoid Foo();\n", "я".repeat(2000));
+        let bytes_capped = extract_doc_comment(&huge, 2).expect("huge doc capped");
+        assert!(bytes_capped.ends_with("\n…"), "{bytes_capped}");
+        assert!(
+            bytes_capped.len() <= DOC_COMMENT_MAX_BYTES + 4,
+            "len {}",
+            bytes_capped.len()
+        );
+    }
+
+    #[test]
+    fn test_hover_shows_doc_comment_below_signature() {
+        let code = "/**\n * Returns the answer.\n */\nint GetAnswer()\n{\n    return 42;\n}\nclass Caller\n{\n    void Run()\n    {\n        int value = GetAnswer();\n    }\n}\n";
+        let (doc, index) = test_doc_and_index(code);
+        let uri = "file:///test.c";
+        let position = position_of(code, "GetAnswer();");
+        let (hover, trace) = Backend::get_hover_traced_in_doc(
+            uri,
+            &doc,
+            position,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
+        let hover = hover.unwrap_or_else(|| panic!("branch={} reason={}", trace.branch, trace.reason));
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected markup hover");
+        };
+        let sig_pos = markup
+            .value
+            .find("GetAnswer")
+            .expect("signature in hover");
+        let sep_pos = markup.value.find("\n\n---\n").expect("separator in hover");
+        let doc_pos = markup
+            .value
+            .find("Returns the answer.")
+            .expect("doc comment in hover");
+        assert!(sig_pos < sep_pos && sep_pos < doc_pos, "{}", markup.value);
+
+        // Without a doc comment the hover format is unchanged.
+        let plain_code = "int GetValue() { return 1; }\nclass C { void R() { int v = GetValue(); } }\n";
+        let (plain_doc, plain_index) = test_doc_and_index(plain_code);
+        let plain_pos = position_of(plain_code, "GetValue();");
+        let (plain_hover, _) = Backend::get_hover_traced_in_doc(
+            uri,
+            &plain_doc,
+            plain_pos,
+            Some(&plain_index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
+        let HoverContents::Markup(plain_markup) = plain_hover.unwrap().contents else {
+            panic!("expected markup hover");
+        };
+        assert!(
+            !plain_markup.value.contains("\n\n---\n"),
+            "{}",
+            plain_markup.value
+        );
+    }
+
+    #[test]
+    fn test_hover_reads_doc_comment_from_other_file_lazily() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "enf-lsp-doc-test-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dep_path = dir.join("dep.c");
+        let dep_code = "/**\n * Casts safely.\n */\nclass Class\n{\n    proto void Cast();\n}\n";
+        std::fs::write(&dep_path, dep_code).unwrap();
+        let dep_uri = Url::from_file_path(&dep_path).unwrap().to_string();
+        // Declaration of `Class` is on line 4; comment lines 1–3.
+        assert_eq!(
+            doc_comment_for_uri(&dep_uri, "file:///other.c", "", 4).as_deref(),
+            Some("Casts safely.")
+        );
+        // Same-file branch uses the open document text (no disk read needed).
+        assert_eq!(
+            doc_comment_for_uri(&dep_uri, &dep_uri, "// open doc\noops", 2).as_deref(),
+            Some("open doc")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

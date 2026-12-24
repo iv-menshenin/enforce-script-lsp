@@ -761,8 +761,11 @@ The fixtures show every feature without needing a DayZ installation.
   of a method/function using the cross-file index (including `super`/`modded` chains).
 - **Navigation**: go to definition/member/type, go to implementation (overrides),
   find references (scope-aware, cross-file; dependency-root usages only when
-  `indexDependencyUsages` is on), document/workspace symbols, hover with signatures and
-  inferred generic types.
+  `indexDependencyUsages` is on), document/workspace symbols, hover with signatures, doc
+  comments and inferred generic types. Hover appends the doc comment directly above the
+  declaration (`/** ... */` / `/* ... */` or consecutive `//` lines; `[Attribute]`/`#ifdef`
+  lines are skipped, a blank line breaks the attachment) after a `---` separator, capped at
+  20 lines / 2 KB; symbols from other files/dependency roots have their source read lazily.
 - **Editing aids**: completion (members, keywords, types; template element types),
   inlay hints (parameter names and inferred `auto` types), code actions (quick fix
   `Add missing ';'`; try line 49 of `TutorialBroken.c`), rename (scope-aware, dry-run in

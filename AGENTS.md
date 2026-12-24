@@ -413,6 +413,10 @@ bitwise lint.
   - Go-to-definition navigation (cross-file via the index)
   - Find-references, scope-aware and cross-file (global / class member / local identity)
   - Hover shows method/function signatures (parameters, `out`/`inout`/`ref`, defaults)
+  - Hover appends the doc comment directly above the declaration (`/* ... */` block or
+    consecutive `//` lines; attribute/`#...` lines skipped, blank line breaks) after a `---`
+    separator, capped at 20 lines / 2 KB; declaration source is read lazily for index/dependency
+    symbols (comments are not part of the index/cache)
   - Call-chain type resolution through function/method return types (`GetGame().GetPlayers(...)`)
   - Signature help for functions/methods
   - Document symbols (hierarchical outline)
@@ -456,7 +460,10 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
   `obj.`/`this.`/`super.` resolves the type and offers its members (fields/methods, incl.
   inherited); resolves template element types (`arr[i].`, `map[k].`) and literal/primitive
   static members (`vector.Zero`)
-- **Hover Information** - Display symbol types, kinds, and definitions with Markdown formatting
+- **Hover Information** - Display symbol types, kinds, and definitions with Markdown formatting;
+  appends the declaration's doc comment (contiguous `/* ... */` or consecutive `//` lines directly
+  above; attributes/preprocessor skipped; blank line breaks; capped 20 lines / 2 KB; `---`
+  separator; lazily read from source for index/dependency symbols)
 - **Go to Definition** - Navigate to symbol definitions using symbol table lookups (cross-file)
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file (resolves a
   global / class-member / local identity; member access resolves through the object's type).
