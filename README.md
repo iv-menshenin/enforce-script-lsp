@@ -115,7 +115,9 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
   `/* ... */` block or consecutive `//` lines; attribute/preprocessor lines are skipped, a
   blank line breaks the attachment), it is appended below a `---` separator, capped at
   20 lines / 2 KB. For index/dependency symbols the source file is read lazily on hover
-  (comments are not stored in the index/cache).
+  (comments are not stored in the index/cache). If an override has no doc comment of its
+  own, hover walks the class hierarchy and shows the nearest ancestor member's comment with
+  a `_(from Class)_` marker.
 - **Go to Definition** — cross-file declarations, call chains through return types, inherited
   members, `modded class` origins; inside `.layout`: `scriptclass` → class, `style` → style
   declaration, `layout "..."` → template file; in `.c`: `CreateWidgets("path")` → layout file,

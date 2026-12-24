@@ -766,6 +766,8 @@ The fixtures show every feature without needing a DayZ installation.
   declaration (`/** ... */` / `/* ... */` or consecutive `//` lines; `[Attribute]`/`#ifdef`
   lines are skipped, a blank line breaks the attachment) after a `---` separator, capped at
   20 lines / 2 KB; symbols from other files/dependency roots have their source read lazily.
+  If an override has no own comment, the nearest ancestor member's comment is inherited and
+  marked `_(from Class)_` (e.g. `DayZGame.GetCallQueue` → `CGame.GetCallQueue`).
 - **Editing aids**: completion (members, keywords, types; template element types),
   inlay hints (parameter names and inferred `auto` types), code actions (quick fix
   `Add missing ';'`; try line 49 of `TutorialBroken.c`), rename (scope-aware, dry-run in

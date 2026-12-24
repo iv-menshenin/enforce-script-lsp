@@ -2040,7 +2040,13 @@ impl Backend {
                     find_member_in_hierarchy_skip_uri(&type_name, member, view, uri)
                 {
                     return (
-                        Some(hover_for_indexed_symbol(occ, uri, &doc.text)),
+                        Some(hover_for_indexed_symbol(
+                            occ,
+                            Some(&type_name),
+                            Some(view),
+                            uri,
+                            &doc.text,
+                        )),
                         HoverTrace::hit("member_access_super", member).with_type(&type_name),
                     );
                 }
@@ -2060,7 +2066,13 @@ impl Backend {
                     None => symbol.clone(),
                 };
                 return (
-                    Some(hover_for_current_doc_symbol(&display, &doc.text)),
+                    Some(hover_for_current_doc_symbol(
+                        &display,
+                        Some(&type_name),
+                        Some(view),
+                        uri,
+                        &doc.text,
+                    )),
                     HoverTrace::hit("member_access_doc", member).with_type(&type_name),
                 );
             }
@@ -2075,6 +2087,8 @@ impl Backend {
                     Some(hover_for_symbol_source(
                         &display,
                         &occ.uri,
+                        Some(&type_name),
+                        Some(view),
                         uri,
                         &doc.text,
                     )),
@@ -2116,7 +2130,7 @@ impl Backend {
                 .find(|m| m.symbol.kind == SymbolKind::Class && !is_modded(&m.symbol));
             if let Some(m) = best {
                 return (
-                    Some(hover_for_indexed_symbol(m, uri, &doc.text)),
+                    Some(hover_for_indexed_symbol(m, None, None, uri, &doc.text)),
                     HoverTrace::hit("modded_class_origin", &name),
                 );
             }
@@ -2136,7 +2150,13 @@ impl Backend {
                 && let Some(symbol) = symbol_table.lookup_in_class(&class, &symbol_name)
             {
                 return (
-                    Some(hover_for_current_doc_symbol(symbol, &doc.text)),
+                    Some(hover_for_current_doc_symbol(
+                        symbol,
+                        Some(&class),
+                        view.as_ref(),
+                        uri,
+                        &doc.text,
+                    )),
                     HoverTrace::hit("class_member_doc", &symbol_name),
                 );
             }
@@ -2144,7 +2164,13 @@ impl Backend {
                 && let Some(occ) = find_member_in_hierarchy(&class, &symbol_name, view)
             {
                 return (
-                    Some(hover_for_indexed_symbol(occ, uri, &doc.text)),
+                    Some(hover_for_indexed_symbol(
+                        occ,
+                        Some(&class),
+                        Some(view),
+                        uri,
+                        &doc.text,
+                    )),
                     HoverTrace::hit("class_member_index", &symbol_name),
                 );
             }
@@ -2155,7 +2181,13 @@ impl Backend {
             && let Some(symbol) = symbol_table.lookup(&symbol_name)
         {
             return (
-                Some(hover_for_current_doc_symbol(symbol, &doc.text)),
+                Some(hover_for_current_doc_symbol(
+                    symbol,
+                    None,
+                    None,
+                    uri,
+                    &doc.text,
+                )),
                 HoverTrace::hit("local", &symbol_name),
             );
         }
@@ -2173,7 +2205,7 @@ impl Backend {
             .or_else(|| if lenient { matches.first().copied() } else { None });
         if let Some(m) = best {
             return (
-                Some(hover_for_indexed_symbol(m, uri, &doc.text)),
+                Some(hover_for_indexed_symbol(m, None, None, uri, &doc.text)),
                 HoverTrace::hit("global", &symbol_name),
             );
         }
@@ -3589,36 +3621,153 @@ fn doc_comment_for_uri(
     extract_doc_comment(&text, decl_line)
 }
 
+/// Doc comment for member `symbol` of `resolved_class`: first the declaration's
+/// own comment, then ancestors (`resolved_class` → parent → ... → `Class`,
+/// nearest first) for the same member name/kind. Returns `(comment, source)`
+/// where `source` is the ancestor class name when the comment was inherited
+/// (the member's own comment has no source marker).
+fn doc_comment_with_hierarchy(
+    symbol: &crate::semantic::Symbol,
+    decl_uri: &str,
+    resolved_class: &str,
+    view: Option<&ScopeView>,
+    current_uri: &str,
+    current_text: &str,
+) -> (Option<String>, Option<String>) {
+    if let Some(comment) =
+        doc_comment_for_uri(decl_uri, current_uri, current_text, symbol.span.start.line)
+    {
+        return (Some(comment), None);
+    }
+    let Some(view) = view else {
+        return (None, None);
+    };
+    if !matches!(
+        symbol.kind,
+        SymbolKind::Method | SymbolKind::Field | SymbolKind::EnumVariant
+    ) {
+        return (None, None);
+    }
+    let chain = view.ancestry_chain(resolved_class);
+    if chain.is_empty() {
+        return (None, None);
+    }
+    let mut candidates: Vec<(usize, &IndexedSymbol)> = Vec::new();
+    for occ in view.lookup(&symbol.name) {
+        let Some(parent) = occ.symbol.parent.as_deref() else {
+            continue;
+        };
+        let Some(depth) = chain.iter().position(|class| class == parent) else {
+            continue;
+        };
+        if occ.symbol.kind != symbol.kind {
+            continue;
+        }
+        candidates.push((depth, occ));
+    }
+    candidates.sort_by(|a, b| {
+        (
+            a.0,
+            a.1.uri.as_str(),
+            a.1.symbol.span.start.line,
+            a.1.symbol.span.start.column,
+        )
+            .cmp(&(
+                b.0,
+                b.1.uri.as_str(),
+                b.1.symbol.span.start.line,
+                b.1.symbol.span.start.column,
+            ))
+    });
+    for (depth, occ) in candidates {
+        // The declaration under the cursor was already checked above.
+        if same_uri(&occ.uri, decl_uri)
+            && occ.symbol.span.start.line == symbol.span.start.line
+            && occ.symbol.span.start.column == symbol.span.start.column
+        {
+            continue;
+        }
+        if let Some(comment) =
+            doc_comment_for_uri(&occ.uri, current_uri, current_text, occ.symbol.span.start.line)
+        {
+            let source = if depth > 0 {
+                occ.symbol.parent.clone()
+            } else {
+                None
+            };
+            return (Some(comment), source);
+        }
+    }
+    (None, None)
+}
+
 /// Convert a semantic symbol to a hover.
 fn symbol_to_hover(symbol: &crate::semantic::Symbol) -> Hover {
     symbol_to_hover_with_type(symbol, None)
 }
 
-/// Hover for a symbol declared in the currently open document.
-fn hover_for_current_doc_symbol(symbol: &crate::semantic::Symbol, current_text: &str) -> Hover {
-    let comment = extract_doc_comment(current_text, symbol.span.start.line);
-    symbol_to_hover_with_type_and_doc(symbol, None, comment.as_deref())
-}
-
-/// Hover for a symbol whose declaration lives in `decl_uri` (possibly another
-/// file / a dependency root).
-fn hover_for_symbol_source(
+/// Hover for a symbol declared in the currently open document. `resolved_class`
+/// enables the ancestor doc-comment fallback (members only).
+fn hover_for_current_doc_symbol(
     symbol: &crate::semantic::Symbol,
-    decl_uri: &str,
+    resolved_class: Option<&str>,
+    view: Option<&ScopeView>,
     current_uri: &str,
     current_text: &str,
 ) -> Hover {
-    let comment = doc_comment_for_uri(decl_uri, current_uri, current_text, symbol.span.start.line);
-    symbol_to_hover_with_type_and_doc(symbol, None, comment.as_deref())
+    let (comment, source) = match resolved_class {
+        Some(class) => doc_comment_with_hierarchy(
+            symbol,
+            current_uri,
+            class,
+            view,
+            current_uri,
+            current_text,
+        ),
+        None => (extract_doc_comment(current_text, symbol.span.start.line), None),
+    };
+    symbol_to_hover_with_type_and_doc(symbol, None, comment.as_deref(), source.as_deref())
+}
+
+/// Hover for a symbol whose declaration lives in `decl_uri` (possibly another
+/// file / a dependency root). `resolved_class` enables the ancestor
+/// doc-comment fallback (members only).
+fn hover_for_symbol_source(
+    symbol: &crate::semantic::Symbol,
+    decl_uri: &str,
+    resolved_class: Option<&str>,
+    view: Option<&ScopeView>,
+    current_uri: &str,
+    current_text: &str,
+) -> Hover {
+    let (comment, source) = match resolved_class {
+        Some(class) => {
+            doc_comment_with_hierarchy(symbol, decl_uri, class, view, current_uri, current_text)
+        }
+        None => (
+            doc_comment_for_uri(decl_uri, current_uri, current_text, symbol.span.start.line),
+            None,
+        ),
+    };
+    symbol_to_hover_with_type_and_doc(symbol, None, comment.as_deref(), source.as_deref())
 }
 
 /// Hover for an indexed symbol (global/member/inherited declaration).
 fn hover_for_indexed_symbol(
     indexed: &IndexedSymbol,
+    resolved_class: Option<&str>,
+    view: Option<&ScopeView>,
     current_uri: &str,
     current_text: &str,
 ) -> Hover {
-    hover_for_symbol_source(&indexed.symbol, &indexed.uri, current_uri, current_text)
+    hover_for_symbol_source(
+        &indexed.symbol,
+        &indexed.uri,
+        resolved_class,
+        view,
+        current_uri,
+        current_text,
+    )
 }
 
 /// Basic signature help for a callable symbol.
@@ -3642,15 +3791,17 @@ fn symbol_to_hover_with_type(
     symbol: &crate::semantic::Symbol,
     type_override: Option<&TypeRef>,
 ) -> Hover {
-    symbol_to_hover_with_type_and_doc(symbol, type_override, None)
+    symbol_to_hover_with_type_and_doc(symbol, type_override, None, None)
 }
 
 /// Like `symbol_to_hover_with_type`, optionally appending a doc comment below
-/// the signature (`---` separator), godoc-style.
+/// the signature (`---` separator), godoc-style. `doc_source` marks a comment
+/// inherited from an ancestor class (`_(from Class)_`).
 fn symbol_to_hover_with_type_and_doc(
     symbol: &crate::semantic::Symbol,
     type_override: Option<&TypeRef>,
     doc_comment: Option<&str>,
+    doc_source: Option<&str>,
 ) -> Hover {
     let kind_str = match symbol.kind {
         SymbolKind::Class => "class",
@@ -3682,6 +3833,11 @@ fn symbol_to_hover_with_type_and_doc(
     if let Some(doc) = doc_comment.map(str::trim).filter(|d| !d.is_empty()) {
         value.push_str("\n\n---\n");
         value.push_str(doc);
+        if let Some(source) = doc_source.filter(|s| !s.is_empty()) {
+            value.push_str("\n\n_(from ");
+            value.push_str(source);
+            value.push_str(")_");
+        }
     }
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -9054,6 +9210,98 @@ class Test {
             "{}",
             plain_markup.value
         );
+    }
+
+    #[test]
+    fn test_hover_doc_comment_falls_back_to_ancestor() {
+        let code = "class Base\n{\n    /** Base Foo doc. */\n    void Foo() {}\n}\nclass Derived extends Base\n{\n    override void Foo() {}\n}\nclass Caller\n{\n    void Run(Derived d)\n    {\n        d.Foo();\n    }\n}\n";
+        let (doc, index) = test_doc_and_index(code);
+        let uri = "file:///test.c";
+        let position = position_of(code, "Foo();");
+        let (hover, trace) = Backend::get_hover_traced_in_doc(
+            uri,
+            &doc,
+            position,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
+        let hover =
+            hover.unwrap_or_else(|| panic!("branch={} reason={}", trace.branch, trace.reason));
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected markup hover");
+        };
+        assert!(markup.value.contains("---"), "{}", markup.value);
+        assert!(markup.value.contains("Base Foo doc."), "{}", markup.value);
+        assert!(markup.value.contains("_(from Base)_"), "{}", markup.value);
+    }
+
+    #[test]
+    fn test_hover_doc_comment_prefers_override_and_walks_multiple_ancestors() {
+        // Own doc comment wins; no inherited marker.
+        let own_code = "class Base\n{\n    /** Base doc. */\n    void Foo() {}\n}\nclass Derived extends Base\n{\n    /** Derived doc. */\n    override void Foo() {}\n}\nclass Caller\n{\n    void Run(Derived d)\n    {\n        d.Foo();\n    }\n}\n";
+        let (doc, index) = test_doc_and_index(own_code);
+        let uri = "file:///test.c";
+        let position = position_of(own_code, "Foo();");
+        let (hover, _) = Backend::get_hover_traced_in_doc(
+            uri,
+            &doc,
+            position,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
+        let HoverContents::Markup(markup) = hover.unwrap().contents else {
+            panic!("expected markup hover");
+        };
+        assert!(markup.value.contains("Derived doc."), "{}", markup.value);
+        assert!(!markup.value.contains("Base doc."), "{}", markup.value);
+        assert!(!markup.value.contains("_(from "), "{}", markup.value);
+
+        // Walk through intermediates that also have no comment.
+        let chain_code = "class A\n{\n    /** Top doc. */\n    void Foo() {}\n}\nclass B extends A\n{\n    override void Foo() {}\n}\nclass C extends B\n{\n    override void Foo() {}\n}\nclass Caller\n{\n    void Run(C c)\n    {\n        c.Foo();\n    }\n}\n";
+        let (doc2, index2) = test_doc_and_index(chain_code);
+        let position2 = position_of(chain_code, "Foo();");
+        let (hover2, _) = Backend::get_hover_traced_in_doc(
+            uri,
+            &doc2,
+            position2,
+            Some(&index2),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
+        let HoverContents::Markup(markup2) = hover2.unwrap().contents else {
+            panic!("expected markup hover");
+        };
+        assert!(markup2.value.contains("Top doc."), "{}", markup2.value);
+        assert!(markup2.value.contains("_(from A)_"), "{}", markup2.value);
+    }
+
+    #[test]
+    fn test_hover_doc_comment_no_ancestor_doc_keeps_plain_format() {
+        let code = "class Base { void Foo() {} }\nclass Derived extends Base { override void Foo() {} }\nclass Caller { void Run(Derived d) { d.Foo(); } }\n";
+        let (doc, index) = test_doc_and_index(code);
+        let uri = "file:///test.c";
+        let position = position_of(code, "Foo();");
+        let (hover, trace) = Backend::get_hover_traced_in_doc(
+            uri,
+            &doc,
+            position,
+            Some(&index),
+            None,
+            PROFILE_BOTH,
+            false,
+        );
+        let hover =
+            hover.unwrap_or_else(|| panic!("branch={} reason={}", trace.branch, trace.reason));
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected markup hover");
+        };
+        assert!(!markup.value.contains("---"), "{}", markup.value);
+        assert!(!markup.value.contains("_(from "), "{}", markup.value);
     }
 
     #[test]

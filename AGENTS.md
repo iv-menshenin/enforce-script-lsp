@@ -416,7 +416,8 @@ bitwise lint.
   - Hover appends the doc comment directly above the declaration (`/* ... */` block or
     consecutive `//` lines; attribute/`#...` lines skipped, blank line breaks) after a `---`
     separator, capped at 20 lines / 2 KB; declaration source is read lazily for index/dependency
-    symbols (comments are not part of the index/cache)
+    symbols (comments are not part of the index/cache); if an override has no own comment,
+    the nearest ancestor member's comment is shown with `_(from Class)_`
   - Call-chain type resolution through function/method return types (`GetGame().GetPlayers(...)`)
   - Signature help for functions/methods
   - Document symbols (hierarchical outline)
@@ -463,7 +464,8 @@ executeCommand(enforceScriptLsp.setDefinesProfile)
 - **Hover Information** - Display symbol types, kinds, and definitions with Markdown formatting;
   appends the declaration's doc comment (contiguous `/* ... */` or consecutive `//` lines directly
   above; attributes/preprocessor skipped; blank line breaks; capped 20 lines / 2 KB; `---`
-  separator; lazily read from source for index/dependency symbols)
+  separator; lazily read from source for index/dependency symbols; falls back to the nearest
+  ancestor member's comment with `_(from Class)_` when an override has none)
 - **Go to Definition** - Navigate to symbol definitions using symbol table lookups (cross-file)
 - **Find References** - Find all usages of a symbol, scope-aware and cross-file (resolves a
   global / class-member / local identity; member access resolves through the object's type).
