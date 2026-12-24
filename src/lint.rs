@@ -67,6 +67,7 @@ pub fn lint(program: &Program, tokens: &[Token], config: &LintConfig) -> Vec<Lin
         lint_declaration(decl, &mut ctx);
     }
     lint_line_break_after_dot(tokens, &mut ctx.issues);
+    lint_line_break_around_logical_operator(tokens, &mut ctx.issues);
     ctx.issues
 }
 
@@ -557,6 +558,58 @@ fn lint_line_break_after_dot(tokens: &[Token], issues: &mut Vec<LintIssue>) {
     }
 }
 
+const LINE_BREAK_LOGICAL_RULE: &str = "line-break-around-logical-operator";
+
+/// Flag `||`/`&&` on a line boundary (leading on a new line or trailing before
+/// a line break). Calibrated against DayZServer 1.30: the Enforce compiler
+/// terminates an expression at a newline (even inside parentheses), so
+/// `return a\n || b;`, `return (a\n || b);`, `return a ||\n b;` and
+/// `if (a\n && b)` all fail to compile. Function-call argument lists may break
+/// after `(`/`,` as long as each argument expression stays on one line.
+fn lint_line_break_around_logical_operator(tokens: &[Token], issues: &mut Vec<LintIssue>) {
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.token_type,
+                TokenType::Comment(_) | TokenType::Whitespace | TokenType::Newline | TokenType::Eof
+            )
+        })
+        .collect();
+    for (i, token) in significant.iter().enumerate() {
+        let op = match token.token_type {
+            TokenType::LogicalOr => "||",
+            TokenType::LogicalAnd => "&&",
+            _ => continue,
+        };
+        if i > 0 && significant[i - 1].line < token.line {
+            issues.push(LintIssue {
+                message: format!(
+                    "Leading '{}' on a new line is not valid in Enforce (a newline terminates the expression); keep the whole expression on one line or use an if-chain",
+                    op
+                ),
+                line: token.line,
+                is_error: true,
+                rule: LINE_BREAK_LOGICAL_RULE,
+            });
+            continue;
+        }
+        if let Some(next) = significant.get(i + 1)
+            && next.line > token.line
+        {
+            issues.push(LintIssue {
+                message: format!(
+                    "Trailing '{}' before a line break is not valid in Enforce (a newline terminates the expression); keep the whole expression on one line or use an if-chain",
+                    op
+                ),
+                line: token.line,
+                is_error: true,
+                rule: LINE_BREAK_LOGICAL_RULE,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +711,124 @@ void F()
         let code = "void F() { int x = obj.\n  field; }";
         let issues = lint_code(code);
         assert!(issues.iter().any(|i| i.message.contains("Line break")));
+    }
+
+    #[test]
+    fn test_line_break_before_or_after_logical_operator_is_error() {
+        let cases = [
+            (
+                "return_or",
+                "bool F(bool a, bool b)\n{\n    return a\n        || b;\n}\n",
+                4,
+                "Leading '||'",
+            ),
+            (
+                "return_and",
+                "bool F(bool a, bool b)\n{\n    return a\n        && b;\n}\n",
+                4,
+                "Leading '&&'",
+            ),
+            (
+                "init_or",
+                "bool F(bool a, bool b)\n{\n    bool r = a\n        || b;\n    return r;\n}\n",
+                4,
+                "Leading '||'",
+            ),
+            (
+                "if_paren_or",
+                "bool F(bool a, bool b)\n{\n    if (a\n        || b)\n        return true;\n    return false;\n}\n",
+                4,
+                "Leading '||'",
+            ),
+            (
+                "return_paren_or",
+                "bool F(bool a, bool b)\n{\n    return (a\n        || b);\n}\n",
+                4,
+                "Leading '||'",
+            ),
+            (
+                "comment_then_or",
+                "bool F(bool a, bool b)\n{\n    return a\n        // comment\n        || b;\n}\n",
+                5,
+                "Leading '||'",
+            ),
+            (
+                "return_trailing_or",
+                "bool F(bool a, bool b)\n{\n    return a ||\n        b;\n}\n",
+                3,
+                "Trailing '||'",
+            ),
+            (
+                "if_trailing_and",
+                "bool F(bool a, bool b)\n{\n    if (a &&\n        b)\n        return true;\n    return false;\n}\n",
+                3,
+                "Trailing '&&'",
+            ),
+        ];
+        for (name, code, line, needle) in cases {
+            let issues = lint_code(code);
+            let issue = issues
+                .iter()
+                .find(|i| i.rule == LINE_BREAK_LOGICAL_RULE)
+                .unwrap_or_else(|| panic!("{name}: expected issue, got {:?}", issues));
+            assert!(issue.is_error, "{name}: {:?}", issue);
+            assert_eq!(issue.line, line, "{name}: {:?}", issue);
+            assert!(
+                issue.message.contains(needle),
+                "{name}: expected {needle:?}, got {:?}",
+                issue.message
+            );
+        }
+    }
+
+    #[test]
+    fn test_valid_multiline_logical_cases_are_not_flagged() {
+        let cases = [
+            ("single_line", "bool F(bool a, bool b)\n{\n    return a || b && a;\n}\n"),
+            (
+                "call_comma_and_expression_on_one_line",
+                "bool C(bool x, bool y) { return x || y; }\nbool F(bool a, bool b)\n{\n    return C(a,\n        b || a);\n}\n",
+            ),
+            (
+                "call_open_paren_newline",
+                "bool C(bool x) { return x; }\nbool F(bool a)\n{\n    return C(\n        a);\n}\n",
+            ),
+            (
+                "if_open_paren_newline",
+                "bool F(bool a, bool b)\n{\n    if (\n        a || b)\n        return true;\n    return false;\n}\n",
+            ),
+            (
+                "comment_contains_operator",
+                "// a\n// || b\nbool F(bool a, bool b)\n{\n    return a || b; // x &&\n}\n",
+            ),
+            (
+                "crlf_single_line",
+                "bool F(bool a, bool b)\r\n{\r\n    return a || b;\r\n}\r\n",
+            ),
+        ];
+        for (name, code) in cases {
+            let issues = lint_code(code);
+            assert!(
+                !issues.iter().any(|i| i.rule == LINE_BREAK_LOGICAL_RULE),
+                "{name}: unexpected issue: {:?}",
+                issues
+            );
+        }
+    }
+
+    #[test]
+    fn test_line_break_logical_operator_rule_id_and_multiple_lines() {
+        // Feedback example: each leading operator on its own line is reported.
+        let code = "bool F(string actionName)\n{\n    return actionName == \"a\"\n        || actionName == \"b\"\n        || actionName == \"c\";\n}\n";
+        let issues = lint_code(code);
+        let flagged: Vec<&LintIssue> = issues
+            .iter()
+            .filter(|i| i.rule == LINE_BREAK_LOGICAL_RULE)
+            .collect();
+        assert_eq!(flagged.len(), 2, "{:?}", flagged);
+        assert_eq!(flagged[0].line, 4);
+        assert_eq!(flagged[1].line, 5);
+        assert!(flagged.iter().all(|i| i.is_error));
     }
 
     #[test]

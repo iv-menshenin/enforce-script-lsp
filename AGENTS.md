@@ -354,7 +354,9 @@ initialize the logger, so they write nothing. `tools/perf_report.py` aggregates 
 Enforce-specific checks with thresholds in `LintConfig` (tuned to Enforce engine limits): long
 `+` chain (>15), long `||`/`&&` chain (>8), a `&&`/`||` nested inside a string `+` expression
 (a native engine crash — a nesting trigger, distinct from chain length), ternary (forbidden),
-line break after `.` (forbidden), field/variable shadowing a built-in class name, and
+line break after `.` (forbidden), `||`/`&&` on a line boundary (`line-break-around-logical-operator`,
+error: Enforce terminates the expression at a newline, even inside parentheses; multiline calls
+breaking after `(`/`,` are allowed), field/variable shadowing a built-in class name, and
 `ToLower()`/`ToUpper()` used as an operand of `+` (warning: they mutate the string and return
 `int`), and array-remove order (`array-swap-remove-order`, warning): `recv.Remove(0)` is a
 swap-remove that loses order (suggest `RemoveOrdered(0)`), and `recv.Remove(...)` inside

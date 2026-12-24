@@ -87,10 +87,13 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
     from (bindings follow assignments, declarations, `Cast`/`CastTo`, `FindAnyWidget` chains,
     string constants and string-returning helpers; unresolved templates/bindings are skipped).
 - **Lint** (`src/lint.rs`) — long `+` chains, long `||`/`&&` chains, logical operators nested
-  in string concatenation, ternary operator, line break after `.`, fields/variables shadowing
-  built-in class names, `ToLower()`/`ToUpper()` inside string `+` (they mutate the string and
-  return `int`), array `Remove(0)` (swap-remove loses order — use `RemoveOrdered(0)`) and
-  `Remove(i)` while iterating the same array in `foreach`/`for` (use `RemoveOrdered(i)`).
+  in string concatenation, ternary operator, line break after `.`, `||`/`&&` on a line
+  boundary (`line-break-around-logical-operator`: a newline terminates the expression in
+  Enforce, even inside parentheses — keep the expression on one line or use an if-chain),
+  fields/variables shadowing built-in class names, `ToLower()`/`ToUpper()` inside string `+`
+  (they mutate the string and return `int`), array `Remove(0)` (swap-remove loses order — use
+  `RemoveOrdered(0)`) and `Remove(i)` while iterating the same array in `foreach`/`for` (use
+  `RemoveOrdered(i)`). Multiline function-call arguments after `(`/`,` are not flagged.
   Lint findings expose a stable rule id in `Diagnostic.code` (e.g. `array-swap-remove-order`);
   the same exact id is used by inline `lint:allow` suppression. Inline suppression for
   `array-swap-remove-order`: a `lint:allow` comment followed by a rule list (space/`,`/`;`

@@ -743,10 +743,13 @@ The fixtures show every feature without needing a DayZ installation.
   `server` adds `serverDefines`). Example: `TutorialBroken.c:42` appears only in the
   server profile; the symbol index still includes both branches for navigation.
 - **Lint rules** (`src/lint.rs`): long `+`/`||`/`&&` chains (thresholds configurable),
-  ternary (unsupported by Enforce), line break after `.`, fields/variables shadowing
-  built-in class names, `ToLower()`/`ToUpper()` inside string `+`, and
-  `array-swap-remove-order` (`array.Remove(0)` is a swap-remove — use
-  `RemoveOrdered(0)`; `Remove(i)` while iterating the same array). Lint findings expose
+  ternary (unsupported by Enforce), line break after `.`, `||`/`&&` on a line boundary
+  (`line-break-around-logical-operator` — Enforce terminates the expression at a newline,
+  even inside parentheses; keep it on one line or use an if-chain; multiline calls breaking
+  after `(`/`,` are allowed), fields/variables shadowing built-in class names,
+  `ToLower()`/`ToUpper()` inside string `+`, and `array-swap-remove-order`
+  (`array.Remove(0)` is a swap-remove — use `RemoveOrdered(0)`; `Remove(i)` while iterating
+  the same array). Lint findings expose
   a stable rule id in `Diagnostic.code`; `// lint:allow <rule-id>` on the line or the line
   above suppresses the named rule. Example: `TutorialBroken.c:30`.
 - **Layout validation and navigation** (`src/layout.rs`): `.layout` structure, widget
