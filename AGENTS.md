@@ -23,7 +23,8 @@ enforce-script-lsp/
 └── src/
     ├── main.rs            # Entry point (~15 lines)
     ├── lexer.rs           # Tokenizer + preprocessor (#ifdef/#ifndef/#else/#endif)
-    ├── parser.rs          # AST generator (recursive descent)
+    ├── parser.rs          # AST generator (recursive descent; non-moddable class error)
+    ├── non_moddable.rs    # calibrated 274 non-moddable engine classes (DayZ 1.30)
     ├── semantic.rs        # Per-file symbol tables + GlobalEnvironment (cross-file)
     ├── workspace.rs       # config.cpp discovery, prefix map, compiled dirs
     ├── index.rs           # cross-file SymbolIndex + class hierarchy
@@ -165,8 +166,12 @@ enforce-script-lsp/
     to the parent (`ManBase`) instead of the origin class. Use the same rule as
     `index.rs::resolve_object_type("super")` (modded without `extends` → origin X; modded
     with explicit `extends` / normal class → parent).
-  - `modded class` checks (`modded_class_diagnostics` in `lsp.rs`): engine classes
-    (`DEFAULT_NON_MODDABLE_CLASSES` + `nonModdableClasses`) → ERROR `Engine class 'X' cannot be modded`;
+  - non-moddable engine classes (`src/non_moddable.rs`, 274 calibrated names; LSP merges
+    `DEFAULT_NON_MODDABLE_CLASSES` + `nonModdableClasses` and passes them to `Parser`):
+    `Parser::parse_class` pushes a recoverable critical error
+    `Engine class 'X' cannot be modded at line N` (AST still built; published as
+    `DiagnosticSeverity::ERROR`); not lint;
+  - `modded class` module mismatch (`modded_class_diagnostics` in `lsp.rs`):
     script module inferred from path segment (`1_Core`/`2_GameLib`/`3_Game`/`4_World`/`5_Mission`)
     and compared with non-modded class declaration module → ERROR `modded class 'X' is declared in module ...`
     (module mismatch causes compiler `Unknown type 'X'`)
@@ -606,7 +611,7 @@ cargo check
   `diagnoseDependencyRoots`, `nonModdableClasses`, `unknownTypeSeverity`). `diagnoseDependencyRoots`
   defaults to `false`: dependency-root files are analyzed/indexed for navigation but their
   diagnostics are cleared before publish unless explicitly enabled. `nonModdableClasses` extends
-  the built-in engine-class list (`DEFAULT_NON_MODDABLE_CLASSES`). `unknownTypeSeverity` is
+  the calibrated engine-class list (`DEFAULT_NON_MODDABLE_CLASSES` = `src/non_moddable.rs`). `unknownTypeSeverity` is
   `warning`/`error`/`off` (unknown `TypeRef` diagnostics; off when no dependency roots).
 - Type checks/member validation are intentionally conservative: skip unknown/unindexed types,
   non-instantiated generic template parameters and overloaded callables to avoid false

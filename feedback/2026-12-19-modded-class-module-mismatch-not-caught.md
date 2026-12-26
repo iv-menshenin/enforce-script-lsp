@@ -48,24 +48,20 @@ LSP выдаёт `0 errors / 0 warnings`, а реальный компилято
   в модуле оригинала».
 - Поле/метод `modded EntityAI` перенесены в `3_Game`, поля видны из `4_World` (проверено сборкой).
 
-## Список non-moddable (engine) классов: источник и что проверять
+## Список non-moddable (engine) классов: калибровка 2026-12-26
 
-В `botorama/docs/codeguide.md` (раздел «готчи» — «Движковые классы НЕЛЬЗЯ `modded`») зафиксированы:
-- цепочка персонажа (3_Game, все движковые): `Object → Entity → EntityAI → Man → Human → DayZPlayer`
-  (первый скриптовый — `DayZPlayerImplement` в 4_World);
-- предметная цепочка: `InventoryItem` (3_Game) — движковый (первый скриптовый — `ItemBase` в 4_World).
+Изначально список состоял из 7 задокументированных имён (`Object`, `Entity`, `EntityAI`, `Man`,
+`Human`, `DayZPlayer`, `InventoryItem`); остальные требовали подтверждения компилятором.
+Калибровка на DayZServer 1.30 (см. `docs/research/enforce-non-moddable-classes.md`,
+`tools/e2e/discover_non_moddable.py`) подтвердила **274 non-moddable класса** в
+`3_Game`/`4_World`/`5_Mission` (222 + 52 + 0): 185 из эвристического среза + 89 из полного
+адаптивного прогона 5972 классов. Список хранится в `src/non_moddable.rs`;
+`nonModdableClasses` добавляет имена сверх него. 141 `other_error` (129 неактивных
+`#ifdef`-веток, 10 шаблонных, `Liquid`) остаются вне списка.
 
-В самой ванильной иерархии также встречаются `ObjectTyped`, `Pawn`, `Person`
-(`FEATURE_NETWORK_RECONCILIATION`) и creature-классы 3_Game (`DayZCreature`/`DayZCreatureAI`/
-`DayZInfected`/`DayZAnimal`) — их принадлежность к engine class стоит подтвердить рантаймом/компилятором,
-прежде чем добавлять в default-список.
-
-Предложение по реализации:
-1. В `src/lint.rs` (или semantic) при `Declaration::Class` с модификатором `modded`, если имя в
-   multiple non-moddable списка → ERROR `Engine class 'X' cannot be modded` на строке класса.
-2. Default-список — документированные выше (`Object`, `Entity`, `EntityAI`, `Man`, `Human`,
-   `DayZPlayer`, `InventoryItem`) + настройка `enforceScriptLsp.nonModdableClasses` для расширения
-   без пересборки LSP.
-3. Дополнительно — правило «`modded class X` в другом script-модуле, чем объявление `X`»
-   (`Unknown type 'X'` на компиляторе); тоже ERROR.
-4. Unit-тесты: `modded class EntityAI {}` → error; `modded class ItemBase {}` / `class EntityAI {}` → ok.
+Проверка выполняется **в парсере** (`Parser::parse_class`): `modded class <non-modable>` добавляет
+recoverable critical error `Engine class 'X' cannot be modded at line N` в `parser.errors`
+(AST строится дальше; LSP публикует как `DiagnosticSeverity::ERROR`, не lint).
+Module mismatch (`modded class` в другом script-модуле) остаётся в
+`modded_class_diagnostics` как ERROR. Unit-тесты: `modded class WeatherPhenomenon`/`EntityAI` →
+ERROR; `modded class ItemBase`/`DayZGame`/`MissionServer` → ok.

@@ -1374,6 +1374,10 @@ impl Backend {
     let mut diagnostics = Vec::new();
     let t = Instant::now();
     let mut parser = Parser::new(tokens);
+    {
+        let non_moddable_guard = non_moddable_classes.read().unwrap();
+        parser.set_non_moddable_classes(&non_moddable_guard);
+    }
     let program = match parser.parse() {
         Ok(prog) => {
             // Collect parser errors even when parse succeeds (due to error recovery)
@@ -8181,15 +8185,8 @@ fn missing_semicolon_edit(text: &str, line: u32) -> Option<TextEdit> {
     })
 }
 
-pub(crate) const DEFAULT_NON_MODDABLE_CLASSES: &[&str] = &[
-    "Object",
-    "Entity",
-    "EntityAI",
-    "Man",
-    "Human",
-    "DayZPlayer",
-    "InventoryItem",
-];
+pub(crate) const DEFAULT_NON_MODDABLE_CLASSES: &[&str] =
+    crate::non_moddable::NON_MODDABLE_ENGINE_CLASSES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptModule {
@@ -8409,14 +8406,10 @@ fn modded_class_diagnostics(
             continue;
         }
         let line = class.span.start.line;
+        // Non-moddable engine classes are reported as parser errors in
+        // `Parser::parse_class` (recoverable critical error). Skip the module
+        // mismatch check here to avoid a secondary/cascade diagnostic.
         if non_moddable.contains(&class.name) {
-            diagnostics.push(create_diagnostic(
-                format!(
-                    "Engine class '{}' cannot be modded at line {}",
-                    class.name, line
-                ),
-                DiagnosticSeverity::ERROR,
-            ));
             continue;
         }
         let (Some(index), Some(current)) = (index, current_module) else {
@@ -9706,6 +9699,18 @@ class Test {
         let tokens = lexer.tokenize();
         let mut parser = Parser::new(tokens);
         let program = parser.parse().unwrap();
+        // Non-moddable engine classes are a recoverable parser-level critical
+        // error (AST is still built), while module mismatch stays in
+        // modded_class_diagnostics.
+        let parser_errors = parser.get_errors().to_vec();
+        assert!(
+            parser_errors
+                .iter()
+                .any(|m| m.contains("Engine class 'EntityAI' cannot be modded at line 1")),
+            "{:?}",
+            parser_errors
+        );
+        assert_eq!(parser_errors.len(), 1, "{:?}", parser_errors);
         let non_moddable: HashSet<String> = DEFAULT_NON_MODDABLE_CLASSES
             .iter()
             .map(|s| (*s).to_string())
@@ -9717,21 +9722,18 @@ class Test {
             &non_moddable,
         );
         let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
-        assert_eq!(diags.len(), 2, "{:?}", messages);
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.contains("Engine class 'EntityAI' cannot be modded")),
-            "{:?}",
-            messages
-        );
+        assert_eq!(diags.len(), 1, "{:?}", messages);
         assert!(
             messages.iter().any(|m| m.contains("modded class 'DayZGame' is declared in module 'Game' (3_Game)")
                 && m.contains("file belongs to 'World' (4_World)")),
             "{:?}",
             messages
         );
-        assert!(!messages.iter().any(|m| m.contains("ItemBase")), "{:?}", messages);
+        assert!(
+            !messages.iter().any(|m| m.contains("EntityAI") || m.contains("ItemBase")),
+            "{:?}",
+            messages
+        );
     }
 
     #[test]

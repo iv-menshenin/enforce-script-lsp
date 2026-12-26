@@ -343,7 +343,7 @@ user settings.
 | `enforceScriptLsp.lintMaxLogical` | number | `15` | `lintMaxLogical` | Maximum `\|\|`/`&&` operators in one expression. |
 | `enforceScriptLsp.indexDependencyUsages` | boolean | `false` | `indexDependencyUsages` | Collect identifier usages inside dependency roots so find-references also lists occurrences in vanilla/Expansion files. Off by default (faster startup, lower memory); project usages and references to dependency symbols still work. |
 | `enforceScriptLsp.cacheEnabled` | boolean | `true` | `cacheEnabled` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache`). Env `ENFORCE_LSP_CACHE=0` also disables it. |
-| `enforceScriptLsp.nonModdableClasses` | string[] | `[]` | `nonModdableClasses` | Extra engine class names that cannot be extended with `modded class` (merged with `Object`, `Entity`, `EntityAI`, `Man`, `Human`, `DayZPlayer`, `InventoryItem`). |
+| `enforceScriptLsp.nonModdableClasses` | string[] | `[]` | `nonModdableClasses` | Extra engine class names that cannot be extended with `modded class` (merged with the calibrated DayZ 1.30 list of 274 classes in `src/non_moddable.rs`). |
 | `enforceScriptLsp.unknownTypeSeverity` | `"warning"` \| `"error"` \| `"off"` | `"warning"` | `unknownTypeSeverity` | Severity of unknown type names in `TypeRef` positions (`Unknown type 'X'` plus a `did you mean` hint). Effective only when at least one `dependencyRoots` entry is configured. |
 
 Additional `initializationOptions` keys available to generic LSP clients and
@@ -735,7 +735,8 @@ The fixtures show every feature without needing a DayZ installation.
 
 - **Semantic diagnostics** (`src/semantic.rs`): undefined identifiers/members/methods,
   type/argument/return incompatibilities, `out`/`inout` lvalue checks, `modded class`
-  rules (engine classes cannot be modded; module must match), redundant up-cast
+  rules (engine classes cannot be modded — parse-stage critical error, 274 calibrated
+  names; module must match), redundant up-cast
   warnings, unknown type warnings, and DayZ 1.30-calibrated operator rules (`%` in a
   float context, `vector[i]` compound assignments, compound ICE, unary `~`, etc.).
   Example: `TutorialBroken.c` lines 13, 17, 21, 25, 34.

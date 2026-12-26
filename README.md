@@ -77,8 +77,10 @@ New to the project? Follow [TUTORIAL.md](TUTORIAL.md) and try the bundled
     (`Box<Player>.Load(...)`), both within a file and across files through the index.
   - Typedef alias resolution in type compatibility (`typedef array<string> TStringArray`).
   - Method calls on string literals are reported as errors.
-  - `modded class` rules: engine classes cannot be modded; `modded class` must be in the
-    same script module as the original; extra names via `nonModdableClasses`.
+  - `modded class` rules: engine classes cannot be modded (calibrated DayZ 1.30 list,
+    274 names in `src/non_moddable.rs`; checked by the parser as a recoverable critical
+    error, not lint); `modded class` must be in the same script module as the original;
+    extra names via `nonModdableClasses`.
   - Redundant up-cast warning: `Target.Cast(expr)` when `expr` is already `Target`/subclass.
   - Unknown type validation in all `TypeRef` positions (`Warning` by default, `did you mean`
     suggestions, configurable via `unknownTypeSeverity`).
@@ -378,7 +380,7 @@ In `opencode.jsonc`:
 | `indexDependencyUsages` | `boolean` | `false` | Collect identifier usages (find-references) inside dependency roots. Off by default: faster startup and lower memory; project usages and references to dependency symbols from project files still work. Set `true` to list occurrences inside dependency files. |
 | `cacheEnabled` | `boolean` | `true` | Use the persistent dependency-index snapshot cache under `$XDG_CACHE_HOME/enforce-script-lsp` (fallback `~/.cache/enforce-script-lsp`). Disable via this option or env `ENFORCE_LSP_CACHE=0`. |
 | `diagnoseDependencyRoots` | `boolean` | `false` | Publish parser/semantic/lint diagnostics for files under `dependencyRoots`. Off by default: those files are still parsed/indexed for hover/goto/completion, but kept quiet. Set `true` (or CLI `--diagnose-dependency-roots`) when debugging dependency sources. |
-| `nonModdableClasses` | `string[]` | `[]` | Additional engine class names that cannot be extended with `modded class` (merged with built-in `Object`, `Entity`, `EntityAI`, `Man`, `Human`, `DayZPlayer`, `InventoryItem`). |
+| `nonModdableClasses` | `string[]` | `[]` | Additional engine class names that cannot be extended with `modded class` (merged with the calibrated DayZ 1.30 list of 274 classes in `src/non_moddable.rs`). |
 | `unknownTypeSeverity` | `"warning" \| "error" \| "off"` | `"warning"` | Diagnostic severity for unknown type names in `TypeRef` positions (fields, params, locals, `new`/`cast`, template args). Includes a `did you mean` suggestion; disabled when no `dependencyRoots` are configured. |
 
 The project root is taken from the LSP `rootUri` (the opened folder) or the first

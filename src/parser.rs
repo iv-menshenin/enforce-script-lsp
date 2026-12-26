@@ -1,6 +1,9 @@
 /// Parser for Enforce Script
 /// Builds an Abstract Syntax Tree (AST) from tokens
+use std::collections::HashSet;
+
 use crate::lexer::{Token, TokenType};
+use crate::non_moddable::is_non_moddable_engine_class;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Position {
@@ -461,6 +464,9 @@ pub struct Parser {
     position: usize,
     errors: Vec<String>,
     warnings: Vec<String>,
+    /// Extra non-moddable class names from LSP config (`nonModdableClasses`),
+    /// merged with the calibrated static list via `is_non_moddable_engine_class`.
+    extra_non_moddable_classes: HashSet<String>,
 }
 
 impl Parser {
@@ -470,9 +476,16 @@ impl Parser {
             position: 0,
             errors: Vec::new(),
             warnings: Vec::new(),
+            extra_non_moddable_classes: HashSet::new(),
         };
         parser.skip_comments();
         parser
+    }
+
+    /// Provide additional non-moddable class names (from LSP settings); the
+    /// calibrated `NON_MODDABLE_ENGINE_CLASSES` list is always checked too.
+    pub fn set_non_moddable_classes(&mut self, classes: &HashSet<String>) {
+        self.extra_non_moddable_classes = classes.clone();
     }
 
     pub fn parse(&mut self) -> Result<Program, String> {
@@ -547,6 +560,19 @@ impl Parser {
 
         let name = self.consume_class_name()?;
         let name_span = token_span(self.previous().unwrap());
+
+        // Non-moddable engine class: report a recoverable critical error at
+        // parse time (the AST is still built; the server compiler would reject
+        // `modded class <Name>`). Do not abort parsing.
+        let is_modded = modifiers.iter().any(|m| m == "modded");
+        let is_non_moddable = is_non_moddable_engine_class(&name)
+            || self.extra_non_moddable_classes.contains(&name);
+        if is_modded && is_non_moddable {
+            self.errors.push(format!(
+                "Engine class '{}' cannot be modded at line {}",
+                name, name_span.start.line
+            ));
+        }
 
         // Parse template parameters
         let template_params = if self.match_token(&[TokenType::Less]) {
@@ -2673,6 +2699,57 @@ modded class ModMe
         let result = parser.parse();
 
         assert!(result.is_ok());
+        assert!(parser.get_errors().is_empty());
+    }
+
+    #[test]
+    fn test_parse_non_moddable_modded_class_is_recoverable_error() {
+        let code = "modded class WeatherPhenomenon\n{\n}\nclass AfterMarker\n{\n}\n";
+        let mut lexer = Lexer::new(code);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let result = parser.parse();
+        // Error is recoverable: parsing continues and the AST keeps the class
+        // and the declarations after it.
+        assert!(result.is_ok(), "parse failed: {:?}", parser.get_errors());
+        let program = result.unwrap();
+        let names: Vec<&str> = program
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Class(c) => Some(c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["WeatherPhenomenon", "AfterMarker"]);
+        let errors = parser.get_errors();
+        assert_eq!(errors.len(), 1, "{:?}", errors);
+        assert!(
+            errors[0].contains("Engine class 'WeatherPhenomenon' cannot be modded at line 1"),
+            "{:?}",
+            errors
+        );
+
+        // Configurable extras (LSP `nonModdableClasses`) follow the same path.
+        let code2 = "modded class CustomProbeClass {}\nclass StillParsed {}\n";
+        let tokens2 = Lexer::new(code2).tokenize();
+        let mut parser2 = Parser::new(tokens2);
+        let mut extra = HashSet::new();
+        extra.insert("CustomProbeClass".to_string());
+        parser2.set_non_moddable_classes(&extra);
+        assert!(parser2.parse().is_ok());
+        assert_eq!(parser2.get_errors().len(), 1, "{:?}", parser2.get_errors());
+        assert!(
+            parser2.get_errors()[0]
+                .contains("Engine class 'CustomProbeClass' cannot be modded at line 1")
+        );
+
+        // Ordinary modded classes stay clean.
+        let code3 = "modded class ItemBase {}\nmodded class DayZGame {}\nmodded class MissionServer {}\n";
+        let tokens3 = Lexer::new(code3).tokenize();
+        let mut parser3 = Parser::new(tokens3);
+        assert!(parser3.parse().is_ok());
+        assert!(parser3.get_errors().is_empty(), "{:?}", parser3.get_errors());
     }
 
     #[test]

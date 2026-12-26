@@ -105,6 +105,31 @@
   «Broken expression»/неверные AST на ванильных/репозиторных файлах и могли бы сломать
   навигацию; lint точно указывает строку оператора и не меняет парсинг/индекс.
 
+## Non-moddable engine classes (калибровка 274)
+
+- **Решение.** Собрать эмпирический список классов, для которых Enforce-компилятор
+  отвергает `modded class` (`Engine class 'X' cannot be modded.`), для модулей
+  `3_Game`/`4_World`/`5_Mission` DayZ 1.30. Список из 274 имён лежит в
+  `src/non_moddable.rs`; `DEFAULT_NON_MODDABLE_CLASSES` ссылается на него,
+  `nonModdableClasses` расширяет его. Проверка перенесена в `Parser::parse_class`:
+  при `modded` + non-modable класс добавляется recoverable critical parse error
+  `Engine class 'X' cannot be modded at line N` в `parser.errors` (AST строится
+  дальше; LSP публикует его как `DiagnosticSeverity::ERROR`). Это не lint и не
+  `modded_class_diagnostics` (там остаётся только module mismatch).
+- **Методика.** Из vanilla-классов 3 модулей вычтены known-moddable из рабочих модов
+  (442); эвристика (`proto`/private ctor, 197 протестировано → 185 non-moddable) +
+  адаптивный полный прогон (5972 класса, 6 воркеров, batch 10 с переключением на
+  индивидуальные при `bad_rate ≥ 0.5` и обратно при `≤ 0.15`) ещё 89 → **274**.
+  Скрипт: `tools/e2e/discover_non_moddable.py`; отчёт:
+  `docs/research/enforce-non-moddable-classes.md`.
+- **Вне скоупа.** 141 `other_error`: 129 классов из неактивных server `#ifdef`-веток
+  (`Unknown type`), 10 шаблонных (`Wrong number of template parameters`), 1 `Liquid`
+  (`Method 'GetLiquidConfigProperty' is private`); их moddability не подтверждена.
+- **Почему парсер, а не lint/отдельная проверка.** Ошибка должна быть критической
+  (ERROR) и приходить на этапе разбора дерева во всех местах фидбэка, но не
+  прерывать разбор (иначе теряется AST/навигация). Source of truth для компилятора —
+  реальный DayZServer 1.30, поэтому список калиброванный, а не эвристический.
+
 ## Известные обоснованные отличия диагностики
 
 - **botorama `src/loadout/4_World/dmLoadoutApplier.c:84,259`**: 4 warning (`Unknown type` +

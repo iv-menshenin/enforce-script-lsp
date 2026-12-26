@@ -4,6 +4,7 @@ mod lexer;
 mod layout;
 mod lint;
 mod lsp;
+mod non_moddable;
 mod parser;
 mod perf_log;
 mod semantic;
